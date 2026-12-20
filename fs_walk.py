@@ -1,0 +1,240 @@
+"""Fast, directory-pruned file walker for Java/Kotlin/Android source trees.
+
+Extracted from ArkHound's `fs_walk.py` and adapted for Java package hierarchies
+with configurable third-party library exclusion and business-package whitelisting.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+JAVA_EXTS: frozenset[str] = frozenset({".java", ".kt"})
+
+ALWAYS_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".gradle",
+        ".idea",
+        ".vscode",
+        "__pycache__",
+        "node_modules",
+        "build",
+        "out",
+        "target",
+    }
+)
+
+TEST_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "test",
+        "tests",
+        "androidtest",
+        "unittest",
+        "unittests",
+        "mock",
+        "mocks",
+        "benchmark",
+        "benchmarks",
+        "example",
+        "examples",
+    }
+)
+
+# Common third-party Android/Java SDK package prefixes (relative POSIX paths)
+DEFAULT_EXCLUDE_PACKAGE_PREFIXES: tuple[str, ...] = (
+    "android/support",
+    "androidx",
+    "com/google",
+    "com/android",
+    "com/bumptech",
+    "com/squareup",
+    "com/facebook",
+    "com/airbnb",
+    "com/fasterxml",
+    "com/alibaba/fastjson",
+    "com/tencent",
+    "com/alipay",
+    "com/bytedance",
+    "com/umeng",
+    "com/huawei/hms",
+    "com/heytap",
+    "com/vivo",
+    "com/meizu",
+    "com/samsung",
+    "dagger",
+    "io/reactivex",
+    "io/netty",
+    "io/grpc",
+    "io/flutter",
+    "java",
+    "javax",
+    "kotlin",
+    "kotlinx",
+    "okhttp3",
+    "okio",
+    "org/apache",
+    "org/bouncycastle",
+    "org/chromium",
+    "org/codehaus",
+    "org/greenrobot",
+    "org/intellij",
+    "org/jetbrains",
+    "org/json",
+    "org/junit",
+    "org/mockito",
+    "org/mozilla",
+    "org/objectweb",
+    "org/reactivestreams",
+    "org/slf4j",
+    "org/w3c",
+    "org/xml",
+    "retrofit2",
+    "rx",
+)
+
+
+def normalize_package_prefix(pkg: str) -> str:
+    """Convert `com.example.app` or `com/example/app/` into `com/example/app`."""
+    return pkg.strip().replace("\\", "/").replace(".", "/").strip("/")
+
+
+def _matches_any_prefix(rel_dir: str, prefixes: tuple[str, ...]) -> bool:
+    if not rel_dir or not prefixes:
+        return False
+    for pref in prefixes:
+        if rel_dir == pref or rel_dir.startswith(pref + "/"):
+            return True
+    return False
+
+
+def _could_lead_to_included_prefix(rel_dir: str, include_prefixes: tuple[str, ...]) -> bool:
+    """Return True if `rel_dir` is an ancestor of, equal to, or inside an included prefix."""
+    if not include_prefixes:
+        return True
+    if not rel_dir:
+        return True
+    for pref in include_prefixes:
+        if rel_dir == pref or rel_dir.startswith(pref + "/") or pref.startswith(rel_dir + "/"):
+            return True
+    return False
+
+
+@dataclass(slots=True)
+class JavaRepoIndex:
+    """Categorized inventory of Java/Kotlin source files and optional manifest."""
+
+    source_root: Path
+    java_files: list[Path] = field(default_factory=list)
+    kotlin_files: list[Path] = field(default_factory=list)
+    skipped_third_party_dirs: int = 0
+    manifest_path: Path | None = None
+
+    @property
+    def all_source_files(self) -> list[Path]:
+        return [*self.java_files, *self.kotlin_files]
+
+
+def discover_manifest(source_root: Path, explicit_manifest: Path | None = None) -> Path | None:
+    """Locate AndroidManifest.xml either explicitly or in standard sibling/child locations."""
+    if explicit_manifest is not None:
+        return explicit_manifest if explicit_manifest.is_file() else None
+
+    candidates = [
+        source_root / "AndroidManifest.xml",
+        source_root.parent / "resources" / "AndroidManifest.xml",
+        source_root.parent / "AndroidManifest.xml",
+        source_root / "src" / "main" / "AndroidManifest.xml",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def index_java_sources(
+    source_root: Path,
+    *,
+    include_packages: list[str] | tuple[str, ...] | None = None,
+    exclude_packages: list[str] | tuple[str, ...] | None = None,
+    use_default_excludes: bool = True,
+    include_tests: bool = False,
+    max_files: int | None = None,
+    explicit_manifest: Path | None = None,
+) -> JavaRepoIndex:
+    """Walk `source_root` with in-place directory pruning for Java/Kotlin files."""
+    resolved_root = source_root.resolve()
+    idx = JavaRepoIndex(
+        source_root=resolved_root,
+        manifest_path=discover_manifest(resolved_root, explicit_manifest),
+    )
+    if not resolved_root.exists():
+        return idx
+
+    skip_names = set(ALWAYS_SKIP_DIRS)
+    if not include_tests:
+        skip_names.update(TEST_SKIP_DIRS)
+
+    inc_prefixes = tuple(
+        p for p in (normalize_package_prefix(x) for x in (include_packages or ())) if p
+    )
+    exc_set: list[str] = []
+    if use_default_excludes:
+        exc_set.extend(DEFAULT_EXCLUDE_PACKAGE_PREFIXES)
+    if exclude_packages:
+        exc_set.extend(normalize_package_prefix(x) for x in exclude_packages if x.strip())
+    exc_prefixes = tuple(sorted(set(p for p in exc_set if p)))
+
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(resolved_root):
+        cur_path = Path(dirpath)
+        try:
+            rel_dir = cur_path.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel_dir = ""
+        if rel_dir == ".":
+            rel_dir = ""
+
+        # Prune subdirectories in-place
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d.lower() in skip_names:
+                continue
+            child_rel = f"{rel_dir}/{d}" if rel_dir else d
+            if inc_prefixes and not _could_lead_to_included_prefix(child_rel, inc_prefixes):
+                continue
+            if not inc_prefixes and _matches_any_prefix(child_rel, exc_prefixes):
+                idx.skipped_third_party_dirs += 1
+                continue
+            if inc_prefixes and _matches_any_prefix(child_rel, exc_prefixes):
+                # Allow explicit include_packages to override default excludes when more specific
+                if not any(child_rel == p or child_rel.startswith(p + "/") for p in inc_prefixes):
+                    idx.skipped_third_party_dirs += 1
+                    continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        # Only collect files if current dir satisfies include_packages (when specified)
+        if inc_prefixes and not _matches_any_prefix(rel_dir, inc_prefixes):
+            continue
+
+        for fname in sorted(filenames):
+            dot = fname.rfind(".")
+            if dot == -1:
+                continue
+            ext = fname[dot:].lower()
+            if ext not in JAVA_EXTS:
+                continue
+            fpath = cur_path / fname
+            if ext == ".java":
+                idx.java_files.append(fpath)
+            else:
+                idx.kotlin_files.append(fpath)
+            total += 1
+            if max_files is not None and total >= max_files:
+                return idx
+
+    return idx
