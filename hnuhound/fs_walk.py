@@ -1,7 +1,7 @@
-"""Fast, directory-pruned file walker for Java/Kotlin/Android source trees.
+"""Fast, directory-pruned file walker for Java/Kotlin and C/C++ repositories.
 
-Extracted from ArkHound's `fs_walk.py` and adapted for Java package hierarchies
-with configurable third-party library exclusion and business-package whitelisting.
+Extracted from ArkHound's `fs_walk.py` and extended with Java package filtering
+and multi-language source indexing.
 """
 
 from __future__ import annotations
@@ -11,20 +11,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 JAVA_EXTS: frozenset[str] = frozenset({".java", ".kt"})
+C_SRC_EXTS: frozenset[str] = frozenset({".c"})
+CPP_SRC_EXTS: frozenset[str] = frozenset({".cc", ".cpp", ".cxx"})
+HEADER_EXTS: frozenset[str] = frozenset({".h", ".hpp", ".hh", ".hxx"})
+ALL_C_CPP_EXTS: frozenset[str] = C_SRC_EXTS | CPP_SRC_EXTS | HEADER_EXTS
 
 ALWAYS_SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
         ".hg",
         ".svn",
+        ".repo",
         ".gradle",
         ".idea",
         ".vscode",
         "__pycache__",
+        ".venv",
+        "venv",
         "node_modules",
         "build",
         "out",
         "target",
+        "cmake-build-debug",
+        "cmake-build-release",
     }
 )
 
@@ -35,10 +44,15 @@ TEST_SKIP_DIRS: frozenset[str] = frozenset(
         "androidtest",
         "unittest",
         "unittests",
+        "fuzztest",
+        "fuzztests",
+        "moduletest",
+        "systemtest",
         "mock",
         "mocks",
         "benchmark",
         "benchmarks",
+        "testdata",
         "example",
         "examples",
     }
@@ -112,10 +126,7 @@ def _matches_any_prefix(rel_dir: str, prefixes: tuple[str, ...]) -> bool:
 
 
 def _could_lead_to_included_prefix(rel_dir: str, include_prefixes: tuple[str, ...]) -> bool:
-    """Return True if `rel_dir` is an ancestor of, equal to, or inside an included prefix."""
-    if not include_prefixes:
-        return True
-    if not rel_dir:
+    if not include_prefixes or not rel_dir:
         return True
     for pref in include_prefixes:
         if rel_dir == pref or rel_dir.startswith(pref + "/") or pref.startswith(rel_dir + "/"):
@@ -124,18 +135,25 @@ def _could_lead_to_included_prefix(rel_dir: str, include_prefixes: tuple[str, ..
 
 
 @dataclass(slots=True)
-class JavaRepoIndex:
-    """Categorized inventory of Java/Kotlin source files and optional manifest."""
+class MultiLangRepoIndex:
+    """Categorized single-pass inventory of Java/Kotlin and C/C++ files."""
 
     source_root: Path
     java_files: list[Path] = field(default_factory=list)
     kotlin_files: list[Path] = field(default_factory=list)
+    c_files: list[Path] = field(default_factory=list)
+    cpp_files: list[Path] = field(default_factory=list)
+    header_files: list[Path] = field(default_factory=list)
     skipped_third_party_dirs: int = 0
     manifest_path: Path | None = None
 
     @property
+    def all_c_cpp_files(self) -> list[Path]:
+        return [*self.c_files, *self.cpp_files, *self.header_files]
+
+    @property
     def all_source_files(self) -> list[Path]:
-        return [*self.java_files, *self.kotlin_files]
+        return [*self.java_files, *self.kotlin_files, *self.all_c_cpp_files]
 
 
 def discover_manifest(source_root: Path, explicit_manifest: Path | None = None) -> Path | None:
@@ -155,21 +173,27 @@ def discover_manifest(source_root: Path, explicit_manifest: Path | None = None) 
     return None
 
 
-def index_java_sources(
+def index_sources(
     source_root: Path,
     *,
+    languages: str = "all",  # "all" | "java" | "cpp"
     include_packages: list[str] | tuple[str, ...] | None = None,
     exclude_packages: list[str] | tuple[str, ...] | None = None,
     use_default_excludes: bool = True,
     include_tests: bool = False,
+    include_headers: bool = True,
     max_files: int | None = None,
     explicit_manifest: Path | None = None,
-) -> JavaRepoIndex:
-    """Walk `source_root` with in-place directory pruning for Java/Kotlin files."""
+) -> MultiLangRepoIndex:
+    """Walk `source_root` with in-place directory pruning for Java/Kotlin and C/C++."""
     resolved_root = source_root.resolve()
-    idx = JavaRepoIndex(
+    lang_mode = languages.lower().strip()
+    want_java = lang_mode in {"all", "auto", "java"}
+    want_cpp = lang_mode in {"all", "auto", "cpp", "c", "c++"}
+
+    idx = MultiLangRepoIndex(
         source_root=resolved_root,
-        manifest_path=discover_manifest(resolved_root, explicit_manifest),
+        manifest_path=discover_manifest(resolved_root, explicit_manifest) if want_java else None,
     )
     if not resolved_root.exists():
         return idx
@@ -198,7 +222,6 @@ def index_java_sources(
         if rel_dir == ".":
             rel_dir = ""
 
-        # Prune subdirectories in-place
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             if d.lower() in skip_names:
@@ -210,14 +233,12 @@ def index_java_sources(
                 idx.skipped_third_party_dirs += 1
                 continue
             if inc_prefixes and _matches_any_prefix(child_rel, exc_prefixes):
-                # Allow explicit include_packages to override default excludes when more specific
                 if not any(child_rel == p or child_rel.startswith(p + "/") for p in inc_prefixes):
                     idx.skipped_third_party_dirs += 1
                     continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
-        # Only collect files if current dir satisfies include_packages (when specified)
         if inc_prefixes and not _matches_any_prefix(rel_dir, inc_prefixes):
             continue
 
@@ -226,13 +247,21 @@ def index_java_sources(
             if dot == -1:
                 continue
             ext = fname[dot:].lower()
-            if ext not in JAVA_EXTS:
-                continue
             fpath = cur_path / fname
-            if ext == ".java":
+
+            if want_java and ext == ".java":
                 idx.java_files.append(fpath)
-            else:
+            elif want_java and ext == ".kt":
                 idx.kotlin_files.append(fpath)
+            elif want_cpp and ext in C_SRC_EXTS:
+                idx.c_files.append(fpath)
+            elif want_cpp and ext in CPP_SRC_EXTS:
+                idx.cpp_files.append(fpath)
+            elif want_cpp and include_headers and ext in HEADER_EXTS:
+                idx.header_files.append(fpath)
+            else:
+                continue
+
             total += 1
             if max_files is not None and total >= max_files:
                 return idx

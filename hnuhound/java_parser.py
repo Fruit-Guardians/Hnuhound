@@ -1,26 +1,18 @@
-"""Deterministic Java method chunker and static risk-signal tagger.
-
-Splits `.java` files along method boundaries (ignoring braces inside strings,
-char literals, and comments), attaches AndroidManifest component context when
-available, and emits structured `JavaSurfaceNode` records for downstream review.
-"""
+"""Deterministic Java method chunker and static risk-signal tagger."""
 
 from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .manifest_parser import ManifestComponent, ManifestInfo
+from .models import SurfaceNode
 
 PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][\w.]*)\s*;", re.MULTILINE)
-CLASS_DECL_RE = re.compile(
-    r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)\b"
-)
+CLASS_DECL_RE = re.compile(r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)\b")
 
-# Matches Java method / constructor declarations with optional annotations on preceding lines.
 JAVA_METHOD_RE = re.compile(
     r"^[ \t]*"
     r"(?:(?:public|protected|private|static|final|abstract|synchronized|native|strictfp|default)\s+)*"
@@ -55,8 +47,7 @@ JAVA_CONTROL_KEYWORDS: frozenset[str] = frozenset(
     }
 )
 
-# Static risk-signal rules: (signal_name, base_weight, regex)
-SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
+JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     (
         "webview_js_bridge",
         24.0,
@@ -143,8 +134,7 @@ SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     ),
 )
 
-# Defensive guard / validation patterns (used for sibling guard-inconsistency detection)
-GUARD_CHECK_RE = re.compile(
+JAVA_GUARD_CHECK_RE = re.compile(
     r"\b(?:checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|"
     r"enforceCallingOrSelfPermission|getCallingUid|getCallingPackage|"
     r"getCanonicalPath|startsWith\s*\(|"
@@ -154,57 +144,8 @@ GUARD_CHECK_RE = re.compile(
 )
 
 
-@dataclass(slots=True)
-class JavaSurfaceNode:
-    """Single preprocessed Java method node ready for ranking and review."""
-
-    node_id: str
-    file_path: str  # Repo-relative POSIX path
-    package_name: str
-    class_name: str
-    method_name: str
-    start_line: int
-    end_line: int
-    line_count: int
-    signals: list[str] = field(default_factory=list)
-    has_guard_check: bool = False
-    priority_score: float = 0.0
-    surprisal_bits: float = 0.0
-    guard_inconsistency_bits: float = 0.0
-    shard_id: str = "."
-    manifest_context: dict[str, Any] = field(default_factory=dict)
-    snippet: str = ""
-
-    @property
-    def symbol(self) -> str:
-        return f"{self.class_name}.{self.method_name}"
-
-    def to_dict(self, *, include_snippet: bool = True) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "node_id": self.node_id,
-            "file_path": self.file_path,
-            "package_name": self.package_name,
-            "class_name": self.class_name,
-            "method_name": self.method_name,
-            "symbol": self.symbol,
-            "start_line": self.start_line,
-            "end_line": self.end_line,
-            "line_count": self.line_count,
-            "signals": self.signals,
-            "has_guard_check": self.has_guard_check,
-            "priority_score": self.priority_score,
-            "surprisal_bits": self.surprisal_bits,
-            "guard_inconsistency_bits": self.guard_inconsistency_bits,
-            "shard_id": self.shard_id,
-            "manifest_context": self.manifest_context,
-        }
-        if include_snippet:
-            out["snippet"] = self.snippet
-        return out
-
-
-def _find_matching_brace_java(text: str, open_idx: int) -> int:
-    """Find the closing `}` matching `text[open_idx] == '{'`, skipping strings & comments."""
+def find_matching_brace_c_style(text: str, open_idx: int) -> int:
+    """Find closing `}` matching `text[open_idx] == '{'`, skipping strings & C-style comments."""
     n = len(text)
     depth = 0
     i = open_idx
@@ -274,12 +215,11 @@ def _find_matching_brace_java(text: str, open_idx: int) -> int:
     return -1
 
 
-def _offset_to_line(text: str, offset: int) -> int:
+def offset_to_line(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
 def _preceding_annotation_start(text: str, match_start: int) -> int:
-    """Include up to 3 immediately preceding `@Annotation` lines in the method window."""
     line_start = text.rfind("\n", 0, match_start) + 1
     cur = line_start
     for _ in range(3):
@@ -313,8 +253,8 @@ def parse_java_file(
     min_method_lines: int = 1,
     max_file_bytes: int = 512_000,
     include_untagged_exported: bool = True,
-) -> list[JavaSurfaceNode]:
-    """Parse a single `.java` file and extract method-level `JavaSurfaceNode` items."""
+) -> list[SurfaceNode]:
+    """Parse a single `.java` file and extract method-level `SurfaceNode` items."""
     try:
         size = file_path.stat().st_size
         if size == 0 or size > max_file_bytes:
@@ -349,7 +289,7 @@ def parse_java_file(
         if comp.deeplinks:
             manifest_bonus += 15.0
 
-    nodes: list[JavaSurfaceNode] = []
+    nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
 
     for m in JAVA_METHOD_RE.finditer(text):
@@ -358,13 +298,13 @@ def parse_java_file(
             continue
 
         open_brace = m.end() - 1
-        close_brace = _find_matching_brace_java(text, open_brace)
+        close_brace = find_matching_brace_c_style(text, open_brace)
         if close_brace == -1:
             continue
 
         win_start = _preceding_annotation_start(text, m.start())
-        start_line = _offset_to_line(text, win_start)
-        end_line = _offset_to_line(text, close_brace)
+        start_line = offset_to_line(text, win_start)
+        end_line = offset_to_line(text, close_brace)
         line_count = end_line - start_line + 1
         if line_count < min_method_lines:
             continue
@@ -377,7 +317,7 @@ def parse_java_file(
         body = text[win_start : close_brace + 1]
         signals: list[str] = []
         base_score = 0.0
-        for sig_name, weight, pat in SIGNAL_RULES:
+        for sig_name, weight, pat in JAVA_SIGNAL_RULES:
             if pat.search(body):
                 signals.append(sig_name)
                 base_score += weight
@@ -409,19 +349,19 @@ def parse_java_file(
             signals.append("exported_entry_lifecycle")
             base_score += 10.0
 
-        has_guard = bool(GUARD_CHECK_RE.search(body))
-        # Multi-signal combination bonus (e.g., intent_deeplink_input + webview_config)
+        has_guard = bool(JAVA_GUARD_CHECK_RE.search(body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
         priority = round(base_score + manifest_bonus + combo_bonus, 2)
 
-        raw_id = f"{rel_path}:{start_line}:{method_name}"
+        raw_id = f"java:{rel_path}:{start_line}:{method_name}"
         node_id = hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:12]
 
         nodes.append(
-            JavaSurfaceNode(
+            SurfaceNode(
                 node_id=node_id,
+                language="java",
                 file_path=rel_path,
-                package_name=package_name,
+                module_name=package_name,
                 class_name=class_name,
                 method_name=method_name,
                 start_line=start_line,
@@ -430,7 +370,7 @@ def parse_java_file(
                 signals=signals,
                 has_guard_check=has_guard,
                 priority_score=priority,
-                manifest_context=manifest_ctx,
+                context=manifest_ctx,
                 snippet=body,
             )
         )

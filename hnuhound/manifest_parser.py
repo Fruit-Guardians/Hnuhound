@@ -195,7 +195,6 @@ def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
                 deeplinks=deeplinks,
             )
             info.components.append(comp)
-            # Keep exported entry if alias + activity share class_name
             prev = info.class_index.get(cls_name)
             if prev is None or (comp.exported and not prev.exported):
                 info.class_index[cls_name] = comp

@@ -1,4 +1,4 @@
-"""Entry point for `python -m java_preprocessor`."""
+"""Entry point for `python -m hnuhound`."""
 
 from .cli import main
 

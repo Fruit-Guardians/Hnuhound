@@ -1,7 +1,7 @@
-"""Information-theoretic ranking, package sharding, and slice compression.
+"""Information-theoretic ranking, multi-language sharding, and IB slice compression.
 
-Extracted and adapted from ArkHound's `info_theory.py` and `repo_sharding.py`
-for zero-dependency Java/Android preprocessing.
+Extracted and generalized from ArkHound's `info_theory.py` and `repo_sharding.py`
+for zero-dependency Java/Kotlin and C/C++ preprocessing.
 """
 
 from __future__ import annotations
@@ -12,9 +12,26 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .java_parser import JavaSurfaceNode
+from .models import SurfaceNode
 
-_JAVA_HIGH_MI_RE = re.compile(
+BUILD_MARKERS: frozenset[str] = frozenset(
+    {
+        "BUILD.gn",
+        "CMakeLists.txt",
+        "Makefile",
+        "Android.bp",
+        "meson.build",
+        "build.gradle",
+        "build.gradle.kts",
+        "pom.xml",
+    }
+)
+
+GENERIC_CONTAINER_DIRS: frozenset[str] = frozenset(
+    {"src", "source", "sources", "include", "inc", "impl", "internal", "main", "java", "cpp"}
+)
+
+_HIGH_MI_JAVA_RE = re.compile(
     r"\b(?:if|else|for|while|switch|case|return|throw|catch|try|"
     r"loadUrl|loadDataWithBaseURL|evaluateJavascript|addJavascriptInterface|JavascriptInterface|"
     r"getIntent|getData|getStringExtra|getParcelableExtra|getQueryParameter|parseUri|"
@@ -24,44 +41,97 @@ _JAVA_HIGH_MI_RE = re.compile(
     r"registerReceiver|sendBroadcast|PendingIntent|checkCallingPermission|getCanonicalPath)\b"
 )
 
-_JAVA_LOW_MI_LOG_RE = re.compile(
+_HIGH_MI_CPP_RE = re.compile(
+    r"\b(?:if|else|for|while|switch|case|return|goto|throw|catch|try|"
+    r"memcpy|memmove|strcpy|strncpy|strcat|sprintf|vsprintf|sscanf|gets|"
+    r"malloc|calloc|realloc|free|new|delete|alloca|reinterpret_cast|const_cast|"
+    r"mutex|lock_guard|unique_lock|shared_lock|pthread_mutex|lock|unlock|"
+    r"OnRemoteRequest|MessageParcel|ReadBuffer|ReadRawData|ReadUint32|ReadInt32|ReadString|ReadFileDescriptor|"
+    r"copy_from_user|copy_to_user|ioctl|kmalloc|kzalloc|vmalloc|mmap|"
+    r"system|popen|execv|execve|dlopen|JNIEXPORT|GetStringUTFChars|RegisterNatives|"
+    r"VerifyPermission|CheckPermission|GetCallingUid|IsSystemApp)\b"
+    r"|->|\[\s*[^\]]+\s*\]"
+)
+
+_LOW_MI_LOG_RE = re.compile(
     r"^\s*(?://.*|/\*.*|\*.*|\*/\s*|"
     r"(?:Log|Timber|Logger|Slog|XLog|HiLog)\.[a-zA-Z]+\s*\(.*|"
-    r"System\.(?:out|err)\.print(?:ln)?\s*\(.*)$"
+    r"System\.(?:out|err)\.print(?:ln)?\s*\(.*|"
+    r"(?:HILOG|ZLOG|ALOG[DIEFW]|DLOG[DIEFW]|SLOG[DIEFW]|LOG_[DIEFW]|PRINT_LOG|HITRACE|BYTRACE)[A-Za-z0-9_]*\s*\(.*)$"
 )
 
 
 @dataclass(slots=True)
-class PackageShard:
-    """Zero-copy logical shard grouped by Java package/directory hierarchy."""
+class ModuleShard:
+    """Zero-copy logical shard grouped by build-unit or package/directory hierarchy."""
 
     shard_id: str
     files: list[str] = field(default_factory=list)
     node_count: int = 0
+    has_build_file: bool = False
 
 
-def partition_java_shards(
+def _has_build_marker(dir_path: Path, cache: dict[Path, bool]) -> bool:
+    cached = cache.get(dir_path)
+    if cached is not None:
+        return cached
+    found = any((dir_path / m).is_file() for m in BUILD_MARKERS)
+    cache[dir_path] = found
+    return found
+
+
+def _normalize_shard_dir(rel_dir: str) -> str:
+    parts = [p for p in rel_dir.replace("\\", "/").split("/") if p and p != "."]
+    while len(parts) > 1 and parts[-1].lower() in GENERIC_CONTAINER_DIRS:
+        parts.pop()
+    return "/".join(parts) if parts else "."
+
+
+def partition_repo_shards(
+    source_root: Path,
     rel_files: list[str],
     *,
     small_threshold: int = 35,
     max_files_per_shard: int = 30,
-) -> dict[str, PackageShard]:
-    """Partition relative POSIX Java file paths into package-aligned shards."""
+) -> dict[str, ModuleShard]:
+    """Partition relative POSIX file paths into build-unit / package-aligned shards."""
     unique_files = sorted(set(rel_files))
     if len(unique_files) <= small_threshold:
-        return {".": PackageShard(shard_id=".", files=unique_files)}
+        return {".": ModuleShard(shard_id=".", files=unique_files, has_build_file=True)}
 
-    # Group at depth 3 (e.g., `com/example/feature`), then subdivide oversized shards
+    resolved_root = source_root.resolve()
+    build_cache: dict[Path, bool] = {}
     buckets: dict[str, list[str]] = {}
+    has_build: dict[str, bool] = {}
+
     for rel in unique_files:
-        parts = rel.split("/")[:-1]
-        sid = "/".join(parts[: min(3, len(parts))]) if parts else "."
+        dir_parts = rel.split("/")[:-1]
+        if not dir_parts:
+            sid, is_bld = ".", False
+        else:
+            sid, is_bld = "", False
+            for depth in range(len(dir_parts), 0, -1):
+                cand_rel = "/".join(dir_parts[:depth])
+                if _has_build_marker(resolved_root / cand_rel, build_cache):
+                    sid = _normalize_shard_dir(cand_rel)
+                    is_bld = True
+                    break
+            if not sid:
+                # Java packages naturally anchor around depth 3 (`com/example/feature`), C/C++ around depth 2-3
+                anchor_depth = 3 if rel.endswith((".java", ".kt")) else 2
+                anchor = list(dir_parts[: min(anchor_depth, len(dir_parts))])
+                while len(anchor) > 1 and anchor[-1].lower() in GENERIC_CONTAINER_DIRS:
+                    anchor.pop()
+                sid = "/".join(anchor) if anchor else "."
         buckets.setdefault(sid, []).append(rel)
+        has_build[sid] = has_build.get(sid, False) or is_bld
 
     final_buckets: dict[str, list[str]] = {}
+    final_build: dict[str, bool] = {}
     for sid, bfiles in buckets.items():
         if len(bfiles) <= max_files_per_shard or sid == ".":
             final_buckets[sid] = bfiles
+            final_build[sid] = has_build.get(sid, False)
             continue
         depth = len(sid.split("/"))
         sub: dict[str, list[str]] = {}
@@ -70,17 +140,24 @@ def partition_java_shards(
             sub_id = "/".join(parts[: depth + 1]) if len(parts) > depth else sid
             sub.setdefault(sub_id, []).append(rel)
         if len(sub) > 1:
-            final_buckets.update(sub)
+            for k, v in sub.items():
+                final_buckets[k] = v
+                final_build[k] = has_build.get(sid, False)
         else:
             final_buckets[sid] = bfiles
+            final_build[sid] = has_build.get(sid, False)
 
     return {
-        sid: PackageShard(shard_id=sid, files=sorted(files))
+        sid: ModuleShard(
+            shard_id=sid,
+            files=sorted(files),
+            has_build_file=final_build.get(sid, False),
+        )
         for sid, files in sorted(final_buckets.items())
     }
 
 
-def assign_shard_id(rel_path: str, shards: dict[str, PackageShard]) -> str:
+def assign_shard_id(rel_path: str, shards: dict[str, ModuleShard]) -> str:
     if "." in shards and len(shards) == 1:
         return "."
     best = "."
@@ -97,11 +174,7 @@ def compute_node_surprisal_bonuses(
     *,
     max_bonus: float = 12.0,
 ) -> dict[str, tuple[float, float]]:
-    """Repo-adaptive Shannon Surprisal bonus over risk-signal families.
-
-    Rare signals (df / N < 0.35) receive higher self-information `I = -log2(p)`
-    so unusual high-risk primitives float above ubiquitous boilerplate.
-    """
+    """Repo-adaptive Shannon Surprisal bonus over risk-signal families."""
     n_nodes = len(signal_map)
     if n_nodes < 4:
         return {}
@@ -130,7 +203,7 @@ def compute_guard_inconsistency_surprisal(
     total_siblings: int,
     max_bonus: float = 14.0,
 ) -> tuple[float, float]:
-    """Conditional surprisal when a method omits guards present in >= 60% of siblings."""
+    """Conditional surprisal when a node omits guards present in >= 60% of sibling functions."""
     if guarded_siblings < 2 or total_siblings < 3:
         return 0.0, 0.0
     p_guard = guarded_siblings / float(total_siblings)
@@ -141,32 +214,29 @@ def compute_guard_inconsistency_surprisal(
     return bonus, round(bits, 3)
 
 
-def compress_java_slice(
+def compress_code_slice(
     code: str,
     start_line: int,
     *,
+    language: str = "java",
     max_lines: int = 80,
 ) -> str:
-    """Compress a long Java method slice while preserving exact 1-based line numbers.
-
-    Always keeps the signature header, closing brace, and high-MI lines (control flow,
-    tagged sinks, guards) while collapsing runs of low-MI logging/comment boilerplate.
-    """
+    """Compress a long Java or C/C++ function slice while preserving exact 1-based line numbers."""
     raw_lines = code.splitlines()
     if len(raw_lines) <= max_lines:
         return "\n".join(f"{start_line + i:>5}: {line}" for i, line in enumerate(raw_lines))
 
+    high_mi_re = _HIGH_MI_JAVA_RE if language == "java" else _HIGH_MI_CPP_RE
     keep = [False] * len(raw_lines)
-    # Keep head (signature/annotations) and tail
     for i in range(min(8, len(raw_lines))):
         keep[i] = True
     for i in range(max(0, len(raw_lines) - 4), len(raw_lines)):
         keep[i] = True
 
     for i, line in enumerate(raw_lines):
-        if _JAVA_LOW_MI_LOG_RE.match(line):
+        if _LOW_MI_LOG_RE.match(line):
             continue
-        if _JAVA_HIGH_MI_RE.search(line):
+        if high_mi_re.search(line):
             keep[i] = True
             if i > 0:
                 keep[i - 1] = True
@@ -194,14 +264,15 @@ def compress_java_slice(
 
 
 def rank_and_enrich_nodes(
-    nodes: list[JavaSurfaceNode],
+    source_root: Path,
+    nodes: list[SurfaceNode],
     rel_files: list[str],
     *,
     compress_snippets: bool = True,
     max_snippet_lines: int = 80,
-) -> tuple[list[JavaSurfaceNode], dict[str, PackageShard]]:
+) -> tuple[list[SurfaceNode], dict[str, ModuleShard]]:
     """Assign shards, apply Shannon & guard-inconsistency surprisal, and sort nodes."""
-    shards = partition_java_shards(rel_files)
+    shards = partition_repo_shards(source_root, rel_files)
     for n in nodes:
         sid = assign_shard_id(n.file_path, shards)
         n.shard_id = sid
@@ -218,7 +289,7 @@ def rank_and_enrich_nodes(
             n.surprisal_bits = bits
 
     # 2. Cross-sibling guard-inconsistency surprisal within the same file
-    by_file: dict[str, list[JavaSurfaceNode]] = {}
+    by_file: dict[str, list[SurfaceNode]] = {}
     for n in nodes:
         by_file.setdefault(n.file_path, []).append(n)
     for grp in by_file.values():
@@ -239,17 +310,22 @@ def rank_and_enrich_nodes(
     # 3. Format/compress snippets with exact line numbers
     for n in nodes:
         if compress_snippets:
-            n.snippet = compress_java_slice(n.snippet, n.start_line, max_lines=max_snippet_lines)
+            n.snippet = compress_code_slice(
+                n.snippet,
+                n.start_line,
+                language=n.language,
+                max_lines=max_snippet_lines,
+            )
         else:
             n.snippet = "\n".join(
                 f"{n.start_line + i:>5}: {line}"
                 for i, line in enumerate(n.snippet.splitlines())
             )
 
-    # 4. Sort by priority descending, with gentle per-file cooldown so one giant file doesn't monopolize top-K
+    # 4. Sort with per-file cooldown so one huge file does not starve other modules
     nodes.sort(key=lambda x: (-x.priority_score, x.file_path, x.start_line))
     file_seen: Counter[str] = Counter()
-    cooled: list[tuple[float, JavaSurfaceNode]] = []
+    cooled: list[tuple[float, SurfaceNode]] = []
     for n in nodes:
         seen = file_seen[n.file_path]
         effective = round(n.priority_score - min(18.0, seen * 3.0), 2)

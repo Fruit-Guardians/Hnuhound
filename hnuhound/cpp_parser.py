@@ -1,0 +1,251 @@
+"""Deterministic C/C++ function chunker and static risk-signal tagger.
+
+Extracted and generalized from ArkHound's `native_sink_parser.py` to support
+standalone C/C++ and JNI native code preprocessing without external dependencies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+
+from .java_parser import find_matching_brace_c_style, offset_to_line
+from .models import SurfaceNode
+
+NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w:]*)\s*\{", re.MULTILINE)
+
+# Matches K&R and Allman multi-line C/C++ function/method definitions (including template qualifiers).
+CPP_FUNC_DEF_RE = re.compile(
+    r"^[ \t]*(?:(?:static|inline|virtual|constexpr|extern|explicit|friend|JNIEXPORT)\s+)*"
+    r"(?:[\w:<>&*,\s]+?[ \t]+)"
+    r"(?:JNICALL[ \t]+)?"
+    r"((?:[A-Za-z_]\w*(?:<[^<>;{}\r\n]{1,80}>)?::)*~?[A-Za-z_]\w*)[ \t]*"
+    r"\(([^;{}]{0,600})\)[ \t]*(?:const[ \t]*)?(?:override[ \t]*)?(?:final[ \t]*)?"
+    r"(?:noexcept(?:\([^)]*\))?[ \t]*)?(?:\r?\n[ \t]*)?\{",
+    re.MULTILINE,
+)
+
+CPP_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "if",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "else",
+        "return",
+        "sizeof",
+        "decltype",
+        "alignof",
+        "namespace",
+        "class",
+        "struct",
+        "union",
+        "enum",
+        "extern",
+        "do",
+        "try",
+        "typedef",
+    }
+)
+
+# Static risk-signal rules for C/C++: (signal_name, base_weight, regex)
+CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
+    (
+        "unsafe_mem_copy",
+        22.0,
+        re.compile(
+            r"\b(?:memcpy|memmove|strcpy|strncpy|strcat|strncat|sprintf|vsprintf|gets|sscanf|scanf)\s*\("
+        ),
+    ),
+    (
+        "alloc_lifecycle",
+        18.0,
+        re.compile(
+            r"\b(?:malloc|calloc|realloc|free|alloca|valloc)\s*\(|"
+            r"\bnew\s*\(\s*(?:std::)?nothrow\s*\)|\bdelete(?:\s*\[\s*\])?\s+[A-Za-z_]"
+        ),
+    ),
+    (
+        "ipc_deserialization",
+        22.0,
+        re.compile(
+            r"\b(?:OnRemoteRequest|OnRemoteMessageRequest|MessageParcel|HdfSbufRead\w*|"
+            r"ReadBuffer|ReadRawData|ReadUnpadBuffer|ReadUint32|ReadInt32|ReadString|"
+            r"ReadFileDescriptor|ReadParcelable|readInplace|readCString)\s*\("
+        ),
+    ),
+    (
+        "kernel_driver_io",
+        22.0,
+        re.compile(
+            r"\b(?:copy_from_user|copy_to_user|__copy_from_user|ioctl|"
+            r"kmalloc|kzalloc|vmalloc|kvmalloc|OsalMemAlloc|OsalMemCalloc|mmap)\s*\("
+        ),
+    ),
+    (
+        "jni_bridge",
+        20.0,
+        re.compile(
+            r"\b(?:JNIEXPORT|JNICALL|Java_[A-Za-z0-9_]+|"
+            r"GetStringUTFChars|GetByteArrayElements|GetPrimitiveArrayCritical|RegisterNatives)\b"
+        ),
+    ),
+    (
+        "command_process",
+        24.0,
+        re.compile(r"\b(?:system|popen|execv|execve|execvp|execl|execlp|dlopen)\s*\("),
+    ),
+    (
+        "concurrency_sync",
+        15.0,
+        re.compile(
+            r"\b(?:std::mutex|pthread_mutex_lock|pthread_mutex_unlock|"
+            r"lock_guard|unique_lock|shared_lock|std::thread|std::async|\.lock\s*\(\s*\)|\.unlock\s*\(\s*\))"
+        ),
+    ),
+    (
+        "file_path_toctou",
+        15.0,
+        re.compile(
+            r"\b(?:access|stat|lstat|fstat|fopen|open|openat|unlink|chmod|chown|rename|realpath)\s*\("
+        ),
+    ),
+    (
+        "json_unchecked_access",
+        16.0,
+        re.compile(
+            r"\bcJSON_GetObjectItem\s*\(|"
+            r"(?:\.at\s*\(\s*\"[^\"\n]{1,64}\"\s*\)|\.get\s*<\s*(?:std::)?(?:string|int\w*|uint\w*|bool)\s*>\s*\(\s*\))"
+        ),
+    ),
+    (
+        "raw_pointer_cast",
+        12.0,
+        re.compile(r"\b(?:reinterpret_cast|const_cast)\s*<"),
+    ),
+)
+
+# Defensive checks used to detect sibling guard inconsistencies
+CPP_GUARD_CHECK_RE = re.compile(
+    r"(?:==\s*(?:nullptr|NULL|0)\b|!=\s*(?:nullptr|NULL|0)\b|"
+    r"\b(?:VerifyPermission|CheckPermission|CheckCallingPermission|GetCallingUid|"
+    r"GetCallingTokenId|IsSystemApp|lock_guard|unique_lock|shared_lock|"
+    r"CHECK_AND_RETURN|CHECK_NULL|ASSERT|if\s*\(\s*!|if\s*\([^;\n]{1,60}(?:<=?|>=?)\s*0\b))"
+)
+
+
+def _detect_cpp_language(file_path: Path) -> str:
+    ext = file_path.suffix.lower()
+    if ext == ".c":
+        return "c"
+    return "cpp"
+
+
+def _split_qualified_symbol(raw_symbol: str, fallback_class: str) -> tuple[str, str]:
+    if "::" in raw_symbol:
+        cls, meth = raw_symbol.rsplit("::", 1)
+        return cls, meth
+    return fallback_class, raw_symbol
+
+
+def parse_cpp_file(
+    file_path: Path,
+    source_root: Path,
+    *,
+    min_func_lines: int = 2,
+    max_file_bytes: int = 512_000,
+) -> list[SurfaceNode]:
+    """Parse a single C/C++/header file and extract function-level `SurfaceNode` items."""
+    try:
+        size = file_path.stat().st_size
+        if size == 0 or size > max_file_bytes:
+            return []
+        text = file_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    try:
+        rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
+    except ValueError:
+        rel_path = file_path.as_posix()
+
+    lang = _detect_cpp_language(file_path)
+    ns_m = NAMESPACE_RE.search(text)
+    module_name = ns_m.group(1) if ns_m else str(Path(rel_path).parent).replace("\\", "/")
+    if module_name == ".":
+        module_name = ""
+
+    is_header = file_path.suffix.lower() in {".h", ".hpp", ".hh", ".hxx"}
+    is_client_proxy = "/client/" in f"/{rel_path.lower()}/"
+
+    nodes: list[SurfaceNode] = []
+    seen_spans: set[tuple[int, int]] = set()
+
+    for m in CPP_FUNC_DEF_RE.finditer(text):
+        raw_sym = m.group(1).strip()
+        bare_name = raw_sym.rsplit("::", 1)[-1].lstrip("~")
+        if bare_name in CPP_KEYWORDS:
+            continue
+
+        open_brace = m.end() - 1
+        close_brace = find_matching_brace_c_style(text, open_brace)
+        if close_brace == -1:
+            continue
+
+        start_line = offset_to_line(text, m.start())
+        end_line = offset_to_line(text, close_brace)
+        line_count = end_line - start_line + 1
+        if line_count < min_func_lines:
+            continue
+
+        span = (start_line, end_line)
+        if span in seen_spans:
+            continue
+        seen_spans.add(span)
+
+        body = text[m.start() : close_brace + 1]
+        signals: list[str] = []
+        base_score = 0.0
+        for sig_name, weight, pat in CPP_SIGNAL_RULES:
+            if pat.search(body):
+                signals.append(sig_name)
+                base_score += weight
+
+        if not signals:
+            continue
+
+        has_guard = bool(CPP_GUARD_CHECK_RE.search(body))
+        combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
+        # Mild downweight for client-side proxy wrappers (ArkHound server-first prior)
+        proxy_penalty = -6.0 if is_client_proxy else 0.0
+        priority = round(max(1.0, base_score + combo_bonus + proxy_penalty), 2)
+
+        cls_name, meth_name = _split_qualified_symbol(raw_sym, file_path.stem)
+        raw_id = f"{lang}:{rel_path}:{start_line}:{raw_sym}"
+        node_id = hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:12]
+
+        nodes.append(
+            SurfaceNode(
+                node_id=node_id,
+                language=lang,
+                file_path=rel_path,
+                module_name=module_name,
+                class_name=cls_name,
+                method_name=meth_name,
+                start_line=start_line,
+                end_line=end_line,
+                line_count=line_count,
+                signals=signals,
+                has_guard_check=has_guard,
+                priority_score=priority,
+                context={
+                    "is_header": is_header,
+                    "is_client_proxy": is_client_proxy,
+                },
+                snippet=body,
+            )
+        )
+
+    return nodes

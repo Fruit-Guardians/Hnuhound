@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hnuhound"
+version = "0.2.0"
+description = "Standalone zero-dependency Java/Android & C/C++ static code preprocessor extracted from ArkHound"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+hnuhound = "hnuhound.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hnuhound*"]

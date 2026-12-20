@@ -1,4 +1,4 @@
-"""Standalone CLI for Java/Android static code preprocessing."""
+"""Standalone CLI for multi-language (Java/Android + C/C++) static code preprocessing."""
 
 from __future__ import annotations
 
@@ -10,50 +10,63 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .fs_walk import index_java_sources
-from .java_parser import JavaSurfaceNode, parse_java_file
+from .cpp_parser import parse_cpp_file
+from .fs_walk import index_sources
+from .java_parser import parse_java_file
 from .manifest_parser import ManifestInfo, parse_android_manifest
-from .ranking import PackageShard, rank_and_enrich_nodes
+from .models import SurfaceNode
+from .ranking import rank_and_enrich_nodes
 
 
 def run_preprocess(
     source_root: Path,
     *,
+    languages: str = "all",
     manifest_path: Path | None = None,
     include_packages: list[str] | None = None,
     exclude_packages: list[str] | None = None,
     use_default_excludes: bool = True,
     include_tests: bool = False,
+    include_headers: bool = True,
     max_files: int | None = None,
     top_k: int = 200,
     compress_snippets: bool = True,
     max_snippet_lines: int = 80,
 ) -> dict[str, Any]:
-    """Run the full zero-token Java preprocessing pipeline and return structured results."""
+    """Run the zero-token Java + C/C++ preprocessing pipeline and return structured results."""
     t0 = time.perf_counter()
-    repo_index = index_java_sources(
+    repo_index = index_sources(
         source_root,
+        languages=languages,
         include_packages=include_packages,
         exclude_packages=exclude_packages,
         use_default_excludes=use_default_excludes,
         include_tests=include_tests,
+        include_headers=include_headers,
         max_files=max_files,
         explicit_manifest=manifest_path,
     )
     manifest: ManifestInfo = parse_android_manifest(repo_index.manifest_path)
 
     rel_files: list[str] = []
-    all_nodes: list[JavaSurfaceNode] = []
-    for fpath in repo_index.java_files:
+    all_nodes: list[SurfaceNode] = []
+
+    def _rel(p: Path) -> str:
         try:
-            rel_files.append(fpath.resolve().relative_to(repo_index.source_root).as_posix())
+            return p.resolve().relative_to(repo_index.source_root).as_posix()
         except ValueError:
-            rel_files.append(fpath.as_posix())
-        all_nodes.extend(
-            parse_java_file(fpath, repo_index.source_root, manifest=manifest)
-        )
+            return p.as_posix()
+
+    for fpath in repo_index.java_files:
+        rel_files.append(_rel(fpath))
+        all_nodes.extend(parse_java_file(fpath, repo_index.source_root, manifest=manifest))
+
+    for fpath in repo_index.all_c_cpp_files:
+        rel_files.append(_rel(fpath))
+        all_nodes.extend(parse_cpp_file(fpath, repo_index.source_root))
 
     ranked_nodes, shards = rank_and_enrich_nodes(
+        repo_index.source_root,
         all_nodes,
         rel_files,
         compress_snippets=compress_snippets,
@@ -62,7 +75,9 @@ def run_preprocess(
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     signal_counts: Counter[str] = Counter()
+    lang_counts: Counter[str] = Counter()
     for n in ranked_nodes:
+        lang_counts[n.language] += 1
         for s in n.signals:
             signal_counts[s] += 1
 
@@ -70,13 +85,18 @@ def run_preprocess(
     return {
         "stats": {
             "source_root": str(repo_index.source_root),
+            "languages_mode": languages,
             "manifest_path": str(repo_index.manifest_path) if repo_index.manifest_path else None,
             "java_files_scanned": len(repo_index.java_files),
             "kotlin_files_found": len(repo_index.kotlin_files),
+            "c_files_scanned": len(repo_index.c_files),
+            "cpp_files_scanned": len(repo_index.cpp_files),
+            "header_files_scanned": len(repo_index.header_files),
             "skipped_third_party_dirs": repo_index.skipped_third_party_dirs,
             "shards_count": len(shards),
             "total_nodes": len(ranked_nodes),
             "exported_nodes": len(top_nodes),
+            "nodes_by_language": dict(lang_counts.most_common()),
             "elapsed_ms": elapsed_ms,
             "signal_counts": dict(signal_counts.most_common()),
         },
@@ -86,6 +106,7 @@ def run_preprocess(
                 "shard_id": sh.shard_id,
                 "file_count": len(sh.files),
                 "node_count": sh.node_count,
+                "has_build_file": sh.has_build_file,
             }
             for sh in sorted(shards.values(), key=lambda x: (-x.node_count, x.shard_id))
         ],
@@ -97,17 +118,19 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
     """Render a compact Markdown index of shards, manifest entries, and top nodes."""
     st = result["stats"]
     mf = result["manifest"]
-    nodes: list[JavaSurfaceNode] = result["nodes"]
+    nodes: list[SurfaceNode] = result["nodes"]
 
     lines: list[str] = [
-        "# Java Static Preprocessing Report",
+        "# Hnuhound Static Preprocessing Report",
         "",
         "## Overview",
         f"- **Source root**: `{st['source_root']}`",
+        f"- **Languages mode**: `{st['languages_mode']}`",
+        f"- **Files scanned**: Java `{st['java_files_scanned']}` | C `{st['c_files_scanned']}` | C++ `{st['cpp_files_scanned']}` | Headers `{st['header_files_scanned']}` (skipped third-party dirs: `{st['skipped_third_party_dirs']}`)",
         f"- **Manifest**: `{st['manifest_path'] or 'None'}`",
-        f"- **Java files scanned**: `{st['java_files_scanned']}` (skipped third-party dirs: `{st['skipped_third_party_dirs']}`)",
         f"- **Shards**: `{st['shards_count']}`",
-        f"- **Total tagged methods**: `{st['total_nodes']}` (exported top-K: `{st['exported_nodes']}`)",
+        f"- **Total tagged functions/methods**: `{st['total_nodes']}` (exported top-K: `{st['exported_nodes']}`)",
+        f"- **Nodes by language**: `{st['nodes_by_language']}`",
         f"- **Elapsed**: `{st['elapsed_ms']} ms`",
         "",
     ]
@@ -115,7 +138,7 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
     if mf.get("package_name") or mf.get("exported_components_count"):
         lines.extend(
             [
-                "## Manifest Summary",
+                "## Android Manifest Summary",
                 f"- **Package**: `{mf.get('package_name') or 'unknown'}`",
                 f"- **debuggable**: `{mf.get('debuggable')}` | **allowBackup**: `{mf.get('allow_backup')}` | **usesCleartextTraffic**: `{mf.get('uses_cleartext_traffic')}`",
                 f"- **Exported components**: `{mf.get('exported_components_count', 0)}` / `{mf.get('total_components', 0)}`",
@@ -131,14 +154,14 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             lines.append(f"| `{sig}` | {cnt} |")
         lines.append("")
 
-    lines.append(f"## Top Ranked Method Nodes (showing up to {max_preview_nodes})")
-    lines.append("| # | Score | File:Lines | Symbol | Signals | Guard |")
-    lines.append("| ---: | ---: | --- | --- | --- | :---: |")
+    lines.append(f"## Top Ranked Nodes (showing up to {max_preview_nodes})")
+    lines.append("| # | Lang | Score | File:Lines | Symbol | Signals | Guard |")
+    lines.append("| ---: | :---: | ---: | --- | --- | --- | :---: |")
     for idx, n in enumerate(nodes[:max_preview_nodes], start=1):
         sigs = ", ".join(f"`{s}`" for s in n.signals)
         guard = "Y" if n.has_guard_check else "N"
         lines.append(
-            f"| {idx} | {n.priority_score:.1f} | `{n.file_path}:{n.start_line}-{n.end_line}` | `{n.symbol}` | {sigs} | {guard} |"
+            f"| {idx} | `{n.language}` | {n.priority_score:.1f} | `{n.file_path}:{n.start_line}-{n.end_line}` | `{n.symbol}` | {sigs} | {guard} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -174,20 +197,26 @@ def _split_csv(val: str | None) -> list[str]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="java_preprocessor",
-        description="Standalone Java/Android zero-token static code preprocessor (extracted from ArkHound).",
+        prog="hnuhound",
+        description="Hnuhound: Standalone Java/Android & C/C++ zero-token static code preprocessor.",
     )
-    p.add_argument("--sources", required=True, type=Path, help="Path to Java source root directory")
+    p.add_argument("--sources", required=True, type=Path, help="Path to source root directory")
+    p.add_argument(
+        "--languages",
+        choices=("all", "java", "cpp"),
+        default="all",
+        help="Languages to preprocess (default: all = Java + C/C++)",
+    )
     p.add_argument("--manifest", type=Path, default=None, help="Optional path to AndroidManifest.xml")
     p.add_argument(
         "--include-packages",
         default="",
-        help="Comma-separated package prefixes to include (e.g. com.example.app,com.example.core)",
+        help="Comma-separated package/directory prefixes to include (e.g. com.example.app,services/audio)",
     )
     p.add_argument(
         "--exclude-packages",
         default="",
-        help="Comma-separated extra package prefixes to exclude",
+        help="Comma-separated extra package/directory prefixes to exclude",
     )
     p.add_argument(
         "--no-default-excludes",
@@ -195,8 +224,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable built-in third-party SDK package exclusions",
     )
     p.add_argument("--include-tests", action="store_true", help="Include test/mock directories")
+    p.add_argument("--no-headers", action="store_true", help="Skip C/C++ header files (.h/.hpp)")
     p.add_argument("--max-files", type=int, default=None, help="Optional cap on scanned files")
-    p.add_argument("--top-k", type=int, default=200, help="Max ranked nodes to write (0 = all)")
+    p.add_argument("--top-k", type=int, default=200, help="Max ranked nodes to export (0 = all)")
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
@@ -212,11 +242,13 @@ def main(argv: list[str] | None = None) -> int:
 
     res = run_preprocess(
         args.sources,
+        languages=args.languages,
         manifest_path=args.manifest,
         include_packages=_split_csv(args.include_packages),
         exclude_packages=_split_csv(args.exclude_packages),
         use_default_excludes=not args.no_default_excludes,
         include_tests=args.include_tests,
+        include_headers=not args.no_headers,
         max_files=args.max_files,
         top_k=args.top_k,
         compress_snippets=not args.no_compress,
@@ -226,8 +258,9 @@ def main(argv: list[str] | None = None) -> int:
 
     st = res["stats"]
     print(
-        f"[OK] Scanned {st['java_files_scanned']} Java files in {st['elapsed_ms']} ms "
-        f"(skipped {st['skipped_third_party_dirs']} third-party dirs) -> "
+        f"[OK] Scanned Java={st['java_files_scanned']}, C={st['c_files_scanned']}, "
+        f"C++={st['cpp_files_scanned']}, Headers={st['header_files_scanned']} "
+        f"in {st['elapsed_ms']} ms (skipped {st['skipped_third_party_dirs']} third-party dirs) -> "
         f"{st['total_nodes']} nodes ({st['exported_nodes']} exported) across {st['shards_count']} shards."
     )
     print(f"[OK] Wrote summary.json, nodes.json, and report.md to {args.out_dir.resolve()}")

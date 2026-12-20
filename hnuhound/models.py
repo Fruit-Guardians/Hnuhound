@@ -1,0 +1,61 @@
+"""Shared data models for multi-language static preprocessing."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(slots=True)
+class SurfaceNode:
+    """Single preprocessed function/method node across Java or C/C++."""
+
+    node_id: str
+    language: str  # "java" | "c" | "cpp"
+    file_path: str  # Repo-relative POSIX path
+    module_name: str  # Java package name or C/C++ namespace/dir
+    class_name: str  # Java class name or C++ class/file stem
+    method_name: str
+    start_line: int
+    end_line: int
+    line_count: int
+    signals: list[str] = field(default_factory=list)
+    has_guard_check: bool = False
+    priority_score: float = 0.0
+    surprisal_bits: float = 0.0
+    guard_inconsistency_bits: float = 0.0
+    shard_id: str = "."
+    context: dict[str, Any] = field(default_factory=dict)
+    snippet: str = ""
+
+    @property
+    def symbol(self) -> str:
+        if self.language == "java":
+            return f"{self.class_name}.{self.method_name}" if self.class_name else self.method_name
+        if self.class_name and "::" not in self.method_name:
+            return f"{self.class_name}::{self.method_name}"
+        return self.method_name
+
+    def to_dict(self, *, include_snippet: bool = True) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "node_id": self.node_id,
+            "language": self.language,
+            "file_path": self.file_path,
+            "module_name": self.module_name,
+            "class_name": self.class_name,
+            "method_name": self.method_name,
+            "symbol": self.symbol,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "line_count": self.line_count,
+            "signals": self.signals,
+            "has_guard_check": self.has_guard_check,
+            "priority_score": self.priority_score,
+            "surprisal_bits": self.surprisal_bits,
+            "guard_inconsistency_bits": self.guard_inconsistency_bits,
+            "shard_id": self.shard_id,
+            "context": self.context,
+        }
+        if include_snippet:
+            out["snippet"] = self.snippet
+        return out
