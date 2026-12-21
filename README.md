@@ -83,6 +83,13 @@ python -m hnuhound --sources /path/to/cpp_src --languages cpp --build-paired-dat
 
 # 基于审查反馈进行误报簇压制与全仓同源变体挖掘（feedback.json 格式：{"tp": [...], "fp": [...]}）
 python -m hnuhound --sources /path/to/cpp_src --languages cpp --feedback ./feedback.json --out-dir ./preprocess_out
+
+# 多轮迭代审计：排除已挖过的洞（支持符号名、node_id、file:line、簇ID、通配符，或直接传 txt / json / 上轮 nodes.json）
+python -m hnuhound --sources /path/to/cpp_src --exclude-nodes "ZipFile::UnzipWithInflated,src/zip_file.cpp:553" --out-dir ./round2_out
+python -m hnuhound --sources /path/to/cpp_src --exclude-file ./audited.txt --out-dir ./round2_out
+
+# 强组合：用已挖出的 TP 驱动全仓同源变体提权，并自动把已确认的 TP/FP 从新榜单隐藏，让新变体直接登顶
+python -m hnuhound --sources /path/to/cpp_src --feedback ./feedback.json --exclude-feedback --out-dir ./round2_out
 ```
 
 也可本地可编辑安装后直接使用 `hnuhound` 命令：

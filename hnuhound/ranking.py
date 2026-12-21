@@ -27,6 +27,7 @@ from .data_pipeline import (
     apply_feedback_rerank,
     build_paired_fix_dataset,
     cluster_root_causes,
+    filter_excluded_nodes,
     structural_hash,
     train_pairwise_ltr,
 )
@@ -404,6 +405,8 @@ def rank_and_enrich_nodes(
     use_git_churn: bool = True,
     mine_git_features: bool = False,
     feedback: dict[str, list[str]] | None = None,
+    exclude_patterns: list[str] | None = None,
+    exclude_feedback: bool = False,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
     base_rate_intercept: float = -1.65,
@@ -694,12 +697,24 @@ def rank_and_enrich_nodes(
 
     # 3b. Vendored Multi-Plugin Duplicate Collapse + Structural Shingle Root-Cause Clustering
     nodes, vendored_dups_collapsed = _deduplicate_vendored_nodes(nodes)
+    all_nodes_for_chains = list(nodes)
     root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
     feedback_meta: dict[str, Any] = {"enabled": False}
     if feedback:
         nodes, feedback_meta = apply_feedback_rerank(
             nodes, feedback, base_rate_intercept=base_rate_intercept
         )
+        root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
+
+    # 3b-ii. Exclude already-audited / baseline findings AFTER context & variant propagation
+    eff_excludes: list[str] = list(exclude_patterns or [])
+    if exclude_feedback and feedback:
+        for n in nodes:
+            if n.context.get("feedback_status") in {"confirmed_tp", "confirmed_fp"}:
+                eff_excludes.append(n.node_id)
+    excluded_meta: dict[str, Any] = {"enabled": False, "excluded_count": 0}
+    if eff_excludes:
+        nodes, excluded_meta = filter_excluded_nodes(nodes, eff_excludes)
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
     # 3c. Optional PrimeVul-style Clean Paired Dataset Builder + Chronological Pairwise LTR
@@ -789,7 +804,8 @@ def rank_and_enrich_nodes(
         )
 
     # 7. Bottom-Up Call-Chain Bundles (LLMDFA 2024 / RepoAudit 2025)
-    call_chain_bundles = build_call_chain_bundles(ordered, nodes, directed_edges, max_bundles=30)
+    # Keep full pre-exclusion node lookup so upstream/downstream call context remains intact
+    call_chain_bundles = build_call_chain_bundles(ordered, all_nodes_for_chains, directed_edges, max_bundles=30)
 
     k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)
     nonzero_ace = sum(1 for n in nodes if abs(float(n.causal_analysis.get("ace", 0.0))) > 1e-6)
@@ -816,6 +832,7 @@ def rank_and_enrich_nodes(
         "constant_caller_attenuated_nodes": len(const_caller_hits),
         "sort_by": sort_by,
         "feedback_rerank": feedback_meta,
+        "excluded_findings": excluded_meta,
         "paired_dataset": paired_dataset_meta,
         "pairwise_ltr": pairwise_ltr_meta,
         "base_rate_intercept": base_rate_intercept,

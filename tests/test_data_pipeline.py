@@ -20,6 +20,8 @@ from hnuhound.data_pipeline import (
     apply_feedback_rerank,
     cluster_root_causes,
     evaluate_pairwise_win_rate,
+    filter_excluded_nodes,
+    load_exclude_patterns,
     normalize_code_skeleton,
     train_pairwise_ltr,
 )
@@ -266,6 +268,93 @@ int32_t StubB::OnRemoteRequest(uint32_t code, MessageParcel &data, MessageParcel
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary["theory"]["feedback_rerank"]["enabled"])
             self.assertEqual(summary["theory"]["root_cause_clustering"]["redundant_nodes_collapsed"], 1)
+
+    def test_exclude_nodes_baseline_file_and_exclude_feedback_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "zip_mod.cpp").write_text(
+                """
+bool ZipA::UnzipBug(FILE *fp, uint8_t *buf) {
+    while (true) {
+        int r = unzReadCurrentFile(fp, buf, 4096);
+        if (r <= 0) break;
+        fwrite(buf, 1, r, out);
+    }
+    return true;
+}
+bool ZipB::UnzipVariant(FILE *fp, uint8_t *buf) {
+    while (true) {
+        int n = unzReadCurrentFile(fp, buf, 8192);
+        if (n <= 0) break;
+        fwrite(buf, 1, n, dst);
+    }
+    return true;
+}
+void Other::CopyRaw(char *dst, char *src, size_t n) {
+    char *p = (char *)malloc(n);
+    memcpy(p, src, n);
+}
+""",
+                encoding="utf-8",
+            )
+            # 1. Test --feedback + --exclude-feedback: ZipA::UnzipBug promotes ZipB::UnzipVariant and then hides ZipA::UnzipBug!
+            fb_file = root / "fb.json"
+            fb_file.write_text(json.dumps({"tp": ["ZipA::UnzipBug"], "fp": []}), encoding="utf-8")
+            out1 = root / "out1"
+            rc1 = cli_main(
+                [
+                    "--sources", str(src),
+                    "--languages", "cpp",
+                    "--no-git-churn",
+                    "--feedback", str(fb_file),
+                    "--exclude-feedback",
+                    "--out-dir", str(out1),
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            nodes1 = json.loads((out1 / "nodes.json").read_text(encoding="utf-8"))
+            syms1 = [n["symbol"] for n in nodes1]
+            self.assertNotIn("ZipA::UnzipBug", syms1)
+            self.assertEqual(syms1[0], "ZipB::UnzipVariant")
+            self.assertEqual(nodes1[0]["context"]["feedback_rerank"]["variant_of"], "ZipA::UnzipBug")
+
+            # 2. Test --exclude-file using plain .txt + --exclude-nodes inline glob
+            ign_txt = root / "audited.txt"
+            ign_txt.write_text("# Already reported\nZipB::UnzipVariant\n", encoding="utf-8")
+            out2 = root / "out2"
+            rc2 = cli_main(
+                [
+                    "--sources", str(src),
+                    "--languages", "cpp",
+                    "--no-git-churn",
+                    "--exclude-file", str(ign_txt),
+                    "--exclude-nodes", "ZipA::*",
+                    "--out-dir", str(out2),
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            nodes2 = json.loads((out2 / "nodes.json").read_text(encoding="utf-8"))
+            self.assertEqual([n["symbol"] for n in nodes2], ["Other::CopyRaw"])
+
+            # 3. Test using previous nodes.json directly as baseline --exclude-file
+            pats = load_exclude_patterns(exclude_file=out2 / "nodes.json")
+            self.assertEqual(len(pats), 1)
+            out3 = root / "out3"
+            rc3 = cli_main(
+                [
+                    "--sources", str(src),
+                    "--languages", "cpp",
+                    "--no-git-churn",
+                    "--exclude-file", str(out2 / "nodes.json"),
+                    "--out-dir", str(out3),
+                ]
+            )
+            self.assertEqual(rc3, 0)
+            nodes3 = json.loads((out3 / "nodes.json").read_text(encoding="utf-8"))
+            self.assertNotIn("Other::CopyRaw", [n["symbol"] for n in nodes3])
+            self.assertEqual(len(nodes3), 2)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .cpp_parser import parse_cpp_file
+from .data_pipeline import load_exclude_patterns
 from .fs_walk import index_sources
 from .java_parser import parse_java_file
 from .js_parser import parse_js_file
@@ -57,6 +58,9 @@ def run_preprocess(
     use_git_churn: bool = True,
     mine_git_features: bool = False,
     feedback: dict[str, list[str]] | None = None,
+    exclude_nodes: list[str] | None = None,
+    exclude_file: Path | None = None,
+    exclude_feedback: bool = False,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
 ) -> dict[str, Any]:
@@ -163,6 +167,7 @@ def run_preprocess(
             all_nodes.extend(parsed)
 
     total_before_selection = len(all_nodes)
+    exclude_patterns = load_exclude_patterns(exclude_file=exclude_file, inline_patterns=exclude_nodes)
     ranked_nodes, shards, theory_meta = rank_and_enrich_nodes(
         repo_index.source_root,
         all_nodes,
@@ -174,6 +179,8 @@ def run_preprocess(
         use_git_churn=use_git_churn,
         mine_git_features=mine_git_features,
         feedback=feedback,
+        exclude_patterns=exclude_patterns,
+        exclude_feedback=exclude_feedback,
         build_paired_dataset=build_paired_dataset,
         sort_by=sort_by,
     )
@@ -294,6 +301,14 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             f"- **Interactive Feedback Re-Rank**: TP=`{fb.get('confirmed_tp_matched', [])}` | "
             f"FP=`{fb.get('confirmed_fp_matched', [])}` | variants promoted=`{fb.get('variants_promoted', 0)}` | "
             f"nodes suppressed=`{fb.get('nodes_suppressed', 0)}`",
+        )
+    ex = th.get("excluded_findings") or {}
+    if ex.get("enabled"):
+        sample_ex = ex.get("excluded_findings") or []
+        lines.insert(
+            -2,
+            f"- **Excluded Audited Findings**: `{ex.get('excluded_count', 0)}` hidden "
+            f"(rules: `{ex.get('patterns_count', 0)}`, sample: `{sample_ex[:5]}`)",
         )
 
     if mf.get("package_name") or mf.get("exported_components_count"):
@@ -540,6 +555,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional JSON file with analyst labels {'tp': [...], 'fp': [...]} for Z-Ranking & Variant Hunting",
     )
     p.add_argument(
+        "--exclude-nodes",
+        default="",
+        help="Comma-separated already-audited findings to hide (node_id, symbol, method, file_path, file:line, cluster_id, or glob)",
+    )
+    p.add_argument(
+        "--exclude-file",
+        type=Path,
+        default=None,
+        help="Optional baseline ignore file (.txt one-per-line, .json list/dict, or a previous nodes.json) of already-audited findings",
+    )
+    p.add_argument(
+        "--exclude-feedback",
+        action="store_true",
+        help="When --feedback is set, hide confirmed TP/FP nodes from the new report after promoting variants and suppressing FP families",
+    )
+    p.add_argument(
         "--sort-by",
         choices=("score", "celf"),
         default="score",
@@ -571,6 +602,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ERROR] Failed to parse feedback JSON: {exc}", file=sys.stderr)
             return 2
 
+    if args.exclude_file is not None and not args.exclude_file.is_file():
+        print(f"[ERROR] Exclude file not found: {args.exclude_file}", file=sys.stderr)
+        return 2
+
     res = run_preprocess(
         source_paths[0] if len(source_paths) == 1 else source_paths,
         languages=args.languages,
@@ -589,6 +624,9 @@ def main(argv: list[str] | None = None) -> int:
         use_git_churn=not args.no_git_churn,
         mine_git_features=args.mine_git_features,
         feedback=feedback_payload,
+        exclude_nodes=_split_csv(args.exclude_nodes),
+        exclude_file=args.exclude_file,
+        exclude_feedback=args.exclude_feedback,
         build_paired_dataset=args.build_paired_dataset,
         sort_by=args.sort_by,
     )

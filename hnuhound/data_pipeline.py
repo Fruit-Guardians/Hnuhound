@@ -28,7 +28,9 @@ static-analysis data management primitives:
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import json
 import math
 import os
 import re
@@ -839,3 +841,139 @@ def apply_feedback_rerank(
         "nodes_suppressed": fps_suppressed,
     }
     return reranked, meta
+
+
+# ===========================================================================
+# 5. AUDIT BASELINE / ALREADY-AUDITED FINDING EXCLUSION
+# ===========================================================================
+
+
+def load_exclude_patterns(
+    exclude_file: Path | None = None,
+    inline_patterns: list[str] | None = None,
+) -> list[str]:
+    """Load node/finding exclusion patterns from CLI CSV and/or a baseline ignore file.
+
+    Supported `--exclude-file` formats:
+    - Plain text (`.txt` / `.ignore`): one pattern per line, `#` comments allowed.
+    - JSON list of strings: `["ZipFile::UnzipWithInflated", "src/foo.cpp:42"]`.
+    - JSON Hnuhound `nodes.json` baseline (list of node dicts with `node_id` / `symbol`).
+    - JSON dict with any of keys `exclude`, `audited`, `ignore`, `baseline`, `tp`, `fp`.
+    """
+    patterns: list[str] = []
+    for item in inline_patterns or []:
+        s = item.strip()
+        if s:
+            patterns.append(s)
+
+    if exclude_file is not None and exclude_file.is_file():
+        raw = exclude_file.read_text(encoding="utf-8").strip()
+        if raw:
+            parsed_json: Any = None
+            if exclude_file.suffix.lower() == ".json" or raw.startswith(("[", "{")):
+                try:
+                    parsed_json = json.loads(raw)
+                except ValueError:
+                    parsed_json = None
+
+            if isinstance(parsed_json, list):
+                for entry in parsed_json:
+                    if isinstance(entry, str) and entry.strip():
+                        patterns.append(entry.strip())
+                    elif isinstance(entry, dict):
+                        nid = str(entry.get("node_id") or "").strip()
+                        sym = str(entry.get("symbol") or "").strip()
+                        fp = str(entry.get("file_path") or "").strip()
+                        sl = entry.get("start_line")
+                        if nid:
+                            patterns.append(nid)
+                        elif fp and sl is not None:
+                            patterns.append(f"{fp}:{sl}")
+                        elif sym:
+                            patterns.append(sym)
+            elif isinstance(parsed_json, dict):
+                for key in ("exclude", "audited", "ignore", "baseline", "nodes", "tp", "fp"):
+                    vals = parsed_json.get(key)
+                    if isinstance(vals, list):
+                        for v in vals:
+                            if isinstance(v, str) and v.strip():
+                                patterns.append(v.strip())
+            else:
+                for line in raw.splitlines():
+                    cleaned = line.split("#", 1)[0].strip()
+                    if cleaned:
+                        patterns.append(cleaned)
+
+    # Preserve order while deduplicating
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in patterns:
+        norm = p.replace("\\", "/")
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _node_matches_exclude_pattern(node: SurfaceNode, pat: str) -> bool:
+    fp = node.file_path.replace("\\", "/")
+    fp_line = f"{fp}:{node.start_line}"
+    cid = str(node.context.get("cluster_id") or "")
+
+    # Exact match against node_id, symbol, method_name, file_path, file:line, or cluster_id
+    if pat in {node.node_id, node.symbol, node.method_name, fp, fp_line}:
+        return True
+    if cid and pat == cid:
+        return True
+
+    # Glob match when wildcard is present
+    if "*" in pat or "?" in pat:
+        return (
+            fnmatch.fnmatch(node.symbol, pat)
+            or fnmatch.fnmatch(fp, pat)
+            or fnmatch.fnmatch(fp_line, pat)
+            or fnmatch.fnmatch(node.method_name, pat)
+        )
+
+    # Suffix match for relative file or file:line (e.g. `zip_file.cpp:553` or `src/zip_file.cpp`)
+    if "/" in pat or ":" in pat or pat.endswith((".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp", ".js", ".ts", ".php")):
+        if fp.endswith("/" + pat) or fp_line.endswith("/" + pat):
+            return True
+        if ":" in pat:
+            p_file, p_line = pat.rsplit(":", 1)
+            if p_line.isdigit():
+                ln = int(p_line)
+                if (fp == p_file or fp.endswith("/" + p_file)) and node.start_line <= ln <= node.end_line:
+                    return True
+
+    return False
+
+
+def filter_excluded_nodes(
+    nodes: list[SurfaceNode],
+    patterns: list[str],
+) -> tuple[list[SurfaceNode], dict[str, Any]]:
+    """Filter out already-audited / ignored findings after full-repo context enrichment."""
+    clean_pats = [p.strip().replace("\\", "/") for p in patterns if p and p.strip()]
+    if not clean_pats:
+        return nodes, {"enabled": False, "excluded_count": 0}
+
+    kept: list[SurfaceNode] = []
+    excluded_syms: list[str] = []
+    excluded_count = 0
+
+    for n in nodes:
+        if any(_node_matches_exclude_pattern(n, pat) for pat in clean_pats):
+            excluded_count += 1
+            if len(excluded_syms) < 50:
+                excluded_syms.append(f"{n.symbol} ({n.file_path}:{n.start_line})")
+        else:
+            kept.append(n)
+
+    meta = {
+        "enabled": True,
+        "patterns_count": len(clean_pats),
+        "excluded_count": excluded_count,
+        "excluded_findings": excluded_syms,
+    }
+    return kept, meta
