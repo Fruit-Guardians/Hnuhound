@@ -621,6 +621,33 @@ def enrich_interprocedural_callgraph(
         if linked:
             callee_links[caller.node_id] = linked
 
+    # Auto-connect exported Android/component lifecycle entries to same-file & inner-class handler methods
+    # (e.g., exported MiotStoreMainActivity -> inner WebViewClient / handleIntent / loadUrl handlers)
+    by_file_nodes: dict[str, list[SurfaceNode]] = {}
+    for n in nodes:
+        by_file_nodes.setdefault(n.file_path, []).append(n)
+    for caller in nodes:
+        if not caller.context.get("exported"):
+            continue
+        siblings = by_file_nodes.get(caller.file_path, [])
+        if caller.class_name:
+            inner_prefix = caller.class_name + "$"
+            siblings = list(siblings) + [
+                cand for cand in nodes
+                if cand.file_path != caller.file_path and cand.class_name.startswith(inner_prefix)
+            ]
+        for sib in siblings:
+            if sib.node_id == caller.node_id:
+                continue
+            ek = (caller.node_id, sib.node_id)
+            if ek in seen_edges:
+                continue
+            seen_edges.add(ek)
+            callee_links.setdefault(caller.node_id, []).append(sib)
+            caller_counts[sib.node_id] += 1
+            directed_edges.append(ek)
+            total_edges += 1
+
     # Forward 2-hop BFS from exposed entry nodes (Entry -> Callee -> Callee)
     entry_ids = set(entry_node_ids or ())
     entry_dist: dict[str, int] = {eid: 0 for eid in entry_ids if eid in node_by_id}
@@ -649,8 +676,9 @@ def enrich_interprocedural_callgraph(
         callees = callee_links.get(n.node_id, [])
         risky_callees = sorted(callees, key=lambda c: -c.priority_score)[:4]
         dist = entry_dist.get(n.node_id)
-        is_entry_reachable = dist is not None and dist > 0
-        if is_entry_reachable:
+        is_entry_point = dist == 0
+        is_entry_reachable = dist is not None
+        if dist is not None and dist > 0:
             reachable_downstream += 1
 
         # Compute calibrated Log-Likelihood Ratio (LLR) contribution for Bayesian update
@@ -676,6 +704,7 @@ def enrich_interprocedural_callgraph(
         cg_info: dict[str, Any] = {
             "fan_in": fan_in,
             "fan_out": len(callees),
+            "is_entry_point": is_entry_point,
             "entry_reachable": is_entry_reachable,
             "entry_distance": dist,
             "call_graph_llr": round(llr, 4),

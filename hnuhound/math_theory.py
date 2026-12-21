@@ -643,25 +643,31 @@ def analyze_intra_procedural_causality(code: str, has_external_entry: bool = Fal
     sink_lines: list[tuple[int, str]] = []
     assignments: list[tuple[int, str, str]] = []
 
+    # Whole-function fast pre-checks avoid running 3 large regexes on every single line
+    has_any_sanitizer = bool(_SANITIZER_LINE_RE.search(code))
+    has_any_sink = bool(_SINK_CALL_RE.search(code))
+
     for idx, line in enumerate(lines):
-        if _SANITIZER_LINE_RE.search(line):
+        if has_any_sanitizer and _SANITIZER_LINE_RE.search(line):
             if first_guard_line is None:
                 first_guard_line = idx
             sanitized_vars.update(_extract_vars_and_fields(line))
 
-        am = _SOURCE_ASSIGN_RE.search(line)
-        if am:
-            lhs = am.group(1).replace("->", ".")
-            rhs = am.group(2)
-            lhs_root = lhs.split(".", 1)[0]
-            if lhs_root not in _IDENT_STOPWORDS:
-                assignments.append((idx, lhs, rhs))
-                if _UNTRUSTED_SOURCE_RHS_RE.search(rhs):
-                    tainted_vars.add(lhs)
-                    tainted_vars.add(lhs_root)
+        if "=" in line:
+            am = _SOURCE_ASSIGN_RE.search(line)
+            if am:
+                lhs = am.group(1).replace("->", ".")
+                rhs = am.group(2)
+                lhs_root = lhs.split(".", 1)[0]
+                if lhs_root not in _IDENT_STOPWORDS:
+                    assignments.append((idx, lhs, rhs))
+                    if _UNTRUSTED_SOURCE_RHS_RE.search(rhs):
+                        tainted_vars.add(lhs)
+                        tainted_vars.add(lhs_root)
 
-        for sm in _SINK_CALL_RE.finditer(line):
-            sink_lines.append((idx, sm.group(1)))
+        if has_any_sink and "(" in line:
+            for sm in _SINK_CALL_RE.finditer(line):
+                sink_lines.append((idx, sm.group(1)))
 
     # 2-hop field-sensitive forward propagation through local & member assignments
     for _ in range(2):

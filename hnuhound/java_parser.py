@@ -149,6 +149,18 @@ _DUMMY_JS_BRIDGE_RE = re.compile(
 _REAL_JS_BRIDGE_CALL_RE = re.compile(
     r"@JavascriptInterface\b|\baddJavascriptInterface\s*\(\s*(?!new\s+(?:java\.lang\.)?Object\s*\(\s*\)\s*,|null\s*,)"
 )
+_DEBUG_BUILD_GATE_RE = re.compile(
+    r"(?:\bApplicationInfo\.FLAG_DEBUGGABLE\b|\bFLAG_DEBUGGABLE\b|\bBuildConfig\.DEBUG\b|"
+    r"\b(?:isDebuggable|isApkInDebug|isAppDebuggable|isDebugMode)\s*\()"
+)
+_LOCAL_BROADCAST_RE = re.compile(r"\bLocalBroadcastManager\b")
+_EXTERNAL_BROADCAST_REG_RE = re.compile(
+    r"(?<!LocalBroadcastManager\.)(?<!localBroadcastManager\.)\b(?:registerReceiver|sendBroadcast|sendOrderedBroadcast)\s*\("
+)
+_CONTENT_PROVIDER_CLASS_RE = re.compile(r"\bextends\s+(?:[\w.]+\.)?ContentProvider\b")
+_PROVIDER_OPS: frozenset[str] = frozenset(
+    {"query", "insert", "update", "delete", "openFile", "openAssetFile", "openTypedAssetFile", "call"}
+)
 
 _LIFECYCLE_BY_COMPONENT_TYPE: dict[str, frozenset[str]] = {
     "activity": frozenset({"onCreate", "onNewIntent", "onStart", "onResume", "onActivityResult", "handleIntent"}),
@@ -288,6 +300,8 @@ def parse_java_file(
     min_method_lines: int = 1,
     max_file_bytes: int = 512_000,
     include_untagged_exported: bool = True,
+    rel_path: str | None = None,
+    brace_map: dict[int, int] | None = None,
 ) -> list[SurfaceNode]:
     """Parse a single `.java` file and extract method-level `SurfaceNode` items."""
     try:
@@ -298,10 +312,14 @@ def parse_java_file(
     except OSError:
         return []
 
-    try:
-        rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
-    except ValueError:
-        rel_path = file_path.as_posix()
+    if rel_path is None:
+        try:
+            rel_path = file_path.relative_to(source_root).as_posix()
+        except ValueError:
+            try:
+                rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
+            except ValueError:
+                rel_path = file_path.as_posix()
 
     pkg_m = PACKAGE_RE.search(text)
     package_name = pkg_m.group(1) if pkg_m else ""
@@ -309,6 +327,24 @@ def parse_java_file(
     class_name = cls_m.group(1) if cls_m else file_path.stem
 
     comp = _lookup_manifest_component(manifest, package_name, class_name)
+    manifest_is_debuggable = bool(manifest is not None and manifest.debuggable is True)
+    file_has_debug_gate = bool(not manifest_is_debuggable and _DEBUG_BUILD_GATE_RE.search(text))
+    file_uses_local_broadcast = bool(_LOCAL_BROADCAST_RE.search(text))
+    file_has_external_broadcast_reg = bool(
+        re.search(r"\b(?:Context|getContext\s*\(\s*\)|getApplicationContext\s*\(\s*\)|this)\.registerReceiver\s*\(", text)
+    )
+    is_provider_class = bool(
+        _CONTENT_PROVIDER_CLASS_RE.search(text)
+        or (comp is not None and comp.component_type == "provider")
+        or class_name.endswith("Provider")
+    )
+    manifest_has_components = bool(manifest is not None and bool(manifest.class_index))
+    is_unexported_provider_class = bool(
+        is_provider_class
+        and manifest_has_components
+        and (comp is None or not comp.exported)
+    )
+
     manifest_ctx: dict[str, Any] = {}
     manifest_bonus = 0.0
     if comp is not None:
@@ -333,7 +369,12 @@ def parse_java_file(
             continue
 
         open_brace = m.end() - 1
-        close_brace = find_matching_brace_c_style(text, open_brace)
+        if brace_map is not None:
+            close_brace = brace_map.get(open_brace, -1)
+            if close_brace == -1:
+                close_brace = find_matching_brace_c_style(text, open_brace)
+        else:
+            close_brace = find_matching_brace_c_style(text, open_brace)
         if close_brace == -1:
             continue
 
@@ -353,10 +394,18 @@ def parse_java_file(
         signals: list[str] = []
         base_score = 0.0
         dummy_js_bridge_ignored = False
+        is_local_broadcast_only = bool(
+            file_uses_local_broadcast
+            and not file_has_external_broadcast_reg
+            and not (comp is not None and comp.exported and comp.component_type == "receiver")
+            and (method_name == "onReceive" or _LOCAL_BROADCAST_RE.search(body))
+        )
         for sig_name, weight, pat in JAVA_SIGNAL_RULES:
             if pat.search(body):
                 if sig_name == "webview_js_bridge" and _DUMMY_JS_BRIDGE_RE.search(body) and not _REAL_JS_BRIDGE_CALL_RE.search(body):
                     dummy_js_bridge_ignored = True
+                    continue
+                if sig_name == "dynamic_ipc_receiver" and is_local_broadcast_only:
                     continue
                 signals.append(sig_name)
                 base_score += weight
@@ -405,6 +454,16 @@ def parse_java_file(
             }
         if dummy_js_bridge_ignored:
             node_ctx["dummy_js_bridge_ignored"] = True
+        if is_local_broadcast_only:
+            node_ctx["local_broadcast_only"] = True
+        if not manifest_is_debuggable and (
+            _DEBUG_BUILD_GATE_RE.search(body)
+            or (file_has_debug_gate and (is_exported_lifecycle or method_name in _ALL_COMPONENT_LIFECYCLES))
+        ):
+            node_ctx["debug_only_gate"] = True
+        if is_unexported_provider_class and (method_name in _PROVIDER_OPS or "sql_provider" in signals):
+            node_ctx["unexported_provider"] = True
+            node_ctx["provider_declared_in_manifest"] = comp is not None
 
         has_guard = bool(JAVA_GUARD_CHECK_RE.search(body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)

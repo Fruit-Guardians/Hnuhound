@@ -301,10 +301,26 @@ def compute_infeasibility_disproofs(
         disproof_llrs.setdefault(n.node_id, {})["constant_callers"] = -1.15
         counts["all_callers_constant_args"] += 1
 
-    # 2. Internal unreachable no-source disproof (only when repo has a real call graph & entries)
+    # 2. Internal unreachable no-source + Android release-gate / local-broadcast / unexported-provider disproofs
     has_repo_graph = len(entry_node_ids) >= 3 and cg_edges_count >= 10
     for n in nodes:
         k3_status = n.logic_verdict.get("status", "UNPROVEN")
+
+        # 2a. Release-build debug-only gate (`FLAG_DEBUGGABLE` / `BuildConfig.DEBUG`)
+        if n.context.get("debug_only_gate"):
+            disproof_llrs.setdefault(n.node_id, {})["debug_only_build_gate"] = -2.20
+            counts["debug_only_build_gate"] += 1
+
+        # 2b. LocalBroadcastManager-only receiver (in-process, not external IPC)
+        if n.context.get("local_broadcast_only"):
+            disproof_llrs.setdefault(n.node_id, {})["local_broadcast_only"] = -1.45
+            counts["local_broadcast_only"] += 1
+
+        # 2c. ContentProvider not declared or not exported in AndroidManifest.xml
+        if n.context.get("unexported_provider") and not n.context.get("exported"):
+            disproof_llrs.setdefault(n.node_id, {})["unexported_content_provider"] = -1.35
+            counts["unexported_content_provider"] += 1
+
         if k3_status == "VIOLATED":
             continue
 
@@ -384,6 +400,12 @@ def attach_evidence_balance(nodes: list[SurfaceNode]) -> dict[str, Any]:
             disproofs.append("iris_private_guard")
         if n.context.get("pass2_mined_guard_spec_refined"):
             disproofs.append("pass2_mined_guard_spec")
+        if n.context.get("debug_only_gate"):
+            disproofs.append("debug_only_build_gate")
+        if n.context.get("local_broadcast_only"):
+            disproofs.append("local_broadcast_only")
+        if n.context.get("unexported_provider") and not n.context.get("exported"):
+            disproofs.append("unexported_content_provider")
         if n.context.get("stale_callee_risk_withdrawn"):
             disproofs.append("stale_callee_risk_withdrawn")
 

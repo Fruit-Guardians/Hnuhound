@@ -1522,3 +1522,204 @@ pub extern "C" fn hnuhound_cluster_skeletons_json(req_ptr: *const c_char) -> *mu
         .collect();
     to_c_string_ptr(serde_json::to_string(&out).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))
 }
+
+// ============================================================================
+// 5. PARALLEL C/C++/JAVA FILE PREFILTER + O(N) BRACE-PAIR MAP (CHAR INDICES)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct PrefilterReq {
+    source_root: String,
+    rel_files: Vec<String>,
+    language: String, // "java" | "cpp"
+    #[serde(default)]
+    force_keep_files: Vec<String>,
+    #[serde(default = "default_max_bytes")]
+    max_file_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct PrefilterResp {
+    scanned_files: usize,
+    skipped_clean_files: usize,
+    kept_brace_maps: HashMap<String, Vec<(usize, usize)>>,
+}
+
+fn prefilter_signal_re(language: &str) -> &'static Regex {
+    if language == "java" {
+        static JAVA_ANY_SIG: OnceLock<Regex> = OnceLock::new();
+        JAVA_ANY_SIG.get_or_init(|| {
+            Regex::new(
+                r"(?x)
+                \b(?:
+                    getIntent|getData|getDataString|getStringExtra|getParcelableExtra|getSerializableExtra|
+                    getBundleExtra|getByteArrayExtra|getExtras|getQueryParameter|getQueryParameters|
+                    Intent\.parseUri|Uri\.parse|
+                    setJavaScriptEnabled|setAllowFileAccess|setAllowUniversalAccessFromFileURLs|
+                    setAllowFileAccessFromFileURLs|setMixedContentMode|onReceivedSslError|
+                    loadUrl|loadDataWithBaseURL|evaluateJavascript|shouldOverrideUrlLoading|shouldInterceptRequest|
+                    addJavascriptInterface|JavascriptInterface|
+                    getCanonicalPath|ZipInputStream|ZipFile|ZipEntry|getNextEntry|FileProvider|
+                    openFile|openAssetFile|openFileOutput|ParcelFileDescriptor|
+                    createTempFile|FileOutputStream|FileInputStream|
+                    rawQuery|execSQL|SQLiteDatabase|ContentResolver|ContentProvider|
+                    ObjectInputStream|readObject|Class\.forName|DexClassLoader|PathClassLoader|InMemoryDexClassLoader|
+                    Runtime\.getRuntime|ProcessBuilder|
+                    TrustManager|X509TrustManager|checkServerTrusted|HostnameVerifier|
+                    ALLOW_ALL_HOSTNAME_VERIFIER|handler\.proceed|
+                    Cipher\.getInstance|MessageDigest\.getInstance|
+                    registerReceiver|sendBroadcast|sendOrderedBroadcast|PendingIntent|
+                    onReceive|onHandleIntent|onBind|onTransact|
+                    checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|
+                    enforceCallingOrSelfPermission|hasPermission|isAdmin|checkRole|authorize|
+                    MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory|getSharedPreferences
+                )\b|new\s+File\s*\(|\bquery\s*\(
+                "
+            ).unwrap()
+        })
+    } else {
+        static CPP_ANY_SIG: OnceLock<Regex> = OnceLock::new();
+        CPP_ANY_SIG.get_or_init(|| {
+            Regex::new(
+                r"(?x)
+                \b(?:
+                    OnRemoteRequest|OnRemoteMessageRequest|MessageParcel|HdfSbufRead|
+                    ReadString|ReadInt32|ReadUint32|ReadInt64|ReadUint64|ReadBuffer|ReadUnpadBuffer|
+                    ReadRawData|ReadParcelable|ReadFileDescriptor|ReadCString|readInplace|readCString|
+                    Unmarshalling|SendRequest|IPCSkeleton|
+                    memcpy|memmove|strcpy|strncpy|strcat|strncat|sprintf|vsprintf|snprintf|gets|sscanf|scanf|
+                    malloc|calloc|realloc|alloca|valloc|free|nothrow|delete|
+                    open|openat|fopen|fdopen|freopen|mkdir|unlink|rmdir|rename|chmod|chown|
+                    access|stat|lstat|fstat|symlink|readlink|realpath|PathToRealPath|chdir|
+                    system|popen|execve|execl|execlp|execv|execvp|dlopen|dlsym|
+                    ioctl|copy_from_user|copy_to_user|__copy_from_user|mmap|mprotect|
+                    kmalloc|kzalloc|vmalloc|kvmalloc|OsalMemAlloc|OsalMemCalloc|
+                    inflate|inflateInit|unzReadCurrentFile|unzOpenCurrentFile|ZipFile|ZipEntry|Unzip|
+                    avcodec_|png_read_|jpeg_read_|avifDecoder|Decompress|
+                    JNIEXPORT|JNICALL|Java_|napi_get_value_|napi_create_|GetStringUTFChars|
+                    GetByteArrayElements|GetPrimitiveArrayCritical|RegisterNatives|JNIEnv|
+                    VerifyPermission|VerifyCallingPermission|VerifySystemApp|VerifyCallingBundleSdkVersion|
+                    CheckCallingPermission|CheckPermission|VerifyAccessToken|CheckAccessToken|IsSystemApp|
+                    mutex|lock_guard|unique_lock|shared_lock|pthread_mutex|std::thread|std::async|atomic|
+                    cJSON_GetObjectItem|sqlite3_exec|sqlite3_prepare|resize|
+                    reinterpret_cast|const_cast|ForAll|AllPermissions|AllRoles
+                )\b|\.(?:lock|unlock|at|front|back|find)\s*\(|\.get\s*<
+                "
+            ).unwrap()
+        })
+    }
+}
+
+/// Build all matching `{` -> `}` brace pairs using Unicode scalar (`char`) indices in one O(n) pass.
+fn compute_char_brace_pairs(text: &str) -> Vec<(usize, usize)> {
+    let mut stack: Vec<usize> = Vec::with_capacity(64);
+    let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(128);
+    let mut chars = text.chars().enumerate().peekable();
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut in_str = false;
+    let mut in_char = false;
+
+    while let Some((idx, ch)) = chars.next() {
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        if in_block_comment {
+            if ch == '*' && chars.peek().map(|&(_, c)| c) == Some('/') {
+                let _ = chars.next();
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if in_str {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if in_char {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == '\'' {
+                in_char = false;
+            }
+            continue;
+        }
+        if ch == '/' {
+            if let Some(&(_, nxt)) = chars.peek() {
+                if nxt == '/' {
+                    let _ = chars.next();
+                    in_line_comment = true;
+                    continue;
+                } else if nxt == '*' {
+                    let _ = chars.next();
+                    in_block_comment = true;
+                    continue;
+                }
+            }
+        }
+        match ch {
+            '"' => in_str = true,
+            '\'' => in_char = true,
+            '{' => stack.push(idx),
+            '}' => {
+                if let Some(open_idx) = stack.pop() {
+                    pairs.push((open_idx, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+#[no_mangle]
+pub extern "C" fn hnuhound_prefilter_c_style_json(req_ptr: *const c_char) -> *mut c_char {
+    let req_str = match unsafe { from_c_str(req_ptr) } {
+        Ok(s) => s,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"{e}\"}}")),
+    };
+    let req: PrefilterReq = match serde_json::from_str(req_str) {
+        Ok(r) => r,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"json_parse:{e}\"}}")),
+    };
+
+    let root = Path::new(&req.source_root);
+    let sig_re = prefilter_signal_re(&req.language);
+    let force_set: HashSet<String> = req.force_keep_files.into_iter().collect();
+    let max_bytes = req.max_file_bytes;
+    let scanned_files = req.rel_files.len();
+
+    let kept_list: Vec<(String, Vec<(usize, usize)>)> = req
+        .rel_files
+        .par_iter()
+        .filter_map(|rel| {
+            let fpath = root.join(rel);
+            let meta = fs::metadata(&fpath).ok()?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
+                return None;
+            }
+            let raw = fs::read(&fpath).ok()?;
+            let text = String::from_utf8_lossy(&raw);
+            if !force_set.contains(rel) && !sig_re.is_match(&text) {
+                return None;
+            }
+            let pairs = compute_char_brace_pairs(&text);
+            Some((rel.clone(), pairs))
+        })
+        .collect();
+
+    let skipped_clean_files = scanned_files.saturating_sub(kept_list.len());
+    let kept_brace_maps: HashMap<String, Vec<(usize, usize)>> = kept_list.into_iter().collect();
+    let resp = PrefilterResp {
+        scanned_files,
+        skipped_clean_files,
+        kept_brace_maps,
+    };
+    to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))
+}

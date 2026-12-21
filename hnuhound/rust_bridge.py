@@ -76,6 +76,7 @@ def _load_lib() -> Any | None:
                 "hnuhound_extract_typed_calls_json",
                 "hnuhound_scan_callsites_json",
                 "hnuhound_cluster_skeletons_json",
+                "hnuhound_prefilter_c_style_json",
             ):
                 fn = getattr(lib, fn_name)
                 fn.argtypes = [ctypes.c_char_p]
@@ -198,6 +199,35 @@ def rust_cluster_skeletons(
             "jaccard_threshold": jaccard_threshold,
         },
     )
+
+
+def rust_prefilter_c_style(
+    source_root: Path,
+    rel_files: list[str],
+    language: str,
+    *,
+    force_keep_files: list[str] | None = None,
+    max_file_bytes: int = 512_000,
+) -> dict[str, dict[int, int]] | None:
+    """32-core Rust prefilter skipping clean files + O(N) char-index brace-pair map for kept files."""
+    if not rel_files:
+        return {}
+    res = _call_json_ffi(
+        "hnuhound_prefilter_c_style_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "language": language,
+            "force_keep_files": list(force_keep_files or ()),
+            "max_file_bytes": max_file_bytes,
+        },
+    )
+    if not isinstance(res, dict) or "kept_brace_maps" not in res:
+        return None
+    out: dict[str, dict[int, int]] = {}
+    for rel, pairs in (res.get("kept_brace_maps") or {}).items():
+        out[rel] = {int(o): int(c) for o, c in pairs}
+    return out
 
 
 def build_rust_core(*, release: bool = True) -> Path:

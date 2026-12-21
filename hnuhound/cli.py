@@ -20,6 +20,7 @@ from .manifest_parser import ManifestInfo, parse_android_manifest
 from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .ranking import rank_and_enrich_nodes
+from .rust_bridge import rust_prefilter_c_style
 
 
 def _resolve_manifest_for_file(
@@ -144,18 +145,72 @@ def run_preprocess(
                 except ValueError:
                     return p.as_posix()
 
-        for fpath in idx.java_files:
-            rel_files.append(_rel(fpath))
+        # Optional 32-core Rust prefilter: skips clean files & pre-computes char-index brace maps
+        java_rel_list = [_rel(fp) for fp in idx.java_files]
+        java_force_keep: list[str] = []
+        if root_manifest.exported_components or mod_mf_cache:
+            exp_stems = {
+                c.class_name.rsplit(".", 1)[-1]
+                for c in root_manifest.exported_components
+                if c.class_name
+            }
+            for _mr, mfi in mod_mf_cache:
+                for c in mfi.exported_components:
+                    if c.class_name:
+                        exp_stems.add(c.class_name.rsplit(".", 1)[-1])
+            if exp_stems:
+                java_force_keep = [
+                    r for fp, r in zip(idx.java_files, java_rel_list) if fp.stem in exp_stems
+                ]
+        java_bmaps = (
+            rust_prefilter_c_style(
+                idx.source_root,
+                [r[len(prefix) :] if prefix else r for r in java_rel_list],
+                "java",
+                force_keep_files=[r[len(prefix) :] if prefix else r for r in java_force_keep],
+            )
+            if java_rel_list
+            else None
+        )
+        for fpath, r_full in zip(idx.java_files, java_rel_list):
+            rel_files.append(r_full)
+            r_local = r_full[len(prefix) :] if prefix else r_full
+            if java_bmaps is not None and r_local not in java_bmaps:
+                continue
             eff_mf = _resolve_manifest_for_file(fpath, root_manifest, mod_mf_cache)
-            parsed = parse_java_file(fpath, idx.source_root, manifest=eff_mf)
+            parsed = parse_java_file(
+                fpath,
+                idx.source_root,
+                manifest=eff_mf,
+                rel_path=r_local,
+                brace_map=java_bmaps.get(r_local) if java_bmaps is not None else None,
+            )
             if prefix:
                 for n in parsed:
                     n.file_path = prefix + n.file_path
             all_nodes.extend(parsed)
 
-        for fpath in idx.all_c_cpp_files:
-            rel_files.append(_rel(fpath))
-            parsed = parse_cpp_file(fpath, idx.source_root)
+        cpp_rel_list = [_rel(fp) for fp in idx.all_c_cpp_files]
+        cpp_bmaps = (
+            rust_prefilter_c_style(
+                idx.source_root,
+                [r[len(prefix) :] if prefix else r for r in cpp_rel_list],
+                "cpp",
+            )
+            if cpp_rel_list
+            else None
+        )
+        for fpath, r_full in zip(idx.all_c_cpp_files, cpp_rel_list):
+            rel_files.append(r_full)
+            r_local = r_full[len(prefix) :] if prefix else r_full
+            if cpp_bmaps is not None and r_local not in cpp_bmaps:
+                continue
+            parsed = parse_cpp_file(
+                fpath,
+                idx.source_root,
+                rel_path=r_local,
+                brace_map=cpp_bmaps.get(r_local) if cpp_bmaps is not None else None,
+            )
             if prefix:
                 for n in parsed:
                     n.file_path = prefix + n.file_path
@@ -202,6 +257,7 @@ def run_preprocess(
         use_metadata=use_metadata,
         build_paired_dataset=build_paired_dataset,
         sort_by=sort_by,
+        manifest_package=manifest.package_name or "",
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 

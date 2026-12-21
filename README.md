@@ -78,7 +78,7 @@ python -m hnuhound --sources /path/to/repo --sort-by impact --out-dir ./preproce
 
 ## 支持语言与过滤特性
 
-- **Java / Kotlin & Android**：支持同仓与嵌套多模块 `AndroidManifest.xml` 作用域感知发现（不再将父目录宿主 Manifest 误挂给子插件目录）、按组件类型精准限定导出入口方法、自动过滤 `addJavascriptInterface(new Object(), ...)` 空桥与 MD5/SHA 哈希循环噪音、过程间常量调用方衰减，以及任意路径深度的第三方 SDK 包排除（`androidx`、`com/google`、`com/taobao`、`okio`、`org/webrtc` 等）。
+- **Java / Kotlin & Android**：支持同仓与嵌套多模块 `AndroidManifest.xml` 作用域感知发现、按组件类型精准限定导出入口方法并自动打通导出组件到同文件/内部类 Handler 的 `entry_reachable` 链路；自动降权发布包不可达的 `FLAG_DEBUGGABLE`/`BuildConfig.DEBUG` 调试门控、过滤 `LocalBroadcastManager` 进程内广播与未在 Manifest 声明/导出的 `ContentProvider`、过滤 `addJavascriptInterface(new Object(), ...)` 空桥与 MD5/SHA 哈希循环噪音；结合 Manifest 主业务包优先提权（压低内部 `platform`/`sdk` 框架层噪音）及任意路径深度的第三方 SDK 排除。
 - **C / C++**：支持 K&R/Allman/模板类方法切窗、IPC/Parcel、内存/并发、驱动 I/O 与 JNI 桥接。
 - **JavaScript / TypeScript / ArkTS**：支持函数声明、箭头函数、类方法、Express/Koa/Fastify 路由处理器及顶层脚本兜底，默认跳过 `node_modules`、`dist` 与 `*.min.js`/`*.bundle.js`。
 - **PHP**：同时支持 OOP 类/魔术方法与过程式顶层脚本（`<top-level>`），默认跳过 `vendor`。

@@ -437,6 +437,7 @@ def rank_and_enrich_nodes(
     use_metadata: bool = True,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
+    manifest_package: str = "",
     base_rate_intercept: float = -1.65,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
@@ -564,6 +565,23 @@ def rank_and_enrich_nodes(
             local_llrs["iris_private_guard"] = -0.22
         if proxy_llr != 0.0:
             local_llrs["client_proxy"] = proxy_llr
+        # Business app-package affinity vs internal platform/SDK/framework layer attenuation
+        if manifest_package and n.language == "java":
+            mod_name = n.module_name or ""
+            fp_low = "/" + n.file_path.lower() + "/"
+            in_app_pkg = bool(
+                mod_name == manifest_package or mod_name.startswith(manifest_package + ".")
+            )
+            is_framework_layer = bool(
+                re.search(r"/(?:platform|sdk|framework|infra|common/base|thirdparty|third_party|libbase)/", fp_low)
+                or re.search(r"\.(?:platform|sdk|framework|infra)\b", mod_name.lower())
+            )
+            if in_app_pkg and not is_framework_layer:
+                n.context["in_app_package"] = True
+                local_llrs["business_app_package"] = 0.42
+            elif is_framework_layer and not n.context.get("exported") and logic.status != "VIOLATED":
+                n.context["framework_sdk_layer"] = True
+                local_llrs["framework_sdk_layer"] = -0.45
         llr_by_node[n.node_id] = local_llrs
 
         # Preliminary local posterior score (used as input to backward call-graph propagation)

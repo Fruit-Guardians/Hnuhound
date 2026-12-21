@@ -189,6 +189,8 @@ def parse_cpp_file(
     *,
     min_func_lines: int = 2,
     max_file_bytes: int = 512_000,
+    rel_path: str | None = None,
+    brace_map: dict[int, int] | None = None,
 ) -> list[SurfaceNode]:
     """Parse a single C/C++/header file and extract function-level `SurfaceNode` items."""
     try:
@@ -199,10 +201,14 @@ def parse_cpp_file(
     except OSError:
         return []
 
-    try:
-        rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
-    except ValueError:
-        rel_path = file_path.as_posix()
+    if rel_path is None:
+        try:
+            rel_path = file_path.relative_to(source_root).as_posix()
+        except ValueError:
+            try:
+                rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
+            except ValueError:
+                rel_path = file_path.as_posix()
 
     lang = _detect_cpp_language(file_path)
     ns_m = NAMESPACE_RE.search(text)
@@ -228,7 +234,12 @@ def parse_cpp_file(
             continue
 
         open_brace = m.end() - 1
-        close_brace = find_matching_brace_c_style(text, open_brace)
+        if brace_map is not None:
+            close_brace = brace_map.get(open_brace, -1)
+            if close_brace == -1:
+                close_brace = find_matching_brace_c_style(text, open_brace)
+        else:
+            close_brace = find_matching_brace_c_style(text, open_brace)
         if close_brace == -1:
             continue
 
