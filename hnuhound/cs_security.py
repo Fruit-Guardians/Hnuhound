@@ -209,18 +209,29 @@ _CALL_IGNORE = frozenset(
 )
 
 
-def enrich_interprocedural_callgraph(nodes: list[SurfaceNode]) -> dict[str, Any]:
-    """Build a fast 1-hop symbol call graph over extracted nodes.
+def enrich_interprocedural_callgraph(
+    nodes: list[SurfaceNode],
+    *,
+    entry_node_ids: set[str] | None = None,
+    coupled_shards_map: dict[str, set[str]] | None = None,
+    apply_direct_score_boost: bool = True,
+) -> dict[str, Any]:
+    """Build a topology-disambiguated bidirectional call graph over extracted nodes.
 
-    Propagates risk from high-risk callees to their callers (especially entry points)
-    and computes fan-in / fan-out centrality metrics.
+    1. Symbol disambiguation prefers same-file > same-shard > 2D-entropy-coupled-shard
+       > global unique symbol, suppressing cross-module name collisions.
+    2. Forward 2-hop BFS from exposed entry nodes marks downstream sinks with
+       `entry_reachable` & `entry_distance` (IFDS reachability approximation).
+    3. Backward propagation lifts callers invoking high-risk callees.
+    4. Stores `call_graph_llr` in `node.context["call_graph"]` for Bayesian Log-Odds.
     """
     if len(nodes) < 2:
-        return {"edges": 0, "propagated_callers": 0}
+        return {"edges": 0, "propagated_callers": 0, "entry_reachable_nodes": 0}
 
-    # Index method_name -> list of nodes (ignore very short / ambiguous names)
     name_to_nodes: dict[str, list[SurfaceNode]] = {}
+    node_by_id: dict[str, SurfaceNode] = {}
     for n in nodes:
+        node_by_id[n.node_id] = n
         bare = n.method_name.rsplit("::", 1)[-1]
         if len(bare) >= 4 and bare not in _CALL_IGNORE and not bare.startswith("<"):
             name_to_nodes.setdefault(bare, []).append(n)
@@ -228,36 +239,92 @@ def enrich_interprocedural_callgraph(nodes: list[SurfaceNode]) -> dict[str, Any]
     caller_counts: Counter[str] = Counter()
     callee_links: dict[str, list[SurfaceNode]] = {}
     total_edges = 0
+    coupled = coupled_shards_map or {}
 
     for caller in nodes:
         raw_calls = set(_CALL_INVOCATION_RE.findall(caller.snippet))
         bare_self = caller.method_name.rsplit("::", 1)[-1]
         raw_calls.discard(bare_self)
         linked: list[SurfaceNode] = []
+        caller_coupled = coupled.get(caller.shard_id, set())
+
         for sym in raw_calls:
-            targets = name_to_nodes.get(sym)
-            if not targets or len(targets) > 4:
+            cands = [t for t in name_to_nodes.get(sym, ()) if t.node_id != caller.node_id]
+            if not cands:
                 continue
-            for tgt in targets:
-                if tgt.node_id == caller.node_id:
-                    continue
+            # Topology-aware disambiguation: same file > same shard > coupled shard > unique global
+            same_file = [t for t in cands if t.file_path == caller.file_path]
+            if same_file:
+                chosen = same_file[:2]
+            else:
+                same_shard = [t for t in cands if t.shard_id == caller.shard_id]
+                if same_shard:
+                    chosen = same_shard[:2]
+                else:
+                    in_coupled = [t for t in cands if t.shard_id in caller_coupled]
+                    if in_coupled:
+                        chosen = in_coupled[:2]
+                    elif len(cands) <= 2:
+                        chosen = cands
+                    else:
+                        continue  # Ambiguous common name across unrelated shards -> skip false edge
+
+            for tgt in chosen:
                 linked.append(tgt)
                 caller_counts[tgt.node_id] += 1
                 total_edges += 1
+
         if linked:
             callee_links[caller.node_id] = linked
 
+    # Forward 2-hop BFS from exposed entry nodes (Entry -> Callee -> Callee)
+    entry_ids = set(entry_node_ids or ())
+    entry_dist: dict[str, int] = {eid: 0 for eid in entry_ids if eid in node_by_id}
+    frontier = list(entry_dist.keys())
+    for hop in (1, 2):
+        next_frontier: list[str] = []
+        for cid in frontier:
+            for tgt in callee_links.get(cid, ()):
+                if tgt.node_id not in entry_dist:
+                    entry_dist[tgt.node_id] = hop
+                    next_frontier.append(tgt.node_id)
+        frontier = next_frontier
+
+    multi_file = len({n.file_path for n in nodes}) > 1
     propagated = 0
+    reachable_downstream = 0
+
     for n in nodes:
         fan_in = caller_counts.get(n.node_id, 0)
         callees = callee_links.get(n.node_id, [])
-        risky_callees = sorted(
-            callees,
-            key=lambda c: -c.priority_score,
-        )[:4]
+        risky_callees = sorted(callees, key=lambda c: -c.priority_score)[:4]
+        dist = entry_dist.get(n.node_id)
+        is_entry_reachable = dist is not None and dist > 0
+        if is_entry_reachable:
+            reachable_downstream += 1
+
+        # Compute calibrated Log-Likelihood Ratio (LLR) contribution for Bayesian update
+        llr = 0.0
+        if dist == 1:
+            llr += 0.42
+        elif dist == 2:
+            llr += 0.22
+        if risky_callees:
+            max_callee = risky_callees[0].priority_score
+            # Scale smoothly for both [0,100] and legacy scores
+            callee_llr = min(0.45, max(0.0, (max_callee / 100.0) * 0.45))
+            llr += callee_llr
+            propagated += 1
+        elif multi_file and fan_in == 0 and dist is None:
+            # Mild dead-code / unreferenced helper attenuation
+            llr -= 0.18
+
         cg_info: dict[str, Any] = {
             "fan_in": fan_in,
             "fan_out": len(callees),
+            "entry_reachable": is_entry_reachable,
+            "entry_distance": dist,
+            "call_graph_llr": round(llr, 4),
             "risky_callees": [
                 {"symbol": c.symbol, "file_path": c.file_path, "score": c.priority_score}
                 for c in risky_callees
@@ -265,16 +332,18 @@ def enrich_interprocedural_callgraph(nodes: list[SurfaceNode]) -> dict[str, Any]
         }
         n.context["call_graph"] = cg_info
 
-        # Inter-procedural boost: calling a high-risk sink function elevates the caller's triage score
-        if risky_callees:
+        if apply_direct_score_boost and risky_callees:
             max_callee_score = risky_callees[0].priority_score
             boost = round(min(10.0, max_callee_score * 0.12), 2)
             if boost > 0.0:
                 n.priority_score = round(n.priority_score + boost, 2)
                 n.context["call_graph"]["propagated_boost"] = boost
-                propagated += 1
 
-    return {"edges": total_edges, "propagated_callers": propagated}
+    return {
+        "edges": total_edges,
+        "propagated_callers": propagated,
+        "entry_reachable_nodes": reachable_downstream,
+    }
 
 
 # ---------------------------------------------------------------------------

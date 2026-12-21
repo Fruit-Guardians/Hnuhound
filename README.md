@@ -13,11 +13,11 @@
    - **Tishby 信息瓶颈（IB）切片压缩**：保留精确行号与汇点变量的 **1-hop 反向数据依赖赋值行**，折叠低信息量日志与注释。
    - **Shannon Surprisal & Token 结构熵**：对全仓罕见风险原语自动提权。
 2. **概率论（Probability Theory）**：
-   - **Pearl (1988) Noisy-OR 融合**：输出校准风险先验 $P(\text{risk}\mid S) \in (0,1)$。
+   - **Pearl (1988) Noisy-OR + 贝叶斯对数几率（Log-Odds）统一校准**：消除多维度重复计分，输出严格有界在 `(0, 100)` 的跨语言统一后验风险分与 `llr_breakdown`。
    - **Robbins / Efron-Morris 经验贝叶斯 Beta-Binomial 收缩**：先估计全仓 Guard 先验 $\text{Beta}(\alpha_0,\beta_0)$，平滑小样本波动并精准捕捉兄弟函数校验遗漏。
 3. **测度论（Measure Theory）**：
-   - **Nemhauser-Wolsey-Fisher (1978) 单调次模最大化 + CELF (Leskovec et al., 2007)**：以 $(1-1/e)$ 近似保证选取兼顾高风险密度、跨分片与多信号覆盖的 Top-K 节点。
-   - **Radon-Nikodym 风险密度比（$d\nu/d\mu$）**：识别单位代码体量风险浓度最高的热点分片。
+   - **Stackelberg → CELF 闭环单调次模最大化**：将博弈均衡覆盖率 $x_s^*$ 注入 CELF 分片权重，以 $(1-1/e)$ 近似保证选取高价值多样化 Top-K。
+   - **Radon-Nikodym 风险密度比（$d\nu/d\mu$）** + **文件级几何衰减凹加权排名**（规避简单求和的大文件偏差）。
 4. **因果论（Causal Inference）**：
    - **Pearl SCM + Arzt et al. (PLDI 2014, FlowDroid) 字段敏感过程内追踪**：追踪局部变量及成员字段路径（`obj.field`/`ptr->field`）从外部输入 → 校验中介 → 汇点的两跳流，自动衰减常量汇点与已消毒路径。
 5. **博弈论（Game Theory）**：

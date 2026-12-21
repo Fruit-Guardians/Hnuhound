@@ -25,8 +25,10 @@ from .math_theory import (
     SIGNAL_PROBS,
     analyze_intra_procedural_causality,
     analyze_rolecast_consistency,
+    bayesian_log_odds_update,
     celf_submodular_select,
     code_structural_entropy,
+    compute_file_risk_rankings,
     compute_radon_nikodym_density,
     compute_structural_entropy_couplings,
     empirical_bayes_guard_inconsistency,
@@ -357,15 +359,32 @@ def rank_and_enrich_nodes(
     # 1. Information Theory: 2D Structural Entropy cross-shard coupling (Li & Pan 2016)
     shard_file_map = {sid: sh.files for sid, sh in shards.items()}
     couplings = compute_structural_entropy_couplings(source_root, shard_file_map)
+    coupled_shards_map: dict[str, set[str]] = {}
+    coupled_files_map: dict[str, list[str]] = {}
     for sid, edges in couplings.items():
         if sid in shards:
             shards[sid].coupled_shards = [e.to_dict() for e in edges]
+        coupled_shards_map[sid] = {e.partner_shard for e in edges}
+        partner_files: list[str] = []
+        for e in edges:
+            for cf in e.coupled_files:
+                if cf not in partner_files:
+                    partner_files.append(cf)
+        coupled_files_map[sid] = partner_files[:6]
 
-    # 2. Per-node CS/Security metrics (McCabe, Halstead, CPG), Causal Inference (Pearl SCM),
-    #    Formal Logic (Hoare + Kleene K3), Probability Theory (Noisy-OR), Game Theory (exact Shapley)
+    # 2. Local Stage: Per-node CS/Security metrics, Field-Sensitive Causal SCM,
+    #    Check-Before-Use Hoare K3, Noisy-OR prior, Exact Shapley, & Local Log-Odds
+    entry_node_ids: set[str] = set()
+    llr_by_node: dict[str, dict[str, float]] = {}
+
     for n in nodes:
         raw_code = n.snippet
         exposed = _is_exposed_entry(n)
+        if exposed:
+            entry_node_ids.add(n.node_id)
+        if coupled_files_map.get(n.shard_id):
+            n.context["coupled_partner_files"] = coupled_files_map[n.shard_id]
+
         n.structural_entropy = code_structural_entropy(raw_code)
 
         v_g, max_nest = compute_mccabe_complexity(raw_code)
@@ -395,7 +414,7 @@ def rank_and_enrich_nodes(
         )
         n.logic_verdict = logic.to_dict()
 
-        # Construct Noisy-OR coalition features for calibrated prior & exact Shapley attribution
+        # Pure Noisy-OR prior (no double counting with raw parser BaseWeight)
         feat_probs: dict[str, float] = {}
         for sig in n.signals:
             feat_probs[sig] = SIGNAL_PROBS.get(sig, 0.30)
@@ -411,39 +430,47 @@ def rank_and_enrich_nodes(
             feat_probs[f"violation:{ev}"] = 0.62
 
         p_prior = noisy_or_probability(feat_probs)
-        # Apply counterfactual causal & Hoare K3 attenuation when proven safe or constant-only
-        if causal.constant_sink_only and logic.status != "VIOLATED":
-            p_prior = round(max(0.05, p_prior * 0.45), 6)
-        elif logic.status == "SATISFIED":
-            p_prior = round(max(0.06, p_prior * 0.60), 6)
-
         n.prior_probability = p_prior
         n.shapley_attribution = exact_noisy_or_shapley(feat_probs)
 
-        # Calibrated combination: Noisy-OR prior + Hoare K3 verdict + Causal ACE + Complexity
-        k3_delta = (
-            20.0 + min(12.0, max(0, len(logic.explicit_violations) - 1) * 6.0)
+        # Local Log-Likelihood Ratio (LLR) evidence terms
+        k3_llr = (
+            1.65 + min(0.90, max(0, len(logic.explicit_violations) - 1) * 0.45)
             if logic.status == "VIOLATED"
-            else (-14.0 if logic.status == "SATISFIED" else 0.0)
+            else (-1.35 if logic.status == "SATISFIED" else 0.0)
         )
-        causal_delta = round(causal.ace * 24.0, 2)
-        entropy_bonus = round(min(4.0, n.structural_entropy * 1.4), 2)
-        complexity_bonus = round(min(6.0, 1.3 * math.log1p(max(0, v_g - 1)) + min(2.5, hal.estimated_bugs * 3.0)), 2)
-        n.priority_score = round(
-            max(1.0, p_prior * 68.0 + 0.25 * n.priority_score + k3_delta + causal_delta + entropy_bonus + complexity_bonus),
-            2,
+        causal_llr = round(causal.ace * 2.2, 4)
+        if causal.constant_sink_only and logic.status != "VIOLATED":
+            causal_llr = min(causal_llr, -0.95)
+        complexity_llr = round(
+            min(0.45, 0.12 * math.log1p(max(0, v_g - 1)) + min(0.18, hal.estimated_bugs * 0.22) + min(0.12, n.structural_entropy * 0.05)),
+            4,
         )
+        proxy_llr = -0.35 if n.context.get("is_client_proxy") else 0.0
 
-    # 3. Information Theory: Repo-adaptive Shannon Surprisal
+        local_llrs = {
+            "hoare_k3": round(k3_llr, 4),
+            "causal_ace": causal_llr,
+            "complexity": complexity_llr,
+        }
+        if proxy_llr != 0.0:
+            local_llrs["client_proxy"] = proxy_llr
+        llr_by_node[n.node_id] = local_llrs
+
+        # Preliminary local posterior score (used as input to backward call-graph propagation)
+        p_local, score_local = bayesian_log_odds_update(p_prior, local_llrs)
+        n.posterior_probability = p_local
+        n.priority_score = score_local
+
+    # 3. Global Context Stage: Shannon Surprisal, Empirical Bayes Guard, RoleCast, Bidirectional Call-Graph, Git Churn
     sig_map = {n.node_id: n.signals for n in nodes}
     surprisals = compute_node_surprisal_bonuses(sig_map)
     for n in nodes:
         if n.node_id in surprisals:
-            pts, bits = surprisals[n.node_id]
-            n.priority_score = round(n.priority_score + pts, 2)
+            _, bits = surprisals[n.node_id]
             n.surprisal_bits = bits
+            llr_by_node[n.node_id]["shannon_surprisal"] = round(min(0.55, 0.065 * bits), 4)
 
-    # 4. Probability Theory: Empirical Bayes Beta-Binomial shrinkage for sibling guard anomalies
     by_file: dict[str, list[SurfaceNode]] = {}
     for n in nodes:
         by_file.setdefault(n.file_path, []).append(n)
@@ -467,15 +494,31 @@ def rank_and_enrich_nodes(
             continue
         for n in grp:
             if not n.has_guard_check:
-                n.priority_score = round(n.priority_score + bonus, 2)
                 n.guard_inconsistency_bits = bits
                 n.context["eb_sibling_guard_posterior"] = p_post
+                llr_by_node[n.node_id]["eb_guard_anomaly"] = round(min(0.75, 0.22 * bits), 4)
 
-    # 4b. RoleCast (OOPSLA 2011) Role-Context Access-Control Consistency
+    # RoleCast consistency (record LLR instead of raw double-counted addition)
     rolecast_stats = analyze_rolecast_consistency(nodes, alpha0=alpha0, beta0=beta0)
+    for n in nodes:
+        rc_info = n.context.get("rolecast_missing_auth")
+        if rc_info:
+            llr_by_node[n.node_id]["rolecast_missing_auth"] = round(
+                min(0.85, 0.25 * float(rc_info.get("surprisal_bits", 0.0))), 4
+            )
 
-    # 4c. CS & Security: 1-hop Inter-Procedural Call-Graph Risk Propagation & Nagappan-Ball Git Churn Prior
-    cg_stats = enrich_interprocedural_callgraph(nodes)
+    # Topology-disambiguated bidirectional call graph (Forward Entry Reachability + Backward Callee Risk)
+    cg_stats = enrich_interprocedural_callgraph(
+        nodes,
+        entry_node_ids=entry_node_ids,
+        coupled_shards_map=coupled_shards_map,
+        apply_direct_score_boost=False,
+    )
+    for n in nodes:
+        cg_llr = float((n.context.get("call_graph") or {}).get("call_graph_llr", 0.0))
+        if abs(cg_llr) > 1e-6:
+            llr_by_node[n.node_id]["call_graph"] = round(cg_llr, 4)
+
     churn_files_hit = 0
     if use_git_churn and nodes:
         churn_map = compute_git_churn_prior(source_root)
@@ -483,11 +526,19 @@ def rank_and_enrich_nodes(
             for n in nodes:
                 ch = churn_map.get(n.file_path)
                 if ch is not None:
-                    n.priority_score = round(n.priority_score + ch["churn_bonus"], 2)
                     n.context["git_churn"] = ch
+                    llr_by_node[n.node_id]["git_churn"] = round(min(0.40, 0.05 * float(ch["churn_bonus"])), 4)
                     churn_files_hit += 1
 
-    # 5. Measure Theory (Radon-Nikodym density) & Game Theory (Strong Stackelberg Equilibrium)
+    # Unified Bayesian Log-Odds Calibration -> bounded [0, 100] posterior score
+    for n in nodes:
+        llrs = llr_by_node[n.node_id]
+        post_p, score_100 = bayesian_log_odds_update(n.prior_probability, llrs)
+        n.posterior_probability = post_p
+        n.priority_score = score_100
+        n.context["llr_breakdown"] = llrs
+
+    # 4. Measure Theory (Radon-Nikodym & File-Level Ranking) + Game Theory (Strong Stackelberg Equilibrium)
     shard_risk_mass: dict[str, float] = {sid: 0.0 for sid in shards}
     shard_code_mass: dict[str, float] = {sid: float(max(1, len(sh.files))) for sid, sh in shards.items()}
     shard_guarded_counts: Counter[str] = Counter()
@@ -512,11 +563,16 @@ def rank_and_enrich_nodes(
         total_budget=stackelberg_budget,
         total_slots=effective_slots,
     )
+    stackelberg_shard_weights: dict[str, float] = {}
     for sid, alloc in stackelberg_allocs.items():
         if sid in shards:
             shards[sid].stackelberg = alloc.to_dict()
+            stackelberg_shard_weights[sid] = alloc.defense_coverage
 
-    # 6. Information Bottleneck: Format/compress snippets with 1-hop backward dependency preservation
+    # Aggregated File-Level Risk Ranking (Concave Tail + Top-5 Noisy-OR)
+    file_rankings = compute_file_risk_rankings(nodes, top_n_files=50)
+
+    # 5. Information Bottleneck: Format/compress snippets with 1-hop backward dependency preservation
     for n in nodes:
         if compress_snippets:
             n.snippet = compress_code_slice(
@@ -531,10 +587,14 @@ def rank_and_enrich_nodes(
                 for i, line in enumerate(n.snippet.splitlines())
             )
 
-    # 7. Measure Theory: Monotone Submodular Maximization (CELF) for diverse top-K ordering
+    # 6. Stackelberg -> CELF Closed-Loop Monotone Submodular Selection
     nodes.sort(key=lambda x: (-x.priority_score, x.file_path, x.start_line))
     if use_submodular_selection and len(nodes) > 1:
-        ordered = celf_submodular_select(nodes, k=top_k if top_k > 0 else len(nodes))
+        ordered = celf_submodular_select(
+            nodes,
+            k=top_k if top_k > 0 else len(nodes),
+            shard_weights=stackelberg_shard_weights,
+        )
     else:
         ordered = nodes[:top_k] if top_k > 0 else nodes
 
@@ -542,6 +602,7 @@ def rank_and_enrich_nodes(
     nonzero_ace = sum(1 for n in nodes if abs(float(n.causal_analysis.get("ace", 0.0))) > 1e-6)
     ast_langs = get_available_ast_languages()
     theory_meta = {
+        "scoring_model": "bayesian_log_odds_bounded_0_100",
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
         "logic_k3_distribution": dict(k3_counts),
         "causal_nonzero_ace_nodes": nonzero_ace,
@@ -550,7 +611,8 @@ def rank_and_enrich_nodes(
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
         "parser_backend": f"tree_sitter({','.join(ast_langs)})" if ast_langs else "regex_brace_zero_dep",
-        "selection_algorithm": "celf_monotone_submodular" if use_submodular_selection else "linear_sort",
+        "selection_algorithm": "stackelberg_celf_submodular" if use_submodular_selection else "linear_sort",
         "stackelberg_total_budget": round(stackelberg_budget, 3),
+        "top_files": [fr.to_dict() for fr in file_rankings],
     }
     return ordered, shards, theory_meta

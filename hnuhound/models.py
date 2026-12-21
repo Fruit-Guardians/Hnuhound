@@ -23,6 +23,7 @@ class SurfaceNode:
     has_guard_check: bool = False
     priority_score: float = 0.0
     prior_probability: float = 0.0
+    posterior_probability: float = 0.0
     surprisal_bits: float = 0.0
     guard_inconsistency_bits: float = 0.0
     structural_entropy: float = 0.0
@@ -62,6 +63,7 @@ class SurfaceNode:
             "has_guard_check": self.has_guard_check,
             "priority_score": self.priority_score,
             "prior_probability": self.prior_probability,
+            "posterior_probability": self.posterior_probability,
             "surprisal_bits": self.surprisal_bits,
             "guard_inconsistency_bits": self.guard_inconsistency_bits,
             "structural_entropy": self.structural_entropy,

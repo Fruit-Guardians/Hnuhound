@@ -8,10 +8,13 @@ import unittest
 from pathlib import Path
 
 from hnuhound.ast_backend import extract_ast_function_spans, get_available_ast_languages
+from hnuhound.cs_security import enrich_interprocedural_callgraph
 from hnuhound.math_theory import (
     analyze_intra_procedural_causality,
     analyze_rolecast_consistency,
+    bayesian_log_odds_update,
     celf_submodular_select,
+    compute_file_risk_rankings,
     compute_radon_nikodym_density,
     compute_structural_entropy_couplings,
     delta_2d_structural_entropy,
@@ -338,6 +341,76 @@ class TestMathTheoryInvariants(unittest.TestCase):
         langs = get_available_ast_languages()
         if "cpp" not in langs:
             self.assertIsNone(extract_ast_function_spans("int f() { return 0; }", "cpp"))
+
+    def test_log_odds_check_before_use_bidirectional_cg_and_file_ranking(self) -> None:
+        # 1. Bayesian Log-Odds strictly bounded in (0, 100) and monotone
+        p_low, s_low = bayesian_log_odds_update(0.5, {"k3": -1.35})
+        p_high, s_high = bayesian_log_odds_update(0.5, {"k3": 1.65, "ace": 0.75})
+        self.assertGreater(s_high, s_low)
+        self.assertGreater(s_low, 0.0)
+        self.assertLess(s_high, 100.0)
+        self.assertAlmostEqual(s_high, p_high * 100.0, places=2)
+
+        # 2. Check-Before-Use dominator order: guard AFTER sink must NOT satisfy Hoare obligation
+        use_before_check = """
+        void badOrder(WebView w, String url) {
+            w.loadUrl(url);
+            if (!url.startsWith("https://")) { return; }
+        }
+        """
+        c_ubc = analyze_intra_procedural_causality(use_before_check, has_external_entry=True)
+        v_ubc = evaluate_hoare_k3_logic(use_before_check, ["webview_config"], c_ubc)
+        self.assertEqual(v_ubc.status, "UNPROVEN")
+        self.assertTrue(any("SinkBeforeGuard" in r for r in v_ubc.horn_rules_fired))
+
+        # 3. Bidirectional call-graph forward Entry Reachability BFS
+        entry = SurfaceNode(
+            node_id="e1", language="cpp", file_path="host.cpp", module_name="",
+            class_name="Host", method_name="OnRemoteRequest", start_line=1, end_line=8,
+            line_count=8, signals=["ipc_deserialization"], priority_score=70.0, shard_id="svc",
+            snippet="void OnRemoteRequest() { DecodeZip(); }",
+        )
+        sink = SurfaceNode(
+            node_id="s1", language="cpp", file_path="zip.cpp", module_name="",
+            class_name="Zip", method_name="DecodeZip", start_line=10, end_line=20,
+            line_count=11, signals=["stream_archive_decode"], priority_score=85.0, shard_id="svc",
+            snippet="void DecodeZip() { inflate(&z, 0); }",
+        )
+        orphan = SurfaceNode(
+            node_id="o1", language="cpp", file_path="unused.cpp", module_name="",
+            class_name="Util", method_name="UnusedHelper", start_line=1, end_line=5,
+            line_count=5, signals=["alloc_lifecycle"], priority_score=60.0, shard_id="svc",
+            snippet="void UnusedHelper() { malloc(10); }",
+        )
+        cg = enrich_interprocedural_callgraph(
+            [entry, sink, orphan], entry_node_ids={"e1"}, apply_direct_score_boost=False
+        )
+        self.assertEqual(cg["entry_reachable_nodes"], 1)
+        self.assertTrue(sink.context["call_graph"]["entry_reachable"])
+        self.assertEqual(sink.context["call_graph"]["entry_distance"], 1)
+        self.assertGreater(sink.context["call_graph"]["call_graph_llr"], 0.0)
+        self.assertLess(orphan.context["call_graph"]["call_graph_llr"], 0.0)
+
+        # 4. File-level concave weighted ranking resists huge boilerplate file bias vs naive sum
+        huge_boilerplate = [
+            SurfaceNode(
+                node_id=f"b{i}", language="cpp", file_path="huge_boilerplate.cpp", module_name="",
+                class_name="Boiler", method_name=f"wrap{i}", start_line=i * 5, end_line=i * 5 + 3,
+                line_count=4, signals=["ipc_deserialization"], priority_score=35.0, shard_id="s",
+                logic_verdict={"status": "SATISFIED"},
+            )
+            for i in range(25)
+        ]
+        critical_small = SurfaceNode(
+            node_id="crit", language="cpp", file_path="zip_bug.cpp", module_name="",
+            class_name="Zip", method_name="Unzip", start_line=10, end_line=40,
+            line_count=31, signals=["unbounded_loop_growth"], priority_score=96.0, shard_id="s",
+            logic_verdict={"status": "VIOLATED"},
+        )
+        ranked_files = compute_file_risk_rankings(huge_boilerplate + [critical_small])
+        # Under naive sum, huge_boilerplate=875 >> zip_bug=96; under concave weighted, zip_bug MUST rank #1!
+        self.assertEqual(ranked_files[0].file_path, "zip_bug.cpp")
+        self.assertGreater(ranked_files[1].naive_sum_score, ranked_files[0].naive_sum_score)
 
 
 if __name__ == "__main__":

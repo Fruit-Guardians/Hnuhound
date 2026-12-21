@@ -30,10 +30,16 @@ $$\Delta H^{2D}(A, B) = \frac{(V_{AB} - g_{AB})\log_2 V_{AB} - (V_A - g_A)\log_2
 
 ## 2. 概率论（Probability Theory）
 
-### 2.1 Noisy-OR 校准风险先验（Pearl, 1988）
-对节点激活的特征集合 $S$（信号、导出暴露、因果连通、逻辑违背），以独立因果致障模型融合为有界概率：
+### 2.1 Noisy-OR 先验与统一贝叶斯对数几率（Log-Odds）校准（Pearl, 1988）
+对节点激活的特征集合 $S$，先以独立因果致障模型计算 Noisy-OR 先验概率：
 
-$$P(\text{risk} \mid S) = 1 - \prod_{i \in S} (1 - p_i) \in (0, 1)$$
+$$P_0(\text{risk} \mid S) = 1 - \prod_{i \in S} (1 - p_i) \in (0, 1)$$
+
+随后转入对数几率（Log-Odds）空间 $\ell_0 = \ln\frac{P_0}{1 - P_0}$，将 Hoare $K_3$、因果 ACE、复杂度、Shannon Surprisal、经验贝叶斯 Guard 异常、RoleCast 缺鉴权异常、双向调用图可达性与 Git 变动统一作为有界对数似然比（LLR）做贝叶斯更新：
+
+$$\ell_{\text{post}} = \ell_0 + \sum_{k} \text{LLR}_k, \qquad P_{\text{post}} = \sigma(\ell_{\text{post}}) \in (0, 1), \qquad \text{Score} = 100 \cdot P_{\text{post}} \in (0, 100)$$
+
+彻底消除不同语言原始权重重复计分，确保跨语言分数严格有界且具备概率语义。
 
 ### 2.2 经验贝叶斯 Beta-Binomial 收缩（Robbins, 1956; Efron & Morris, 1975）
 先用矩估计法从全仓多方法文件中估计全局 Guard 比例先验 $\text{Beta}(\alpha_0, \beta_0)$，再对单个文件（$g_f$ 个有校验、$n_f$ 个方法）计算后验校验率与遗漏惊异度：
@@ -51,8 +57,10 @@ $$F(A) = \sum_{v \in A} \frac{w(v)}{1 + 0.35 \cdot c_{\text{file}}(v \mid A)} + 
 
 由于 $\sqrt{\cdot}$ 单调递增且凹，$F(A)$ 满足次模性（边际收益递减），通过惰性优先队列（CELF）求解可保证 $(1 - 1/e) \approx 63.2\%$ 的理论近似下界，同时避免单个大文件霸占榜单。
 
-### 3.2 Radon-Nikodym 风险密度比
-以风险测度 $\nu$ 对代码体量测度 $\mu$ 的 Radon-Nikodym 导数 $\rho(s) = \frac{d\nu}{d\mu}(s) = \frac{\nu(s)/\nu(V)}{\mu(s)/\mu(V)}$ 度量每个分片的单位代码风险浓度。
+### 3.2 Radon-Nikodym 风险密度比与文件级凹衰减加权排名
+- **分片风险密度**：以风险测度 $\nu$ 对代码体量测度 $\mu$ 的 Radon-Nikodym 导数 $\rho(s) = \frac{d\nu}{d\mu}(s) = \frac{\nu(s)/\nu(V)}{\mu(s)/\mu(V)}$ 度量每个分片的单位代码风险浓度。
+- **Stackelberg → CELF 闭环**：将 Stackelberg 均衡覆盖率 $x_s^*$ 注入 CELF 分片权重 $\lambda_{\text{shard}}(s) = \lambda_{\text{shard}} \cdot (0.5 + x_s^*)$，实现博弈预算分配驱动次模选点。
+- **文件级凹加权聚合**：用几何衰减 Top-5 尾和与渐近 `VIOLATED` 提权计算单文件风险分（避免简单求和 `Σ s(v)` 导致的巨型样板文件偏差），同步输出阻尼 Top-5 Noisy-OR 文件风险概率 $P_{\text{file}}(f)$。
 
 ---
 
@@ -107,10 +115,11 @@ $$\min_{x} \max_{t \in \mathcal{T}} \bigl[(1 - x_t) R_a(t) - x_t C_a(t)\bigr]$$
 - **圈复杂度**：$V(G) = 1 + \#\text{决策谓词}$，联合最大花括号嵌套深度度量控制流复杂性。
 - **Halstead 指标**：统计运算符与操作数的词表 $(n_1, n_2)$ 与长度 $(N_1, N_2)$，计算程序体积 $V = N\log_2(n_1+n_2)$、难度 $D$ 与经典估算缺陷先验 $B = V / 3000$。
 
-### 7.2 类 CPG 结构模式与一跳过程间调用图传播（Yamaguchi et al., 2014; Reps et al., 1995）
+### 7.2 类 CPG 结构模式与拓扑消歧双向调用图（Yamaguchi et al., 2014; Reps et al., 1995）
 - **循环无上限资源增长（CWE-400/770）**：检出 `while/for` 循环体内包含 `inflate`/`write`/`push_back`/`realloc`/`read` 且缺乏输出上限守卫的结构模式。
 - **分配/拷贝前整数算术（CWE-190）**：检出乘法/位移/加法表达式直接进入 `malloc`/`calloc`/`memcpy`/`resize`/`new[]` 的模式。
-- **一跳过程间调用图**：统计各节点扇入/扇出（`fan_in`/`fan_out`），并将高危被调函数（callee）的风险分按比例反向传播到其入口调用者（caller）。
+- **拓扑消歧双向调用图**：按“同文件 > 同分片 > 2D 熵耦合分片 > 全局唯一符号”消歧减少同名伪边；**正向**从暴露入口做 2 跳 BFS 标记下游 `entry_reachable`，**反向**把高危 callee 风险传给 caller，并对无入口可达的孤立工具函数轻度衰减。
+- **先检后用（Check-Before-Use）行序支配**：Hoare $K_3$ 验证安全前置条件时检查校验行号是否位于汇点行号之前，防止“先用后检”被误判为 `SATISFIED`。
 
 ### 7.3 相对代码变动与缺陷修复密度（Nagappan & Ball, 2005; Shin et al., 2011）
 当目标路径位于 Git 仓库中时，在严格限时（默认 2.5s、`git log -n800`）内统计每个文件的历史提交次数与修复提交密度，赋予平滑对数先验加成（可通过 `--no-git-churn` 关闭）。

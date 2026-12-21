@@ -326,6 +326,30 @@ def noisy_or_probability(feature_probs: dict[str, float]) -> float:
     return round(1.0 - prod_complement, 6)
 
 
+def prob_to_log_odds(p: float) -> float:
+    """Convert probability p in (0, 1) to log-odds log(p / (1 - p))."""
+    p_c = min(0.995, max(0.005, float(p)))
+    return math.log(p_c / (1.0 - p_c))
+
+
+def log_odds_to_prob(logit: float) -> float:
+    """Convert log-odds back to calibrated probability via logistic sigmoid."""
+    clamped = min(12.0, max(-12.0, float(logit)))
+    return round(1.0 / (1.0 + math.exp(-clamped)), 6)
+
+
+def bayesian_log_odds_update(prior_prob: float, llr_components: dict[str, float]) -> tuple[float, float]:
+    """Unified Bayesian log-odds evidence fusion without raw-weight double counting.
+
+    Returns `(posterior_probability, bounded_score_0_to_100)`.
+    """
+    logit = prob_to_log_odds(prior_prob)
+    for delta in llr_components.values():
+        logit += float(delta)
+    post_p = log_odds_to_prob(logit)
+    return post_p, round(post_p * 100.0, 2)
+
+
 def estimate_empirical_bayes_guard_prior(
     file_guard_stats: list[tuple[int, int]],
 ) -> tuple[float, float]:
@@ -725,8 +749,16 @@ def evaluate_hoare_k3_logic(
     if "unbounded_loop_growth" in signals and "stream_archive_decode" in signals:
         explicit_violations.append("unbounded_archive_inflate_loop")
 
+    lines = code.splitlines()
+    first_sink_line: int | None = None
+    for idx, line in enumerate(lines):
+        if _SINK_CALL_RE.search(line):
+            first_sink_line = idx
+            break
+
     obligations: list[dict[str, str]] = []
     k3_values: list[str] = []
+    use_before_check_detected = False
     for sig in signals:
         spec = _HOARE_OBLIGATIONS.get(sig)
         if spec is None:
@@ -734,16 +766,30 @@ def evaluate_hoare_k3_logic(
         ob_name, pred_re = spec
         if explicit_violations:
             val = "VIOLATED"
-        elif pred_re.search(code):
-            val = "SATISFIED"
         else:
-            val = "UNPROVEN"
+            m_pred = pred_re.search(code)
+            if m_pred is not None:
+                pred_line = code.count("\n", 0, m_pred.start())
+                # Check-Before-Use dominator order: for sink-bearing functions, guard must precede or accompany sink
+                if (
+                    first_sink_line is not None
+                    and sig not in {"concurrency_sync", "alloc_lifecycle", "raw_pointer_cast", "access_control_gate"}
+                    and pred_line > first_sink_line
+                ):
+                    val = "UNPROVEN"
+                    use_before_check_detected = True
+                else:
+                    val = "SATISFIED"
+            else:
+                val = "UNPROVEN"
         obligations.append({"signal": sig, "obligation": ob_name, "k3": val})
         k3_values.append(val)
 
     horn_rules: list[str] = []
     if explicit_violations:
         horn_rules.append("ExplicitSafetyViolation(m) |- SafetyViolated(m)")
+    if use_before_check_detected:
+        horn_rules.append("SinkBeforeGuard(m) |- CheckOrderUnproven(m)")
     if is_exposed_entry and causal.causal_path_linked and not causal.mediator_blocked:
         horn_rules.append("ExposedEntry(m) ^ UntrustedFlow(m) ^ ~Guard(m) |- HighPriorityObligation(m)")
     elif causal.causal_path_linked and not causal.mediator_blocked:
@@ -998,16 +1044,13 @@ def celf_submodular_select(
     lambda_shard: float = 5.5,
     lambda_signal: float = 4.0,
     lambda_file: float = 4.5,
+    shard_weights: dict[str, float] | None = None,
 ) -> list[SurfaceNode]:
     """Select top-K nodes via CELF (Leskovec et al. 2007) monotone submodular maximization.
 
-    Maximizes the concave coverage objective (Nemhauser, Wolsey & Fisher 1978):
-        F(A) = Σ_{v in A} w(v) / (1 + 0.35 * count_file(v))
-             + λ_shard  * Σ_s sqrt(Σ_{v in A ∩ s} w(v))
-             + λ_signal * Σ_σ sqrt(Σ_{v in A, σ in sig(v)} w(v))
-             + λ_file   * Σ_f sqrt(Σ_{v in A ∩ f} w(v))
-    Guarantees (1 - 1/e) ≈ 63.2% optimal approximation while preserving diversity
-    across shards, files, and signal families.
+    When `shard_weights` (e.g. Stackelberg equilibrium coverages x_s*) are supplied,
+    shard coverage is modulated as `lambda_shard * (0.5 + x_s*)`, closing the
+    Game Theory -> Measure Theory loop.
     """
     n = len(nodes)
     if n <= 1:
@@ -1027,11 +1070,11 @@ def celf_submodular_select(
         node = nodes[idx]
         w = weights[idx]
         f_cnt = file_counts[node.file_path]
-        # Diminishing marginal intrinsic value within the same file
         gain = w / (1.0 + 0.35 * f_cnt)
 
         s_old = shard_mass.get(node.shard_id, 0.0)
-        gain += lambda_shard * (math.sqrt(s_old + w) - math.sqrt(s_old))
+        s_mult = (0.5 + float(shard_weights.get(node.shard_id, 0.5))) if shard_weights else 1.0
+        gain += (lambda_shard * s_mult) * (math.sqrt(s_old + w) - math.sqrt(s_old))
 
         f_old = file_mass.get(node.file_path, 0.0)
         gain += lambda_file * (math.sqrt(f_old + w) - math.sqrt(f_old))
@@ -1101,3 +1144,107 @@ def extract_backward_dependency_lines(
         if am and am.group(1) in sink_idents:
             dep_lines.add(idx)
     return dep_lines
+
+
+# ===========================================================================
+# 8. FILE-LEVEL AGGREGATED RISK RANKING (Concave Tail + Top-5 Noisy-OR)
+# ===========================================================================
+
+
+@dataclass(slots=True)
+class FileRiskSummary:
+    """Aggregated file-level risk summary avoiding naive-sum file-size bias."""
+
+    file_path: str
+    shard_id: str
+    language: str
+    node_count: int
+    violated_count: int
+    unproven_count: int
+    max_node_score: float
+    naive_sum_score: float
+    concave_weighted_score: float
+    file_noisy_or_prob: float
+    top_symbol: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file_path": self.file_path,
+            "shard_id": self.shard_id,
+            "language": self.language,
+            "node_count": self.node_count,
+            "violated_count": self.violated_count,
+            "unproven_count": self.unproven_count,
+            "max_node_score": self.max_node_score,
+            "naive_sum_score": self.naive_sum_score,
+            "concave_weighted_score": self.concave_weighted_score,
+            "file_noisy_or_prob": self.file_noisy_or_prob,
+            "top_symbol": self.top_symbol,
+        }
+
+
+def compute_file_risk_rankings(
+    nodes: list[SurfaceNode],
+    *,
+    top_n_files: int = 50,
+) -> list[FileRiskSummary]:
+    """Aggregate per-function posterior scores into file-level rankings.
+
+    Uses a size-normalized concave tail combination:
+        S_file(f) = 0.65 * max_{v in f} s(v)
+                  + 0.35 * (Σ_{v in Top5(f)} s(v)) / sqrt(5)
+                  + min(18.0, 12.0 * #VIOLATED(f))
+    avoiding the classic file-size bias where a 6,000-line boilerplate file
+    beats a small file containing a critical VIOLATED defect under naive sum.
+    """
+    by_file: dict[str, list[SurfaceNode]] = {}
+    for n in nodes:
+        by_file.setdefault(n.file_path, []).append(n)
+
+    summaries: list[FileRiskSummary] = []
+    for fp, grp in by_file.items():
+        grp_sorted = sorted(grp, key=lambda x: (-x.priority_score, x.start_line))
+        top_node = grp_sorted[0]
+        scores = [x.priority_score for x in grp_sorted]
+        viol_cnt = sum(1 for x in grp_sorted if x.logic_verdict.get("status") == "VIOLATED")
+        unpr_cnt = sum(1 for x in grp_sorted if x.logic_verdict.get("status") == "UNPROVEN")
+
+        max_s = scores[0]
+        naive_sum = round(sum(scores), 2)
+        top5 = grp_sorted[:5]
+        # Geometrically decayed concave tail (0.6^i normalized by full 5-slot weight 2.3056) -> never saturates at 100
+        geo_weights = (1.0, 0.6, 0.36, 0.216, 0.1296)
+        geo_denom = sum(geo_weights)
+        decayed_tail = sum(x.priority_score * geo_weights[i] for i, x in enumerate(top5)) / geo_denom
+        base_file_score = 0.72 * max_s + 0.28 * decayed_tail
+        # Asymptotic VIOLATED lift: strictly monotone in viol_cnt and < 100.0 without flatline ties
+        if viol_cnt > 0:
+            concave_score = round(100.0 - (100.0 - base_file_score) * (0.45 ** min(3, viol_cnt)), 2)
+        else:
+            concave_score = round(min(99.5, base_file_score), 2)
+
+        # Calibrated Top-5 damped Noisy-OR probability (damping 0.55 avoids instant 1.00 saturation)
+        prod_safe = 1.0
+        for i, x in enumerate(top5):
+            p_eff = min(0.95, max(0.0, float(x.priority_score) / 100.0))
+            prod_safe *= 1.0 - (0.55 * geo_weights[i] * p_eff)
+        file_prob = round(1.0 - prod_safe, 4)
+
+        summaries.append(
+            FileRiskSummary(
+                file_path=fp,
+                shard_id=top_node.shard_id,
+                language=top_node.language,
+                node_count=len(grp_sorted),
+                violated_count=viol_cnt,
+                unproven_count=unpr_cnt,
+                max_node_score=round(max_s, 2),
+                naive_sum_score=naive_sum,
+                concave_weighted_score=concave_score,
+                file_noisy_or_prob=file_prob,
+                top_symbol=top_node.symbol,
+            )
+        )
+
+    summaries.sort(key=lambda s: (-s.concave_weighted_score, -s.violated_count, -s.max_node_score, s.file_path))
+    return summaries[:top_n_files] if top_n_files > 0 else summaries

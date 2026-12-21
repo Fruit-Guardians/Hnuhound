@@ -192,6 +192,19 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             )
         lines.append("")
 
+    top_files = th.get("top_files") or []
+    if top_files:
+        lines.append("## Top Risky Files (Concave Weighted File Ranking)")
+        lines.append("| # | File | File Score | P(file) | Max Node | Violated | Nodes | Top Symbol |")
+        lines.append("| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |")
+        for idx, fr in enumerate(top_files[:20], start=1):
+            lines.append(
+                f"| {idx} | `{fr['file_path']}` | {fr['concave_weighted_score']:.1f} | "
+                f"{fr['file_noisy_or_prob']:.2f} | {fr['max_node_score']:.1f} | "
+                f"{fr['violated_count']} | {fr['node_count']} | `{fr['top_symbol']}` |"
+            )
+        lines.append("")
+
     if st["signal_counts"]:
         lines.append("## Signal Distribution")
         lines.append("| Signal | Count |")
