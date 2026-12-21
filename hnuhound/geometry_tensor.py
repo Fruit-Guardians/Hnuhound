@@ -496,6 +496,8 @@ def _node_compact_summary(node: SurfaceNode) -> dict[str, Any]:
         "signals": node.signals,
         "source_vars": node.causal_analysis.get("source_vars", []),
         "sink_vars": node.causal_analysis.get("sink_vars", []),
+        "disproofs": node.context.get("disproofs", []),
+        "evidence_balance": node.context.get("evidence_balance", {}),
         "top_shapley": top_driver,
     }
 

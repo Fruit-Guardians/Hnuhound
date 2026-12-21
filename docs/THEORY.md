@@ -165,3 +165,20 @@ $$F^{\#}(e) = 4 - \deg(u) - \deg(v) + 3\cdot\#\triangle(e), \qquad F^{\#}(v) = \
 4. **交互式反馈重排与同源变体挖掘（Kremenek & Engler 2003 Z-Ranking，`apply_feedback_rerank`）**：
    - **高精度误报压制**：仅当节点与已确认 `FP` 同簇或同时满足强代码骨架相似度（$\text{Jaccard} \ge 0.52$）与信号相似度（$\ge 0.50$）时施加负向贝叶斯 LLR，避免误伤无关函数。
    - **跨规模同源变体挖掘**：结合 Jaccard 与 Szymkiewicz–Simpson 重叠度 $|A\cap B|/\min(|A|,|B|)$、IDF 逆频加权信号相似度以及共享 $K_3$ 显式违背，将不同文件、不同函数体量的同源高危变体自动提权并标注 `variant_of`。
+
+---
+
+## 10. 对称反证引擎与误报根因归因（`hnuhound/disproof.py`）
+
+针对静态分析“重证实、轻证伪”导致误报堆积的问题（Sadowski et al., ICSE 2015 Google Tricorder；Muske & Serebrenik, SCAM 2016），引入与正证据完全对称的反证层：
+
+1. **调用方支配防护向下传播（Cousot & Cousot 1977 交集不动点，`propagate_caller_guards`）**：
+   - 在调用图上迭代求解每个非入口节点 $v$ 的有效防护集合：
+     $$G_{\text{eff}}(v) = G_{\text{own}}(v) \cup \bigcap_{u \in \text{Callers}(v)} G_{\text{eff}}(u)$$
+   - 采用全称交集 $\bigcap$ 保证可靠性（Soundness）：只要存在任意一个未校验的调用方，即不传播防护；且绝不衰减自身存在显式 `K3 = VIOLATED` 违背的节点。
+2. **多汇点不可行性反证（`compute_infeasibility_disproofs`）**：
+   - **全汇点常量调用方反证**：跨 SQL / WebView / 路径 / 命令 / 内存拷贝扫描所有外部调用点，全为编译期常量时施加负向 LLR 并降级误报 `sql_string_concat`。
+   - **信任边界反转反证**：客户端 IPC Proxy 节点不再计入服务端暴露入口，并施加 `client_proxy_stub` 负向 LLR。
+   - **无源不可达内部函数 & 只读/出向序列化反证**：对无外部入口可达、无外部源的内部私有函数及 `Dump`/`ToString`/`Marshalling` 只读惯用法施加温和衰减。
+3. **双向证据账本与误报根因诊断（`attach_evidence_balance` & `diagnose_false_positives`）**：
+   - 为每个节点记录 `disproofs` 清单与 `evidence_balance`（`positive_llr` / `negative_llr` / `net_llr`）；对 Top-40 榜单做自动误报风险体检，并对 `--feedback` 标注的 `FP` 自动归类 7 类误报根因，导出 `fp_diagnosis.json`。

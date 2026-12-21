@@ -231,11 +231,12 @@ def run_preprocess(
         "theory": {
             k: v
             for k, v in theory_meta.items()
-            if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples"}
+            if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples", "fp_diagnosis_full"}
         },
         "chains": theory_meta.get("call_chain_bundles", []),
         "clusters": theory_meta.get("root_cause_clusters", []),
         "paired_samples": theory_meta.get("paired_samples", []),
+        "fp_diagnosis_full": theory_meta.get("fp_diagnosis_full", {}),
         "manifest": manifest.to_dict(),
         "shards": [
             sh.to_dict()
@@ -284,6 +285,11 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         f"- **Geometry & Topology (Forman-Ricci / H1)**: `{th.get('geometry_topology', {})}`",
         f"- **Tensor CP-ALS (3rd-order)**: enabled=`{(th.get('tensor_cp_als') or {}).get('enabled')}`, shape=`{(th.get('tensor_cp_als') or {}).get('shape')}`, rel_err=`{(th.get('tensor_cp_als') or {}).get('relative_error')}`, anomalous_cells=`{(th.get('tensor_cp_als') or {}).get('anomalous_cells_count', 0)}`",
         f"- **IRIS Mined Private Guards**: `{len(th.get('iris_mined_guards') or {})}` discovered (top: `{list((th.get('iris_mined_guards') or {}).keys())[:6]}`)",
+        (
+            f"- **Disproof Engine**: caller_guarded=`{((th.get('disproof_engine') or {}).get('caller_guard_propagation') or {}).get('caller_guarded_nodes', 0)}` | "
+            f"infeasibility=`{((th.get('disproof_engine') or {}).get('infeasibility_disproofs') or {}).get('by_mechanism', {})}` | "
+            f"coverage=`{((th.get('disproof_engine') or {}).get('evidence_balance') or {}).get('disproof_coverage_ratio', 0.0):.1%}`"
+        ),
         (
             f"- **Root-Cause Clustering**: `{(th.get('root_cause_clustering') or {}).get('total_nodes', 0)}` nodes -> "
             f"`{(th.get('root_cause_clustering') or {}).get('clusters_count', 0)}` clusters "
@@ -398,6 +404,38 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             )
         lines.append("")
 
+    fpd = th.get("fp_diagnosis") or {}
+    de = th.get("disproof_engine") or {}
+    if fpd or de:
+        top_a = fpd.get("top_k_precision_audit") or {}
+        eb = de.get("evidence_balance") or {}
+        cg_dp = de.get("caller_guard_propagation") or {}
+        lines.append("## Disproof & False-Positive Analysis")
+        lines.append(
+            f"- **Active Disproofs (Repo-wide)**: `{eb.get('nodes_with_active_disproofs', 0)}` nodes "
+            f"(`{eb.get('disproof_coverage_ratio', 0.0):.1%}` coverage) | "
+            f"caller-guarded=`{cg_dp.get('caller_guarded_nodes', 0)}` (`{cg_dp.get('by_guard_category', {})}`) | "
+            f"tags=`{eb.get('disproof_tag_counts', {})}`"
+        )
+        lines.append(
+            f"- **Top-{top_a.get('audited_top_k', 0)} Precision Health**: "
+            f"VIOLATED ratio=`{top_a.get('violated_ratio', 0.0):.1%}` | "
+            f"entry-reachable ratio=`{top_a.get('entry_reachable_ratio', 0.0):.1%}` | "
+            f"residual FP-risk indicators=`{top_a.get('residual_fp_risk_indicators', {})}`"
+        )
+        if fpd.get("supervised_fp_count", 0) > 0:
+            lines.append(
+                f"- **Supervised FP Attribution ({fpd['supervised_fp_count']} labeled FPs)**: "
+                f"root_causes=`{fpd.get('fp_root_causes', {})}` | top_fp_signals=`{fpd.get('top_fp_signals', {})}`"
+            )
+            recs = fpd.get("recommendations") or []
+            if recs:
+                lines.append("| FP Root Cause | Affected FPs | Recommended Disproof Action |")
+                lines.append("| --- | ---: | --- |")
+                for rec in recs:
+                    lines.append(f"| `{rec['root_cause']}` | {rec['affected_fps']} | {rec['action']} |")
+        lines.append("")
+
     top_files = th.get("top_files") or []
     if top_files:
         lines.append("## Top Risky Files (Concave Weighted File Ranking)")
@@ -443,7 +481,13 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
     return "\n".join(lines)
 
 
-def write_outputs(result: dict[str, Any], out_dir: Path, *, include_snippets: bool = True) -> None:
+def write_outputs(
+    result: dict[str, Any],
+    out_dir: Path,
+    *,
+    include_snippets: bool = True,
+    write_fp_diagnosis: bool = False,
+) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_payload = {
         "stats": result["stats"],
@@ -478,6 +522,12 @@ def write_outputs(result: dict[str, Any], out_dir: Path, *, include_snippets: bo
     if gm.get("enabled"):
         (out_dir / "learned_priors.json").write_text(
             json.dumps(gm, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    fpd_full = result.get("fp_diagnosis_full") or {}
+    if write_fp_diagnosis or fpd_full.get("supervised_fp_count", 0) > 0:
+        (out_dir / "fp_diagnosis.json").write_text(
+            json.dumps(fpd_full, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     (out_dir / "report.md").write_text(
@@ -573,6 +623,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="When --feedback is set, hide confirmed TP/FP nodes from the new report after promoting variants and suppressing FP families",
     )
     p.add_argument(
+        "--diagnose-fp",
+        action="store_true",
+        help="Always export fp_diagnosis.json with Top-K FP-risk audit and supervised FP root-cause attribution",
+    )
+    p.add_argument(
         "--sort-by",
         choices=("score", "risk", "impact", "celf"),
         default="score",
@@ -632,7 +687,12 @@ def main(argv: list[str] | None = None) -> int:
         build_paired_dataset=args.build_paired_dataset,
         sort_by=args.sort_by,
     )
-    write_outputs(res, args.out_dir, include_snippets=not args.no_snippets)
+    write_outputs(
+        res,
+        args.out_dir,
+        include_snippets=not args.no_snippets,
+        write_fp_diagnosis=args.diagnose_fp,
+    )
 
     st = res["stats"]
     th = res["theory"]
@@ -648,6 +708,8 @@ def main(argv: list[str] | None = None) -> int:
         written_files.append("paired_dataset.jsonl")
     if (th.get("git_counterfactual_mining") or {}).get("enabled"):
         written_files.append("learned_priors.json")
+    if args.diagnose_fp or (res.get("fp_diagnosis_full") or {}).get("supervised_fp_count", 0) > 0:
+        written_files.append("fp_diagnosis.json")
     print(f"[OK] Wrote {', '.join(written_files)} to {args.out_dir.resolve()}")
     return 0
 

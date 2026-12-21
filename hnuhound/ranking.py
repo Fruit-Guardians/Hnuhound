@@ -20,7 +20,6 @@ from .cs_security import (
     compute_git_churn_prior,
     compute_halstead_metrics,
     compute_mccabe_complexity,
-    detect_constant_only_callers,
     enrich_interprocedural_callgraph,
 )
 from .data_pipeline import (
@@ -30,6 +29,12 @@ from .data_pipeline import (
     filter_excluded_nodes,
     structural_hash,
     train_pairwise_ltr,
+)
+from .disproof import (
+    attach_evidence_balance,
+    compute_infeasibility_disproofs,
+    diagnose_false_positives,
+    propagate_caller_guards,
 )
 from .feature_miner import mine_git_fix_features
 from .geometry_tensor import (
@@ -348,6 +353,8 @@ def compress_code_slice(
 
 def _is_exposed_entry(node: SurfaceNode) -> bool:
     ctx = node.context or {}
+    if ctx.get("is_client_proxy"):
+        return False
     if ctx.get("exported") or ctx.get("route") or ctx.get("top_level_script"):
         return True
     return bool(
@@ -526,7 +533,7 @@ def rank_and_enrich_nodes(
             min(0.45, 0.12 * math.log1p(max(0, v_g - 1)) + min(0.18, hal.estimated_bugs * 0.22) + min(0.12, n.structural_entropy * 0.05)),
             4,
         )
-        proxy_llr = -0.35 if n.context.get("is_client_proxy") else 0.0
+        proxy_llr = -1.25 if (n.context.get("is_client_proxy") and logic.status != "VIOLATED") else 0.0
 
         local_llrs = {
             "hoare_k3": round(k3_llr, 4),
@@ -545,32 +552,6 @@ def rank_and_enrich_nodes(
         )
         n.posterior_probability = p_local
         n.priority_score = score_local
-
-    # 2b. Inter-procedural constant-argument caller check for SQL/string-concat VIOLATED candidates
-    const_caller_targets = [
-        n for n in nodes
-        if "sql_string_concat" in (n.logic_verdict.get("explicit_violations") or [])
-    ]
-    const_caller_hits = (
-        detect_constant_only_callers(source_root, rel_files, const_caller_targets)
-        if const_caller_targets
-        else {}
-    )
-    for n in const_caller_targets:
-        cinfo = const_caller_hits.get(n.node_id)
-        if not cinfo:
-            continue
-        n.context["all_callers_constant_args"] = cinfo
-        viols = [v for v in (n.logic_verdict.get("explicit_violations") or []) if v != "sql_string_concat"]
-        n.logic_verdict["explicit_violations"] = viols
-        n.logic_verdict.setdefault("horn_rules_fired", []).append(
-            "AllCallersConstantArgs(m) |- AttenuateRisk(m)"
-        )
-        if not viols:
-            n.logic_verdict["status"] = "SATISFIED"
-            llr_by_node[n.node_id]["hoare_k3"] = -1.35
-            llr_by_node[n.node_id]["constant_callers"] = -1.10
-            n.shapley_attribution.pop("violation:sql_string_concat", None)
 
     # 3. Global Context Stage: Shannon Surprisal, Empirical Bayes Guard, RoleCast, Bidirectional Call-Graph, Git Churn
     sig_map = {n.node_id: n.signals for n in nodes}
@@ -635,6 +616,26 @@ def rank_and_enrich_nodes(
         cg_llr = float((n.context.get("call_graph") or {}).get("call_graph_llr", 0.0))
         if abs(cg_llr) > 1e-6:
             llr_by_node[n.node_id]["call_graph"] = round(cg_llr, 4)
+
+    # 3a. Symmetric Disproof Engine: Caller-Dominated Guard Propagation & Multi-Sink Infeasibility Disproofs
+    caller_guard_llrs, caller_guard_meta = propagate_caller_guards(
+        nodes, directed_edges, entry_node_ids
+    )
+    for nid, cg_pen in caller_guard_llrs.items():
+        if nid in llr_by_node:
+            llr_by_node[nid]["caller_guarded"] = cg_pen
+
+    infeas_llrs, infeas_meta = compute_infeasibility_disproofs(
+        source_root, rel_files, nodes, entry_node_ids, len(directed_edges)
+    )
+    for nid, dmap in infeas_llrs.items():
+        if nid not in llr_by_node:
+            continue
+        for k, v in dmap.items():
+            if k == "hoare_k3_override":
+                llr_by_node[nid]["hoare_k3"] = v
+            else:
+                llr_by_node[nid][k] = v
 
     # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
     forman_rep = compute_forman_ricci_curvature(directed_edges)
@@ -718,7 +719,8 @@ def rank_and_enrich_nodes(
         nodes, excluded_meta = filter_excluded_nodes(nodes, eff_excludes)
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
-    # Compute orthogonal potential Impact [0, 100] and Expected Risk [0, 100] for all nodes
+    # Compute orthogonal potential Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
+    evidence_meta = attach_evidence_balance(all_nodes_for_chains)
     for n in all_nodes_for_chains:
         imp, rsk, tier = compute_impact_and_risk_scores(n)
         n.impact_score = imp
@@ -833,9 +835,10 @@ def rank_and_enrich_nodes(
             ),
         )
 
-    # 7. Bottom-Up Call-Chain Bundles (LLMDFA 2024 / RepoAudit 2025)
+    # 7. Bottom-Up Call-Chain Bundles (LLMDFA 2024 / RepoAudit 2025) & FP Root-Cause Diagnosis
     # Keep full pre-exclusion node lookup so upstream/downstream call context remains intact
     call_chain_bundles = build_call_chain_bundles(ordered, all_nodes_for_chains, directed_edges, max_bundles=30)
+    fp_diagnosis = diagnose_false_positives(ordered, all_nodes_for_chains, root_cause_clusters, feedback=feedback)
 
     k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)
     nonzero_ace = sum(1 for n in nodes if abs(float(n.causal_analysis.get("ace", 0.0))) > 1e-6)
@@ -859,7 +862,14 @@ def rank_and_enrich_nodes(
         "git_counterfactual_mining": git_feature_mining,
         "root_cause_clustering": cluster_meta,
         "vendored_duplicates_collapsed": vendored_dups_collapsed,
-        "constant_caller_attenuated_nodes": len(const_caller_hits),
+        "constant_caller_attenuated_nodes": int((infeas_meta.get("by_mechanism") or {}).get("all_callers_constant_args", 0)),
+        "disproof_engine": {
+            "caller_guard_propagation": caller_guard_meta,
+            "infeasibility_disproofs": infeas_meta,
+            "evidence_balance": evidence_meta,
+        },
+        "fp_diagnosis": {k: v for k, v in fp_diagnosis.items() if k != "fp_cases"},
+        "fp_diagnosis_full": fp_diagnosis,
         "sort_by": sort_by,
         "feedback_rerank": feedback_meta,
         "excluded_findings": excluded_meta,
