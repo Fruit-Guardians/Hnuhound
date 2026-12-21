@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .ast_backend import _unwrap_type_name, extract_ast_file_summary
+from .rust_bridge import get_rust_backend_info, rust_index_repo
 
 # ---------------------------------------------------------------------------
 # Comment/String Stripping & Language Detection
@@ -316,7 +317,10 @@ class RepoSymbolTable:
     methods_by_name: dict[str, list[MethodEntry]] = field(default_factory=dict)
     methods_by_class: dict[str, dict[str, list[MethodEntry]]] = field(default_factory=dict)
     method_return_types: dict[str, str] = field(default_factory=dict)
+    glue_callees: dict[str, set[str]] = field(default_factory=dict)
+    validator_names: set[str] = field(default_factory=set)
     file_texts: dict[str, str] = field(default_factory=dict)
+    _lower_class_map: dict[str, str] = field(default_factory=dict)
     _concrete_cache: dict[str, set[str]] = field(default_factory=dict)
     _ancestors_cache: dict[str, set[str]] = field(default_factory=dict)
     _callers_of_method: dict[str, list[TypedCallSite]] | None = None
@@ -480,13 +484,12 @@ class RepoSymbolTable:
             # Member field on enclosing class or superclass
             vtype = self.lookup_field_type(enclosing_class, recv)
         if not vtype:
-            # Fallback: exact case-insensitive match of receiver stem (`zipFile_` -> `ZipFile`) against known classes
+            # O(1) case-insensitive match of receiver stem (`zipFile_` -> `ZipFile`) against known classes
             stem = recv.rstrip("_").lstrip("m_")
             if len(stem) >= 4:
-                for cls_k in self.methods_by_class:
-                    if cls_k.lower() == stem.lower():
-                        vtype = cls_k
-                        break
+                if not self._lower_class_map and self.methods_by_class:
+                    self._lower_class_map = {k.lower(): k for k in self.methods_by_class}
+                vtype = self._lower_class_map.get(stem.lower(), "")
 
         if vtype and vtype not in _PRIMITIVE_TYPES:
             return sorted(self.resolve_concrete_implementations(vtype, exclude_proxies=exclude_proxies))
@@ -713,6 +716,65 @@ def build_repo_symbol_table(
     table = RepoSymbolTable()
     if not rel_files:
         return table
+
+    # Fast path: 32-core Rayon native Rust parallel indexer (if hnuhound_core library is compiled)
+    rust_info = get_rust_backend_info()
+    if rust_info is not None:
+        r_data = rust_index_repo(
+            source_root,
+            rel_files[:max_files_scan],
+            max_file_bytes=max_file_bytes,
+            build_reverse_callsites=True,
+        )
+        if r_data is not None and "methods" in r_data:
+            table.engine = f"rust-rayon({rust_info.get('threads', 1)}t)"
+            table.total_files_indexed = int(r_data.get("files_indexed", 0))
+            for cname, ps in (r_data.get("class_parents") or {}).items():
+                table.class_parents[cname] = list(ps)
+                for p in ps:
+                    table.class_subclasses.setdefault(p, set()).add(cname)
+            for cname, fdict in (r_data.get("class_fields") or {}).items():
+                table.class_fields[cname] = dict(fdict)
+            table.method_return_types = dict(r_data.get("method_return_types") or {})
+            for fn_k, callees in (r_data.get("glue_callees") or {}).items():
+                table.glue_callees[fn_k] = set(callees)
+            table.validator_names = set(r_data.get("validator_names") or [])
+            for m in r_data.get("methods") or []:
+                entry = MethodEntry(
+                    symbol=m["symbol"],
+                    class_name=m["class_name"],
+                    method_name=m["method_name"],
+                    file_path=m["file_path"],
+                    start_line=int(m["start_line"]),
+                    end_line=int(m["end_line"]),
+                    return_type=m.get("return_type", ""),
+                    params=[(p[0], p[1]) for p in (m.get("params") or [])],
+                    body="",
+                )
+                table.methods_by_name.setdefault(entry.method_name, []).append(entry)
+                table.methods_by_class.setdefault(entry.class_name, {}).setdefault(entry.method_name, []).append(entry)
+            table._lower_class_map = {k.lower(): k for k in table.methods_by_class}
+
+            rev_map: dict[str, list[TypedCallSite]] = {}
+            for callee_m, slist in (r_data.get("reverse_callsites") or {}).items():
+                rev_map[callee_m] = [
+                    TypedCallSite(
+                        caller_symbol=s["caller_symbol"],
+                        caller_class=s["caller_class"],
+                        file_path=s["file_path"],
+                        line=int(s["line"]),
+                        receiver=s["receiver"],
+                        op=s["op"],
+                        resolved_types=list(s.get("resolved_types") or []),
+                        method_name=s["method_name"],
+                        arg_str=s["arg_str"],
+                        args=list(s.get("args") or []),
+                        prefix=s["prefix"],
+                    )
+                    for s in slist
+                ]
+            table._callers_of_method = rev_map
+            return table
 
     root = source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()
     ts_used_any = False

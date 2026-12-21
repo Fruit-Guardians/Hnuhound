@@ -33,6 +33,7 @@ from .cybernetics import RuntimeObservation, recommend_next_probes
 from .disproof import _GUARD_CATEGORY_PATTERNS, _SIGNAL_TO_DISCHARGE_GUARDS
 from .fs_walk import ALWAYS_SKIP_DIRS
 from .models import SurfaceNode
+from .rust_bridge import rust_scan_callsites
 
 # ===========================================================================
 # 1. NON-CODE SECURITY METADATA INJECTOR (IDL / SA / CFG / XML / MIDDLEWARE)
@@ -771,19 +772,35 @@ def run_demand_driven_cegar(
     }
     repo_call_sites: dict[str, list[dict[str, Any]]] = {}
     repo_validators: dict[str, str] = shared_validator_index if shared_validator_index is not None else {}
+    # Seed validator set directly from pre-indexed RepoSymbolTable (e.g. Rust parallel indexer)
+    pre_vals = getattr(symbol_table, "validator_names", None)
+    if pre_vals and not repo_validators:
+        for vn in pre_vals:
+            repo_validators[vn] = "<indexed>"
     if rel_files:
-        cs_map, val_map = _build_repo_symbol_and_callsite_index(
-            root,
-            rel_files,
-            probe_method_names,
-            index_validators=not bool(repo_validators),
-            file_texts=getattr(symbol_table, "file_texts", None),
+        filtered_probe_names = sorted(
+            m for m in probe_method_names if len(m) >= 6 and m not in _GENERIC_CROSS_FILE_METHODS
         )
-        repo_call_sites = cs_map
-        if shared_validator_index is not None:
-            shared_validator_index.update(val_map)
+        r_scan = (
+            rust_scan_callsites(root, rel_files, cegar_methods=filtered_probe_names)
+            if (filtered_probe_names and bool(repo_validators))
+            else None
+        )
+        if r_scan is not None and "cegar_callsites" in r_scan:
+            repo_call_sites = r_scan.get("cegar_callsites") or {}
         else:
-            repo_validators = val_map
+            cs_map, val_map = _build_repo_symbol_and_callsite_index(
+                root,
+                rel_files,
+                probe_method_names,
+                index_validators=not bool(repo_validators),
+                file_texts=getattr(symbol_table, "file_texts", None),
+            )
+            repo_call_sites = cs_map
+            if shared_validator_index is not None:
+                shared_validator_index.update(val_map)
+            else:
+                repo_validators = val_map
 
     file_cache: dict[str, str] = {}
 

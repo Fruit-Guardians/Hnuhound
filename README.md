@@ -118,6 +118,9 @@ python -m hnuhound --sources /path/to/cpp_src --cegar-rounds 3 --cegar-probes 60
 
 # 精度与信息量优先深度预设（自动提升至 >=6 轮 × 80 探针、Top-80 增强 chains.json、140 行 2-hop IB 切片、Top-300 节点）
 python -m hnuhound --sources /path/to/cpp_src --deep --out-dir ./deep_out
+
+# （可选）一键编译启用多核 Rust/Rayon 加速内核（通过 Python 标准库 ctypes 加载，无需 PyO3/maturin；未编译时自动回退纯 Python）
+python -m hnuhound.rust_bridge --build
 ```
 
 也可本地可编辑安装后直接使用 `hnuhound` 命令：

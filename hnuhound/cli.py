@@ -133,12 +133,16 @@ def run_preprocess(
         ]
 
         prefix = f"{idx.source_root.name}/" if len(indices) > 1 else ""
+        base_resolved = idx.source_root.resolve()
 
-        def _rel(p: Path, base: Path = idx.source_root, pref: str = prefix) -> str:
+        def _rel(p: Path, base: Path = base_resolved, pref: str = prefix) -> str:
             try:
-                return pref + p.resolve().relative_to(base).as_posix()
+                return pref + p.relative_to(base).as_posix()
             except ValueError:
-                return p.as_posix()
+                try:
+                    return pref + p.resolve().relative_to(base).as_posix()
+                except ValueError:
+                    return p.as_posix()
 
         for fpath in idx.java_files:
             rel_files.append(_rel(fpath))

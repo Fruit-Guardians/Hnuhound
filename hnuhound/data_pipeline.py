@@ -46,6 +46,7 @@ from .math_theory import (
     evaluate_hoare_k3_logic,
 )
 from .models import SurfaceNode
+from .rust_bridge import rust_cluster_skeletons
 
 # ===========================================================================
 # 1. STRUCTURAL SHINGLE DEDUPLICATION & ROOT-CAUSE CLUSTERING
@@ -125,6 +126,80 @@ def cluster_root_causes(
     """
     if not nodes:
         return [], {"total_nodes": 0, "clusters_count": 0, "compression_ratio": 1.0}
+
+    # Fast path: 32-core Rayon Rust skeleton normalization + 3-gram Jaccard clustering
+    if len(nodes) >= 12:
+        r_clusters = rust_cluster_skeletons(
+            [
+                {
+                    "node_id": n.node_id,
+                    "language": n.language,
+                    "priority_score": float(n.priority_score),
+                    "signals": list(n.signals),
+                    "snippet": n.snippet,
+                }
+                for n in nodes
+            ],
+            jaccard_threshold=similarity_threshold,
+        )
+        if r_clusters is not None:
+            by_id = {n.node_id: n for n in nodes}
+            out_clusters_r: list[dict[str, Any]] = []
+            for rcl in r_clusters:
+                rep = by_id.get(rcl["representative_id"])
+                if rep is None:
+                    continue
+                cid = rcl["cluster_id"]
+                members_out: list[dict[str, Any]] = []
+                score_sum = 0.0
+                for mem in rcl.get("members") or []:
+                    mn = by_id.get(mem["node_id"])
+                    if mn is None:
+                        continue
+                    mn.context["cluster_id"] = cid
+                    score_sum += mn.priority_score
+                    members_out.append(
+                        {
+                            "node_id": mn.node_id,
+                            "symbol": mn.symbol,
+                            "file_path": mn.file_path,
+                            "lines": f"{mn.start_line}-{mn.end_line}",
+                            "score": mn.priority_score,
+                            "similarity": float(mem.get("similarity", 1.0)),
+                        }
+                    )
+                if not members_out:
+                    continue
+                sz = len(members_out)
+                out_clusters_r.append(
+                    {
+                        "cluster_id": cid,
+                        "cluster_size": sz,
+                        "language": rep.language,
+                        "k3_status": rep.logic_verdict.get("status", "UNPROVEN"),
+                        "shared_signals": sorted(set(rep.signals)),
+                        "representative": {
+                            "node_id": rep.node_id,
+                            "symbol": rep.symbol,
+                            "file_path": rep.file_path,
+                            "lines": f"{rep.start_line}-{rep.end_line}",
+                            "score": rep.priority_score,
+                        },
+                        "avg_score": round(score_sum / float(sz), 2),
+                        "members": members_out[:20],
+                    }
+                )
+            out_clusters_r.sort(key=lambda c: (-c["representative"]["score"], -c["cluster_size"]))
+            multi_c = sum(1 for c in out_clusters_r if c["cluster_size"] > 1)
+            deduped = len(nodes) - len(out_clusters_r)
+            meta_r = {
+                "total_nodes": len(nodes),
+                "clusters_count": len(out_clusters_r),
+                "multi_member_clusters": multi_c,
+                "redundant_nodes_collapsed": deduped,
+                "compression_ratio": round(len(nodes) / float(max(1, len(out_clusters_r))), 2),
+            }
+            return out_clusters_r[:max_clusters], meta_r
 
     ordered = sorted(nodes, key=lambda n: (-n.priority_score, n.file_path, n.start_line))
     shingles_by_id: dict[str, set[str]] = {}

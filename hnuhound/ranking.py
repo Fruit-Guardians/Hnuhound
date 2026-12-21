@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .ast_backend import get_available_ast_languages
+from .rust_bridge import get_rust_backend_info
 from .symbol_table import build_repo_symbol_table
 from .cegar_refiner import (
     extract_security_metadata,
@@ -628,6 +629,7 @@ def rank_and_enrich_nodes(
         entry_node_ids,
         max_hops=4,
         file_texts=symbol_table.file_texts,
+        precomputed_glue_callees=symbol_table.glue_callees or None,
     )
     cg_raw = enrich_interprocedural_callgraph(
         nodes,
@@ -1028,6 +1030,7 @@ def rank_and_enrich_nodes(
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
         "parser_backend": f"tree_sitter({','.join(ast_langs)})" if ast_langs else "regex_brace_zero_dep",
+        "native_accelerator": get_rust_backend_info() or {"enabled": False},
         "selection_algorithm": "stackelberg_celf_submodular" if use_submodular_selection else "linear_sort",
         "stackelberg_total_budget": round(stackelberg_budget, 3),
         "top_files": [fr.to_dict() for fr in file_rankings],

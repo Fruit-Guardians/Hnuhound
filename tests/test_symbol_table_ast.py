@@ -162,6 +162,43 @@ int32_t ZipWorker::UnusedSiblingOpen(const std::string &path) {
             assert target_bundle is not None
             self.assertTrue(target_bundle["deep_context"].get("cegar_taint_chains"))
 
+    def test_rust_bridge_parity_with_pure_python_fallback(self) -> None:
+        from hnuhound.rust_bridge import get_rust_backend_info, rust_cluster_skeletons, rust_index_repo
+
+        info = get_rust_backend_info()
+        if info is None:
+            self.skipTest("Optional Rust native core (hnuhound_core) not built in this environment")
+        self.assertGreaterEqual(int(info.get("threads", 0)), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "demo.cpp").write_text(
+                """
+class IBase { virtual void HandlePath(const std::string &p) = 0; };
+class Impl : public IBase {
+    void HandlePath(const std::string &p) { open(p.c_str(), O_RDWR); }
+};
+""",
+                encoding="utf-8",
+            )
+            r = rust_index_repo(src, ["demo.cpp"])
+            self.assertIsNotNone(r)
+            assert r is not None
+            self.assertIn("Impl", r["class_parents"])
+            self.assertIn("IBase", r["class_parents"]["Impl"])
+            self.assertGreaterEqual(len(r["methods"]), 1)
+
+            cl = rust_cluster_skeletons(
+                [
+                    {"node_id": "a", "language": "cpp", "priority_score": 80.0, "signals": ["path_traversal"], "snippet": "int f(char *p){ return open(p, 0); }"},
+                    {"node_id": "b", "language": "cpp", "priority_score": 70.0, "signals": ["path_traversal"], "snippet": "int g(char *q){ return open(q, 0); }"},
+                ]
+            )
+            self.assertIsNotNone(cl)
+            assert cl is not None
+            self.assertEqual(len(cl), 1)
+            self.assertEqual(len(cl[0]["members"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
