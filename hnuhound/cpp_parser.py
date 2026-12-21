@@ -211,7 +211,12 @@ def parse_cpp_file(
         module_name = ""
 
     is_header = file_path.suffix.lower() in {".h", ".hpp", ".hh", ".hxx"}
-    is_client_proxy = "/client/" in f"/{rel_path.lower()}/"
+    stem_low = file_path.stem.lower()
+    is_client_proxy = (
+        "/client/" in f"/{rel_path.lower()}/"
+        or stem_low.endswith("_proxy")
+        or stem_low.endswith("proxy")
+    )
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
@@ -256,11 +261,12 @@ def parse_cpp_file(
 
         has_guard = bool(CPP_GUARD_CHECK_RE.search(body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
+        cls_name, meth_name = _split_qualified_symbol(raw_sym, file_path.stem)
+        is_node_proxy = is_client_proxy or cls_name.endswith("Proxy")
         # Mild downweight for client-side proxy wrappers (ArkHound server-first prior)
-        proxy_penalty = -6.0 if is_client_proxy else 0.0
+        proxy_penalty = -6.0 if is_node_proxy else 0.0
         priority = round(max(1.0, base_score + combo_bonus + proxy_penalty), 2)
 
-        cls_name, meth_name = _split_qualified_symbol(raw_sym, file_path.stem)
         raw_id = f"{lang}:{rel_path}:{start_line}:{raw_sym}"
         node_id = hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:12]
 
@@ -280,7 +286,7 @@ def parse_cpp_file(
                 priority_score=priority,
                 context={
                     "is_header": is_header,
-                    "is_client_proxy": is_client_proxy,
+                    "is_client_proxy": is_node_proxy,
                 },
                 snippet=body,
             )
