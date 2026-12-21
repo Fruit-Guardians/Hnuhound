@@ -20,12 +20,14 @@ from .cs_security import (
     compute_git_churn_prior,
     compute_halstead_metrics,
     compute_mccabe_complexity,
+    detect_constant_only_callers,
     enrich_interprocedural_callgraph,
 )
 from .data_pipeline import (
     apply_feedback_rerank,
     build_paired_fix_dataset,
     cluster_root_causes,
+    structural_hash,
     train_pairwise_ltr,
 )
 from .feature_miner import mine_git_fix_features
@@ -352,6 +354,44 @@ def _is_exposed_entry(node: SurfaceNode) -> bool:
     )
 
 
+def _deduplicate_vendored_nodes(nodes: list[SurfaceNode]) -> tuple[list[SurfaceNode], int]:
+    """Collapse identical vendored/copied symbols across sibling plugin/module directories.
+
+    Two nodes with the same `(language, module_name, class_name, method_name, structural_hash)`
+    from different paths (e.g. `okio.ByteString.readObject` bundled in 35 plugins) are merged
+    into the highest-scoring representative while recording all duplicate paths in `context`.
+    """
+    if len(nodes) <= 1:
+        return nodes, 0
+
+    ordered = sorted(nodes, key=lambda n: (-n.priority_score, n.file_path, n.start_line))
+    kept: list[SurfaceNode] = []
+    by_key: dict[tuple[str, str, str, str, str], SurfaceNode] = {}
+    collapsed = 0
+
+    for n in ordered:
+        # Only collapse when a qualified module/class identity exists
+        if not (n.module_name or n.class_name):
+            kept.append(n)
+            continue
+        key = (n.language, n.module_name, n.class_name, n.method_name, structural_hash(n.snippet))
+        rep = by_key.get(key)
+        if rep is None:
+            by_key[key] = n
+            kept.append(n)
+        elif rep.file_path != n.file_path:
+            collapsed += 1
+            locs = rep.context.setdefault("duplicate_locations", [])
+            if len(locs) < 12:
+                locs.append(f"{n.file_path}:{n.start_line}-{n.end_line}")
+            rep.context["duplicate_count"] = int(rep.context.get("duplicate_count", 1)) + 1
+        else:
+            # Same file (e.g. overloaded method with identical body): keep separately
+            kept.append(n)
+
+    return kept, collapsed
+
+
 def rank_and_enrich_nodes(
     source_root: Path,
     nodes: list[SurfaceNode],
@@ -365,6 +405,7 @@ def rank_and_enrich_nodes(
     mine_git_features: bool = False,
     feedback: dict[str, list[str]] | None = None,
     build_paired_dataset: bool = False,
+    sort_by: str = "score",
     base_rate_intercept: float = -1.65,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
@@ -424,7 +465,7 @@ def rank_and_enrich_nodes(
 
         v_g, max_nest = compute_mccabe_complexity(raw_code)
         hal = compute_halstead_metrics(raw_code)
-        cpg_pat = analyze_cpg_structural_patterns(raw_code)
+        cpg_pat = analyze_cpg_structural_patterns(raw_code, method_name=n.method_name)
         if cpg_pat["unbounded_loop_growth"] and "unbounded_loop_growth" not in n.signals:
             n.signals.append("unbounded_loop_growth")
         if cpg_pat["int_arith_before_alloc_or_copy"] and "integer_arith_alloc" not in n.signals:
@@ -500,6 +541,32 @@ def rank_and_enrich_nodes(
         )
         n.posterior_probability = p_local
         n.priority_score = score_local
+
+    # 2b. Inter-procedural constant-argument caller check for SQL/string-concat VIOLATED candidates
+    const_caller_targets = [
+        n for n in nodes
+        if "sql_string_concat" in (n.logic_verdict.get("explicit_violations") or [])
+    ]
+    const_caller_hits = (
+        detect_constant_only_callers(source_root, rel_files, const_caller_targets)
+        if const_caller_targets
+        else {}
+    )
+    for n in const_caller_targets:
+        cinfo = const_caller_hits.get(n.node_id)
+        if not cinfo:
+            continue
+        n.context["all_callers_constant_args"] = cinfo
+        viols = [v for v in (n.logic_verdict.get("explicit_violations") or []) if v != "sql_string_concat"]
+        n.logic_verdict["explicit_violations"] = viols
+        n.logic_verdict.setdefault("horn_rules_fired", []).append(
+            "AllCallersConstantArgs(m) |- AttenuateRisk(m)"
+        )
+        if not viols:
+            n.logic_verdict["status"] = "SATISFIED"
+            llr_by_node[n.node_id]["hoare_k3"] = -1.35
+            llr_by_node[n.node_id]["constant_callers"] = -1.10
+            n.shapley_attribution.pop("violation:sql_string_concat", None)
 
     # 3. Global Context Stage: Shannon Surprisal, Empirical Bayes Guard, RoleCast, Bidirectional Call-Graph, Git Churn
     sig_map = {n.node_id: n.signals for n in nodes}
@@ -625,7 +692,8 @@ def rank_and_enrich_nodes(
         n.priority_score = score_100
         n.context["llr_breakdown"] = llrs
 
-    # 3b. Data Pipeline: Structural Shingle Root-Cause Clustering & Interactive Feedback Re-Ranker
+    # 3b. Vendored Multi-Plugin Duplicate Collapse + Structural Shingle Root-Cause Clustering
+    nodes, vendored_dups_collapsed = _deduplicate_vendored_nodes(nodes)
     root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
     feedback_meta: dict[str, Any] = {"enabled": False}
     if feedback:
@@ -706,6 +774,20 @@ def rank_and_enrich_nodes(
     else:
         ordered = nodes[:top_k] if top_k > 0 else nodes
 
+    for celf_idx, n in enumerate(ordered, start=1):
+        n.context["celf_rank"] = celf_idx
+
+    if sort_by == "score":
+        ordered = sorted(
+            ordered,
+            key=lambda x: (
+                -x.priority_score,
+                int(x.context.get("celf_rank", 999999)),
+                x.file_path,
+                x.start_line,
+            ),
+        )
+
     # 7. Bottom-Up Call-Chain Bundles (LLMDFA 2024 / RepoAudit 2025)
     call_chain_bundles = build_call_chain_bundles(ordered, nodes, directed_edges, max_bundles=30)
 
@@ -730,6 +812,9 @@ def rank_and_enrich_nodes(
         "tensor_cp_als": tensor_meta,
         "git_counterfactual_mining": git_feature_mining,
         "root_cause_clustering": cluster_meta,
+        "vendored_duplicates_collapsed": vendored_dups_collapsed,
+        "constant_caller_attenuated_nodes": len(const_caller_hits),
+        "sort_by": sort_by,
         "feedback_rerank": feedback_meta,
         "paired_dataset": paired_dataset_meta,
         "pairwise_ltr": pairwise_ltr_meta,

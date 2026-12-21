@@ -69,42 +69,65 @@ TEST_SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 
-# Common third-party Android/Java SDK package prefixes (relative POSIX paths)
+# Common third-party Android/Java SDK package prefixes (matched at root OR nested module paths)
 DEFAULT_EXCLUDE_PACKAGE_PREFIXES: tuple[str, ...] = (
     "android/support",
     "androidx",
-    "com/google",
-    "com/android",
-    "com/bumptech",
-    "com/squareup",
-    "com/facebook",
+    "anet",
+    "anetwork",
     "com/airbnb",
-    "com/fasterxml",
-    "com/alibaba/fastjson",
-    "com/tencent",
+    "com/alibaba",
     "com/alipay",
+    "com/amap",
+    "com/android",
+    "com/baidu",
+    "com/bumptech",
+    "com/bun",
     "com/bytedance",
-    "com/umeng",
-    "com/huawei/hms",
+    "com/facebook",
+    "com/fasterxml",
+    "com/google",
     "com/heytap",
-    "com/vivo",
+    "com/huawei",
+    "com/hw",
     "com/meizu",
     "com/samsung",
+    "com/sensorsdata",
+    "com/sina",
+    "com/squareup",
+    "com/sun",
+    "com/ta",
+    "com/taobao",
+    "com/tencent",
+    "com/umeng",
+    "com/ut",
+    "com/vivo",
     "dagger",
-    "io/reactivex",
-    "io/netty",
-    "io/grpc",
     "io/flutter",
-    "java",
+    "io/grpc",
+    "io/netty",
+    "io/reactivex",
+    "java/io",
+    "java/lang",
+    "java/math",
+    "java/net",
+    "java/nio",
+    "java/security",
+    "java/sql",
+    "java/text",
+    "java/time",
+    "java/util",
     "javax",
     "kotlin",
     "kotlinx",
+    "mtopsdk",
     "okhttp3",
     "okio",
     "org/apache",
     "org/bouncycastle",
     "org/chromium",
     "org/codehaus",
+    "org/eclipse",
     "org/greenrobot",
     "org/intellij",
     "org/jetbrains",
@@ -116,9 +139,15 @@ DEFAULT_EXCLUDE_PACKAGE_PREFIXES: tuple[str, ...] = (
     "org/reactivestreams",
     "org/slf4j",
     "org/w3c",
+    "org/webrtc",
     "org/xml",
+    "org/xmlpull",
     "retrofit2",
     "rx",
+)
+
+_PACKAGE_TLD_SEGMENTS: frozenset[str] = frozenset(
+    {"com", "org", "net", "io", "cn", "me", "tv", "co", "de", "jp", "uk", "android", "androidx", "java", "javax", "kotlin", "kotlinx"}
 )
 
 
@@ -136,13 +165,49 @@ def _matches_any_prefix(rel_dir: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+def _matches_package_anywhere(rel_dir: str, prefixes: tuple[str, ...]) -> bool:
+    """Match package path at root OR nested under module/plugin roots (e.g. `pluginA/sources/com/taobao`)."""
+    if not rel_dir or not prefixes:
+        return False
+    for pref in prefixes:
+        if (
+            rel_dir == pref
+            or rel_dir.startswith(pref + "/")
+            or rel_dir.endswith("/" + pref)
+            or f"/{pref}/" in rel_dir
+        ):
+            return True
+    return False
+
+
 def _could_lead_to_included_prefix(rel_dir: str, include_prefixes: tuple[str, ...]) -> bool:
     if not include_prefixes or not rel_dir:
         return True
+    if _matches_package_anywhere(rel_dir, include_prefixes):
+        return True
+    parts = rel_dir.split("/")
     for pref in include_prefixes:
-        if rel_dir == pref or rel_dir.startswith(pref + "/") or pref.startswith(rel_dir + "/"):
+        if pref.startswith(rel_dir + "/"):
             return True
-    return False
+        # Support nested module roots like `pluginA/sources/com/...` leading to `com/example/app`
+        for idx in range(1, len(parts)):
+            tail = "/".join(parts[idx:])
+            if pref.startswith(tail + "/"):
+                return True
+    # Only prune early once we are already inside a package root TLD that cannot match any include prefix
+    first_seg = parts[0].lower()
+    if first_seg in _PACKAGE_TLD_SEGMENTS:
+        return False
+    # If a nested TLD segment appeared and didn't match above, prune that package branch
+    for idx, seg in enumerate(parts):
+        if seg.lower() in _PACKAGE_TLD_SEGMENTS:
+            tail = "/".join(parts[idx:])
+            if not any(
+                tail == p or tail.startswith(p + "/") or p.startswith(tail + "/")
+                for p in include_prefixes
+            ):
+                return False
+    return True
 
 
 def parse_language_selection(languages: str) -> set[str]:
@@ -198,6 +263,8 @@ class MultiLangRepoIndex:
     skipped_third_party_dirs: int = 0
     skipped_minified_files: int = 0
     manifest_path: Path | None = None
+    manifest_scope: str = "none"  # explicit | in_root | multi_module_in_root | parent_jadx_sibling | none
+    module_manifests: dict[Path, Path] = field(default_factory=dict)
 
     @property
     def all_c_cpp_files(self) -> list[Path]:
@@ -214,21 +281,77 @@ class MultiLangRepoIndex:
         ]
 
 
-def discover_manifest(source_root: Path, explicit_manifest: Path | None = None) -> Path | None:
-    """Locate AndroidManifest.xml either explicitly or in standard sibling/child locations."""
-    if explicit_manifest is not None:
-        return explicit_manifest if explicit_manifest.is_file() else None
+_JADX_SOURCE_DIR_NAMES: frozenset[str] = frozenset({"sources", "java", "src"})
 
-    candidates = [
+
+def discover_manifest_with_scope(
+    source_root: Path, explicit_manifest: Path | None = None
+) -> tuple[Path | None, str]:
+    """Locate AndroidManifest.xml with strict scoping so sub-module scans don't inherit host manifests.
+
+    Only falls back to `source_root.parent` when `source_root` itself is a standard JADX/Gradle
+    source folder (`sources/`, `java/`, `src/`). Multi-plugin roots such as `plugins/` or `sdk/`
+    never accidentally inherit an unrelated parent host `AndroidManifest.xml`.
+    """
+    if explicit_manifest is not None:
+        return (explicit_manifest, "explicit") if explicit_manifest.is_file() else (None, "none")
+
+    in_root_candidates = [
         source_root / "AndroidManifest.xml",
-        source_root.parent / "resources" / "AndroidManifest.xml",
-        source_root.parent / "AndroidManifest.xml",
         source_root / "src" / "main" / "AndroidManifest.xml",
+        source_root / "resources" / "AndroidManifest.xml",
     ]
-    for cand in candidates:
+    for cand in in_root_candidates:
         if cand.is_file():
-            return cand
-    return None
+            return cand, "in_root"
+
+    if source_root.name.lower() in _JADX_SOURCE_DIR_NAMES:
+        parent_candidates = [
+            source_root.parent / "resources" / "AndroidManifest.xml",
+            source_root.parent / "AndroidManifest.xml",
+        ]
+        for cand in parent_candidates:
+            if cand.is_file():
+                return cand, "parent_jadx_sibling"
+
+    return None, "none"
+
+
+def discover_manifest(source_root: Path, explicit_manifest: Path | None = None) -> Path | None:
+    """Locate AndroidManifest.xml either explicitly or in scoped standard locations."""
+    path, _ = discover_manifest_with_scope(source_root, explicit_manifest)
+    return path
+
+
+def discover_module_manifests(source_root: Path, *, max_depth: int = 3) -> dict[Path, Path]:
+    """Discover per-module/per-plugin `AndroidManifest.xml` files inside a multi-module root.
+
+    Maps each module base directory (e.g. `plugins/pluginA`) to its manifest path
+    (e.g. `plugins/pluginA/resources/AndroidManifest.xml` or `plugins/pluginA/AndroidManifest.xml`).
+    """
+    found: dict[Path, Path] = {}
+    root = source_root.resolve()
+    if not root.is_dir():
+        return found
+
+    base_depth = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        rel_depth = len(cur.parts) - base_depth
+        dirnames[:] = [d for d in sorted(dirnames) if d.lower() not in ALWAYS_SKIP_DIRS]
+        if rel_depth >= max_depth:
+            dirnames[:] = []
+        if "AndroidManifest.xml" in filenames and cur != root:
+            mf_path = cur / "AndroidManifest.xml"
+            # Anchor manifest to module root: `mod/resources/AndroidManifest.xml` -> `mod`,
+            # `mod/src/main/AndroidManifest.xml` -> `mod`, `mod/AndroidManifest.xml` -> `mod`.
+            module_root = cur
+            if cur.name.lower() == "resources" and cur.parent != root:
+                module_root = cur.parent
+            elif cur.name.lower() == "main" and cur.parent.name.lower() == "src" and cur.parent.parent != root:
+                module_root = cur.parent.parent
+            found.setdefault(module_root, mf_path)
+    return found
 
 
 def index_sources(
@@ -258,11 +381,15 @@ def index_sources(
     # First-class single-file mode
     if resolved.is_file():
         parent_dir = resolved.parent
+        mf_path, mf_scope = (
+            discover_manifest_with_scope(parent_dir, explicit_manifest) if want_java else (None, "none")
+        )
         idx = MultiLangRepoIndex(
             source_root=parent_dir,
             is_single_file=True,
             single_file_path=resolved,
-            manifest_path=discover_manifest(parent_dir, explicit_manifest) if want_java else None,
+            manifest_path=mf_path,
+            manifest_scope=mf_scope,
         )
         ext = resolved.suffix.lower()
         if want_java and ext == ".java":
@@ -282,9 +409,22 @@ def index_sources(
         return idx
 
     resolved_root = resolved
+    mf_path, mf_scope = (
+        discover_manifest_with_scope(resolved_root, explicit_manifest) if want_java else (None, "none")
+    )
+    mod_manifests = (
+        discover_module_manifests(resolved_root)
+        if want_java and explicit_manifest is None
+        else {}
+    )
+    if mf_path is None and mod_manifests:
+        mf_scope = "multi_module_in_root"
+
     idx = MultiLangRepoIndex(
         source_root=resolved_root,
-        manifest_path=discover_manifest(resolved_root, explicit_manifest) if want_java else None,
+        manifest_path=mf_path,
+        manifest_scope=mf_scope,
+        module_manifests=mod_manifests,
     )
 
     skip_names = set(ALWAYS_SKIP_DIRS)
@@ -320,17 +460,17 @@ def index_sources(
             child_rel = f"{rel_dir}/{d}" if rel_dir else d
             if inc_prefixes and not _could_lead_to_included_prefix(child_rel, inc_prefixes):
                 continue
-            if not inc_prefixes and _matches_any_prefix(child_rel, exc_prefixes):
+            if not inc_prefixes and _matches_package_anywhere(child_rel, exc_prefixes):
                 idx.skipped_third_party_dirs += 1
                 continue
-            if inc_prefixes and _matches_any_prefix(child_rel, exc_prefixes):
-                if not any(child_rel == p or child_rel.startswith(p + "/") for p in inc_prefixes):
+            if inc_prefixes and _matches_package_anywhere(child_rel, exc_prefixes):
+                if not _matches_package_anywhere(child_rel, inc_prefixes):
                     idx.skipped_third_party_dirs += 1
                     continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
-        if inc_prefixes and not _matches_any_prefix(rel_dir, inc_prefixes):
+        if inc_prefixes and not _matches_package_anywhere(rel_dir, inc_prefixes):
             continue
 
         for fname in sorted(filenames):

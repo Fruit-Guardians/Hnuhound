@@ -37,15 +37,20 @@ _FAIL_CLOSED_GUARD_CALL_RE = re.compile(
 )
 
 _GUARD_STEM_RE = re.compile(
+    r"^(?:is|has|can|should)[A-Z]|"
     r"(?:check|verify|valid|auth|perm|safe|sanit|filter|guard|allow|deny|"
     r"limit|bound|realpath|canonical|path|token|uid|pid|system|caller|"
-    r"origin|host|scheme|sign|cert|acl|role|admin|size|range|overflow|is[A-Z])",
+    r"origin|host|scheme|sign|cert|acl|role|admin|size|range|overflow)",
     re.IGNORECASE,
 )
+_GUARD_PREFIX_CASE_RE = re.compile(r"^(?:is|has|can|should)[A-Z]")
 
 _GUARD_STOPNAMES = frozenset(
     {
-        "empty", "isEmpty", "equals", "equalsIgnoreCase", "contains", "startsWith",
+        "empty", "isEmpty", "exists", "isFile", "isDirectory", "isHidden",
+        "isDestroyed", "isFinishing", "isAdded", "isShowing", "isAttached",
+        "isConnected", "isEnabled", "isVisible", "isCancelled", "isDone",
+        "equals", "equalsIgnoreCase", "contains", "startsWith",
         "endsWith", "length", "size", "count", "begin", "end", "find", "open",
         "close", "read", "write", "insert", "emplace", "push_back", "malloc",
         "calloc", "realloc", "memcpy", "memmove", "strcmp", "strncmp", "strlen",
@@ -73,7 +78,10 @@ def mine_repo_private_guards(
             fn = m.group(1)
             if fn in _GUARD_STOPNAMES or fn in seen_in_node:
                 continue
-            if _GUARD_STEM_RE.search(fn):
+            if _GUARD_PREFIX_CASE_RE.match(fn) or _GUARD_STEM_RE.search(fn):
+                # Reject accidental substring `is...` matches inside non-prefix words (e.g. `exists`)
+                if fn.lower().startswith(("is", "has", "can", "should")) and not _GUARD_PREFIX_CASE_RE.match(fn):
+                    continue
                 counts[fn] += 1
                 seen_in_node.add(fn)
 
@@ -514,11 +522,25 @@ def build_call_chain_bundles(
             [by_id[cid] for cid in set(callees_of.get(node.node_id, ())) if cid in by_id],
             key=lambda x: -x.priority_score,
         )[:4]
+        raw_geom = node.context.get("geometry")
+        geom = (
+            {**raw_geom, "has_call_edges": True}
+            if raw_geom
+            else {
+                "has_call_edges": False,
+                "forman_ricci_curvature": 0.0,
+                "is_choke_point": False,
+                "in_h1_call_cycle": False,
+                "h1_cycle_size": 0,
+                "note": "isolated_node_no_callgraph_edges",
+            }
+        )
         bundles.append(
             {
                 "rank": rank_idx,
+                "celf_rank": node.context.get("celf_rank", rank_idx),
                 "target": _node_compact_summary(node),
-                "geometry": node.context.get("geometry", {}),
+                "geometry": geom,
                 "coupled_partner_files": node.context.get("coupled_partner_files", []),
                 "upstream_callers": [_node_compact_summary(u) for u in up_nodes],
                 "downstream_callees": [_node_compact_summary(d) for d in down_nodes],

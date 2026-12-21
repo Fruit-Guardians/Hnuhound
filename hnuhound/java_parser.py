@@ -70,10 +70,11 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "intent_deeplink_input",
         16.0,
         re.compile(
-            r"\b(?:getIntent\s*\(\s*\)|getData\s*\(\s*\)|getDataString\s*\(\s*\)|"
+            r"\b(?:getData\s*\(\s*\)|getDataString\s*\(\s*\)|"
             r"getStringExtra\s*\(|getParcelableExtra\s*\(|getSerializableExtra\s*\(|"
-            r"getBundleExtra\s*\(|getQueryParameter\s*\(|Intent\.parseUri\s*\(|"
-            r"setResult\s*\(|startActivity\s*\(|startActivityForResult\s*\()"
+            r"getBundleExtra\s*\(|getByteArrayExtra\s*\(|getExtras\s*\(\s*\)|"
+            r"getQueryParameter\s*\(|getQueryParameters\s*\(|Intent\.parseUri\s*\(|"
+            r"(?:startActivity(?:ForResult)?|setResult)\s*\([^;\n]{0,120}\bgetIntent\s*\()"
         ),
     ),
     (
@@ -140,6 +141,32 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"getExternalStorageDirectory\s*\(|getSharedPreferences\s*\()"
         ),
     ),
+)
+
+_DUMMY_JS_BRIDGE_RE = re.compile(
+    r"\baddJavascriptInterface\s*\(\s*(?:new\s+(?:java\.lang\.)?Object\s*\(\s*\)|null)\s*,"
+)
+_REAL_JS_BRIDGE_CALL_RE = re.compile(
+    r"@JavascriptInterface\b|\baddJavascriptInterface\s*\(\s*(?!new\s+(?:java\.lang\.)?Object\s*\(\s*\)\s*,|null\s*,)"
+)
+
+_LIFECYCLE_BY_COMPONENT_TYPE: dict[str, frozenset[str]] = {
+    "activity": frozenset({"onCreate", "onNewIntent", "onStart", "onResume", "onActivityResult", "handleIntent"}),
+    "activity-alias": frozenset({"onCreate", "onNewIntent", "onStart", "onResume", "onActivityResult", "handleIntent"}),
+    "service": frozenset({"onStartCommand", "onBind", "onHandleIntent", "onHandleWork", "onCreate"}),
+    "receiver": frozenset({"onReceive"}),
+    "provider": frozenset({"openFile", "openAssetFile", "openTypedAssetFile", "query", "insert", "update", "delete", "call"}),
+}
+_ALL_COMPONENT_LIFECYCLES: frozenset[str] = frozenset().union(*_LIFECYCLE_BY_COMPONENT_TYPE.values())
+_ENTRY_RELEVANT_SIGNALS: frozenset[str] = frozenset(
+    {
+        "intent_deeplink_input",
+        "webview_config",
+        "webview_js_bridge",
+        "path_file_zip",
+        "sql_provider",
+        "deserialization_reflect",
+    }
 )
 
 JAVA_GUARD_CHECK_RE = re.compile(
@@ -325,31 +352,39 @@ def parse_java_file(
         body = text[win_start : close_brace + 1]
         signals: list[str] = []
         base_score = 0.0
+        dummy_js_bridge_ignored = False
         for sig_name, weight, pat in JAVA_SIGNAL_RULES:
             if pat.search(body):
+                if sig_name == "webview_js_bridge" and _DUMMY_JS_BRIDGE_RE.search(body) and not _REAL_JS_BRIDGE_CALL_RE.search(body):
+                    dummy_js_bridge_ignored = True
+                    continue
                 signals.append(sig_name)
                 base_score += weight
 
+        valid_lifecycles = (
+            _LIFECYCLE_BY_COMPONENT_TYPE.get(comp.component_type, _ALL_COMPONENT_LIFECYCLES)
+            if comp is not None
+            else frozenset()
+        )
         is_exported_lifecycle = (
             include_untagged_exported
             and comp is not None
             and comp.exported
-            and method_name
-            in {
-                "onCreate",
-                "onNewIntent",
-                "onStartCommand",
-                "onBind",
-                "onReceive",
-                "onHandleIntent",
-                "openFile",
-                "query",
-                "insert",
-                "update",
-                "delete",
-                "call",
-            }
+            and method_name in valid_lifecycles
         )
+        # Prevent attaching an Activity's `exported=True` to unrelated inner BroadcastReceiver.onReceive
+        # or non-entry utility helpers that do not touch entry/sink primitives.
+        is_mismatched_callback = (
+            comp is not None
+            and method_name in _ALL_COMPONENT_LIFECYCLES
+            and method_name not in valid_lifecycles
+        )
+        attach_manifest_entry = bool(
+            comp is not None
+            and not is_mismatched_callback
+            and (is_exported_lifecycle or bool(set(signals) & _ENTRY_RELEVANT_SIGNALS))
+        )
+
         if not signals and not is_exported_lifecycle:
             continue
 
@@ -357,9 +392,23 @@ def parse_java_file(
             signals.append("exported_entry_lifecycle")
             base_score += 10.0
 
+        node_ctx: dict[str, Any] = {}
+        eff_manifest_bonus = 0.0
+        if attach_manifest_entry:
+            node_ctx = dict(manifest_ctx)
+            eff_manifest_bonus = manifest_bonus
+        elif comp is not None and comp.exported:
+            node_ctx = {
+                "component_type": comp.component_type,
+                "component_class_exported": True,
+                "exported": False,
+            }
+        if dummy_js_bridge_ignored:
+            node_ctx["dummy_js_bridge_ignored"] = True
+
         has_guard = bool(JAVA_GUARD_CHECK_RE.search(body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
-        priority = round(base_score + manifest_bonus + combo_bonus, 2)
+        priority = round(base_score + eff_manifest_bonus + combo_bonus, 2)
 
         raw_id = f"java:{rel_path}:{start_line}:{method_name}"
         node_id = hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:12]
@@ -378,7 +427,7 @@ def parse_java_file(
                 signals=signals,
                 has_guard_check=has_guard,
                 priority_score=priority,
-                context=manifest_ctx,
+                context=node_ctx,
                 snippet=body,
             )
         )

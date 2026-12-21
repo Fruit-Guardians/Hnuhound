@@ -647,7 +647,8 @@ _EXPLICIT_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "sql_string_concat",
         re.compile(
-            r"\b(?:rawQuery|execSQL|mysqli?_query|->query)\s*\([^;\n]*(?:\+\s*[A-Za-z_]|\.\s*\$|\$\{)"
+            # Match dynamic lowercase/camelCase variable concat (skip ALL_CAPS schema constants like TABLE_NAME)
+            r"\b(?:rawQuery|execSQL|mysqli?_query|->query)\s*\([^;\n]*(?:\+\s*(?![A-Z][A-Z0-9_]{2,}\b)[a-z_$][A-Za-z0-9_$]*|\.\s*\$|\$\{)"
         ),
     ),
 )

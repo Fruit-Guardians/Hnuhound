@@ -161,7 +161,16 @@ def compute_halstead_metrics(code: str) -> HalsteadMetrics:
 _LOOP_HEADER_RE = re.compile(r"\b(?:while|for)\s*\([^;\n]{1,160}\)\s*\{")
 _LOOP_GROWTH_OP_RE = re.compile(
     r"\b(?:inflate|unzReadCurrentFile|write|fwrite|push_back|emplace_back|append|"
-    r"realloc|malloc|calloc|memcpy|memmove|read|fread|ReadBuffer|ReadRawData|insert)\s*\("
+    r"realloc|malloc|calloc|memcpy|memmove|ReadBuffer|ReadRawData|insert|putNextEntry)\s*\("
+)
+_LOOP_STRONG_IO_OR_ALLOC_RE = re.compile(
+    r"\b(?:inflate|unzReadCurrentFile|write|fwrite|realloc|malloc|calloc|"
+    r"memcpy|memmove|ReadBuffer|ReadRawData|putNextEntry)\s*\("
+)
+_HASH_DIGEST_CONTEXT_RE = re.compile(
+    r"\b(?:MessageDigest|DigestInputStream|CRC32|Adler32|toHexString|HEX_DIGITS|HEX_CHARS|"
+    r"encodeHex|bytesToHex|byte2hex|digest\s*\(|md5|sha1|sha256|sha512|checksum)\b",
+    re.IGNORECASE,
 )
 _LOOP_OUTPUT_CAP_RE = re.compile(
     r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|limit|totalWritten|totalOut|outputLimit|"
@@ -174,13 +183,26 @@ _INT_ARITH_ALLOC_RE = re.compile(
 )
 
 
-def analyze_cpg_structural_patterns(code: str) -> dict[str, Any]:
-    """Detect Yamaguchi-CPG-inspired loop-unbounded-growth & integer-arithmetic-alloc patterns."""
+def analyze_cpg_structural_patterns(code: str, *, method_name: str = "") -> dict[str, Any]:
+    """Detect Yamaguchi-CPG-inspired loop-unbounded-growth & integer-arithmetic-alloc patterns.
+
+    Suppresses fixed-space streaming hash/digest & hex-encoding loops (e.g. `md5`, `fileMD5`,
+    `MessageDigest.update` + `StringBuilder.append(toHexString(...))`) which do not grow
+    unboundedly with input size.
+    """
+    is_hash_helper = bool(
+        _HASH_DIGEST_CONTEXT_RE.search(code)
+        or (method_name and re.search(r"(?:md5|sha\d*|hash|digest|checksum|tohex|encodehex)", method_name, re.I))
+    )
     has_unbounded_loop_growth = False
     for m in _LOOP_HEADER_RE.finditer(code):
         # Inspect window up to 40 lines / 1800 chars after loop header
         window = code[m.start() : min(len(code), m.start() + 1800)]
-        if _LOOP_GROWTH_OP_RE.search(window) and not _LOOP_OUTPUT_CAP_RE.search(window):
+        if _LOOP_OUTPUT_CAP_RE.search(window):
+            continue
+        if is_hash_helper and not _LOOP_STRONG_IO_OR_ALLOC_RE.search(window):
+            continue
+        if _LOOP_GROWTH_OP_RE.search(window):
             has_unbounded_loop_growth = True
             break
 
@@ -215,6 +237,133 @@ _LIGHTWEIGHT_FN_HEADER_RE = re.compile(
     r"(?:[A-Za-z_]\w*::)?([A-Za-z_]\w{3,})[ \t]*\([^;{}]{0,300}\)[^{;]{0,60}\{",
     re.MULTILINE,
 )
+
+
+_CONSTANT_ARG_TOKEN_RE = re.compile(
+    r"""^\s*(?:"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+    r"""|(?:-?\d+(?:\.\d+)?[uUlLfF]?)"""
+    r"""|(?:0x[0-9a-fA-F]+[uUlL]?)"""
+    r"""|(?:true|false|null|nullptr|NULL|this)"""
+    r"""|(?:(?:[A-Za-z_]\w*\.)*[A-Z][A-Z0-9_]{2,})"""
+    r""")\s*$"""
+)
+_GENERIC_METHOD_SKIP = frozenset(
+    {
+        "query", "exec", "open", "get", "set", "run", "call", "init", "create",
+        "onCreate", "onReceive", "onBind", "onStart", "onResume", "handle",
+        "process", "load", "save", "read", "write", "parse", "format",
+    }
+)
+
+
+def _is_constant_arg_list(arg_str: str) -> bool:
+    s = arg_str.strip()
+    if not s:
+        return True
+    # Split top-level commas outside quotes
+    parts: list[str] = []
+    cur: list[str] = []
+    in_q = ""
+    depth = 0
+    for ch in s:
+        if in_q:
+            cur.append(ch)
+            if ch == in_q:
+                in_q = ""
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+            cur.append(ch)
+        elif ch in "([":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return all(bool(_CONSTANT_ARG_TOKEN_RE.match(p)) for p in parts if p)
+
+
+def detect_constant_only_callers(
+    source_root: Path,
+    rel_files: list[str],
+    target_nodes: list[SurfaceNode],
+    *,
+    max_files_scan: int = 12000,
+) -> dict[str, dict[str, Any]]:
+    """Inter-procedural constant-argument propagation for high-severity candidate sinks.
+
+    Checks all call sites of targeted methods across the scanned codebase; if a method
+    is called at >= 1 call site and EVERY observed call site passes only compile-time
+    constants (e.g. `getCookieSetting("api.mipay.com")`), returns that node's evidence
+    so callers can attenuate false-positive `sql_string_concat` / constant-argument alerts.
+    """
+    candidates = [
+        n for n in target_nodes
+        if len(n.method_name) >= 5 and n.method_name not in _GENERIC_METHOD_SKIP
+    ]
+    if not candidates or not rel_files:
+        return {}
+
+    by_name: dict[str, list[SurfaceNode]] = {}
+    for n in candidates:
+        by_name.setdefault(n.method_name, []).append(n)
+
+    pat = re.compile(
+        r"\b(" + "|".join(re.escape(m) for m in sorted(by_name)) + r")\s*\(([^)\n]{0,220})\)"
+    )
+    def_prefix_re = re.compile(
+        r"(?:public|protected|private|static|final|synchronized|void|boolean|int|long|String|Cursor|List|Map|Object)\s+$"
+    )
+
+    stats: dict[str, dict[str, Any]] = {
+        m: {"const_calls": 0, "non_const_calls": 0, "samples": []}
+        for m in by_name
+    }
+    root = source_root.resolve()
+    for rel in rel_files[:max_files_scan]:
+        fpath = root / rel
+        try:
+            if fpath.stat().st_size > 512_000:
+                continue
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for m in pat.finditer(text):
+            mname = m.group(1)
+            # Skip method declaration headers (`public String getCookieSetting(String domain) {`)
+            after_idx = m.end()
+            after_chunk = text[after_idx : after_idx + 40].lstrip()
+            if after_chunk.startswith("{") or after_chunk.startswith("throws "):
+                continue
+            before_chunk = text[max(0, m.start() - 60) : m.start()]
+            if def_prefix_re.search(before_chunk):
+                continue
+            args = m.group(2)
+            st = stats[mname]
+            if _is_constant_arg_list(args):
+                st["const_calls"] += 1
+                if len(st["samples"]) < 3:
+                    st["samples"].append(args.strip()[:80])
+            else:
+                st["non_const_calls"] += 1
+
+    out: dict[str, dict[str, Any]] = {}
+    for mname, st in stats.items():
+        if st["const_calls"] >= 1 and st["non_const_calls"] == 0:
+            for n in by_name[mname]:
+                out[n.node_id] = {
+                    "call_sites": st["const_calls"],
+                    "sample_args": st["samples"],
+                }
+    return out
 
 
 def build_glue_symbol_reachability(

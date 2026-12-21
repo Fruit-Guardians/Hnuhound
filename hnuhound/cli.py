@@ -20,8 +20,26 @@ from .php_parser import parse_php_file
 from .ranking import rank_and_enrich_nodes
 
 
+def _resolve_manifest_for_file(
+    fpath: Path,
+    default_manifest: ManifestInfo,
+    module_manifest_cache: list[tuple[Path, ManifestInfo]],
+) -> ManifestInfo:
+    """Return the nearest enclosing module ManifestInfo for `fpath`, or `default_manifest`."""
+    if not module_manifest_cache:
+        return default_manifest
+    resolved = fpath.resolve()
+    for mod_root, mf_info in module_manifest_cache:
+        try:
+            resolved.relative_to(mod_root)
+            return mf_info
+        except ValueError:
+            continue
+    return default_manifest
+
+
 def run_preprocess(
-    source_root: Path,
+    source_root: Path | list[Path],
     *,
     languages: str = "all",
     manifest_path: Path | None = None,
@@ -40,47 +58,109 @@ def run_preprocess(
     mine_git_features: bool = False,
     feedback: dict[str, list[str]] | None = None,
     build_paired_dataset: bool = False,
+    sort_by: str = "score",
 ) -> dict[str, Any]:
-    """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline."""
+    """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
+
+    `source_root` accepts a single Path OR a list of Paths (multi-root / multi-plugin mode).
+    """
     t0 = time.perf_counter()
-    repo_index = index_sources(
-        source_root,
-        languages=languages,
-        include_packages=include_packages,
-        exclude_packages=exclude_packages,
-        use_default_excludes=use_default_excludes,
-        include_tests=include_tests,
-        include_headers=include_headers,
-        include_minified=include_minified,
-        max_files=max_files,
-        explicit_manifest=manifest_path,
-    )
+    roots = [source_root] if isinstance(source_root, Path) else list(source_root)
+    primary_root = roots[0]
+
+    indices = [
+        index_sources(
+            r,
+            languages=languages,
+            include_packages=include_packages,
+            exclude_packages=exclude_packages,
+            use_default_excludes=use_default_excludes,
+            include_tests=include_tests,
+            include_headers=include_headers,
+            include_minified=include_minified,
+            max_files=max_files,
+            explicit_manifest=manifest_path,
+        )
+        for r in roots
+    ]
+    repo_index = indices[0]
     manifest: ManifestInfo = parse_android_manifest(repo_index.manifest_path)
 
     rel_files: list[str] = []
     all_nodes: list[SurfaceNode] = []
+    total_java = 0
+    total_kt = 0
+    total_c = 0
+    total_cpp = 0
+    total_h = 0
+    total_js = 0
+    total_php = 0
+    total_skipped_tp = 0
+    total_skipped_min = 0
+    all_module_manifests_count = 0
 
-    def _rel(p: Path) -> str:
-        try:
-            return p.resolve().relative_to(repo_index.source_root).as_posix()
-        except ValueError:
-            return p.as_posix()
+    for root_idx, idx in enumerate(indices):
+        total_java += len(idx.java_files)
+        total_kt += len(idx.kotlin_files)
+        total_c += len(idx.c_files)
+        total_cpp += len(idx.cpp_files)
+        total_h += len(idx.header_files)
+        total_js += len(idx.js_ts_files)
+        total_php += len(idx.php_files)
+        total_skipped_tp += idx.skipped_third_party_dirs
+        total_skipped_min += idx.skipped_minified_files
+        all_module_manifests_count += len(idx.module_manifests)
 
-    for fpath in repo_index.java_files:
-        rel_files.append(_rel(fpath))
-        all_nodes.extend(parse_java_file(fpath, repo_index.source_root, manifest=manifest))
+        root_manifest = manifest if root_idx == 0 else parse_android_manifest(idx.manifest_path)
+        # Sort module manifests deepest-first so nested submodules take precedence
+        mod_mf_cache: list[tuple[Path, ManifestInfo]] = [
+            (mod_root.resolve(), parse_android_manifest(mf_p))
+            for mod_root, mf_p in sorted(
+                idx.module_manifests.items(),
+                key=lambda kv: -len(kv[0].parts),
+            )
+        ]
 
-    for fpath in repo_index.all_c_cpp_files:
-        rel_files.append(_rel(fpath))
-        all_nodes.extend(parse_cpp_file(fpath, repo_index.source_root))
+        prefix = f"{idx.source_root.name}/" if len(indices) > 1 else ""
 
-    for fpath in repo_index.js_ts_files:
-        rel_files.append(_rel(fpath))
-        all_nodes.extend(parse_js_file(fpath, repo_index.source_root))
+        def _rel(p: Path, base: Path = idx.source_root, pref: str = prefix) -> str:
+            try:
+                return pref + p.resolve().relative_to(base).as_posix()
+            except ValueError:
+                return p.as_posix()
 
-    for fpath in repo_index.php_files:
-        rel_files.append(_rel(fpath))
-        all_nodes.extend(parse_php_file(fpath, repo_index.source_root))
+        for fpath in idx.java_files:
+            rel_files.append(_rel(fpath))
+            eff_mf = _resolve_manifest_for_file(fpath, root_manifest, mod_mf_cache)
+            parsed = parse_java_file(fpath, idx.source_root, manifest=eff_mf)
+            if prefix:
+                for n in parsed:
+                    n.file_path = prefix + n.file_path
+            all_nodes.extend(parsed)
+
+        for fpath in idx.all_c_cpp_files:
+            rel_files.append(_rel(fpath))
+            parsed = parse_cpp_file(fpath, idx.source_root)
+            if prefix:
+                for n in parsed:
+                    n.file_path = prefix + n.file_path
+            all_nodes.extend(parsed)
+
+        for fpath in idx.js_ts_files:
+            rel_files.append(_rel(fpath))
+            parsed = parse_js_file(fpath, idx.source_root)
+            if prefix:
+                for n in parsed:
+                    n.file_path = prefix + n.file_path
+            all_nodes.extend(parsed)
+
+        for fpath in idx.php_files:
+            rel_files.append(_rel(fpath))
+            parsed = parse_php_file(fpath, idx.source_root)
+            if prefix:
+                for n in parsed:
+                    n.file_path = prefix + n.file_path
+            all_nodes.extend(parsed)
 
     total_before_selection = len(all_nodes)
     ranked_nodes, shards, theory_meta = rank_and_enrich_nodes(
@@ -95,6 +175,7 @@ def run_preprocess(
         mine_git_features=mine_git_features,
         feedback=feedback,
         build_paired_dataset=build_paired_dataset,
+        sort_by=sort_by,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -105,21 +186,34 @@ def run_preprocess(
         for s in n.signals:
             signal_counts[s] += 1
 
+    input_mode = (
+        "multi_root"
+        if len(indices) > 1
+        else ("single_file" if repo_index.is_single_file else "directory")
+    )
+    src_display = (
+        ", ".join(str(r.resolve()) for r in roots)
+        if len(indices) > 1
+        else str(repo_index.single_file_path if repo_index.is_single_file else repo_index.source_root)
+    )
+
     return {
         "stats": {
-            "source_root": str(repo_index.single_file_path if repo_index.is_single_file else repo_index.source_root),
-            "input_mode": "single_file" if repo_index.is_single_file else "directory",
+            "source_root": src_display,
+            "input_mode": input_mode,
             "languages_mode": languages,
             "manifest_path": str(repo_index.manifest_path) if repo_index.manifest_path else None,
-            "java_files_scanned": len(repo_index.java_files),
-            "kotlin_files_found": len(repo_index.kotlin_files),
-            "c_files_scanned": len(repo_index.c_files),
-            "cpp_files_scanned": len(repo_index.cpp_files),
-            "header_files_scanned": len(repo_index.header_files),
-            "js_ts_files_scanned": len(repo_index.js_ts_files),
-            "php_files_scanned": len(repo_index.php_files),
-            "skipped_third_party_dirs": repo_index.skipped_third_party_dirs,
-            "skipped_minified_files": repo_index.skipped_minified_files,
+            "manifest_scope": repo_index.manifest_scope,
+            "module_manifests_discovered": all_module_manifests_count,
+            "java_files_scanned": total_java,
+            "kotlin_files_found": total_kt,
+            "c_files_scanned": total_c,
+            "cpp_files_scanned": total_cpp,
+            "header_files_scanned": total_h,
+            "js_ts_files_scanned": total_js,
+            "php_files_scanned": total_php,
+            "skipped_third_party_dirs": total_skipped_tp,
+            "skipped_minified_files": total_skipped_min,
             "shards_count": len(shards),
             "total_nodes": total_before_selection,
             "exported_nodes": len(ranked_nodes),
@@ -169,10 +263,14 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             f"(skipped third-party dirs: `{st['skipped_third_party_dirs']}`, "
             f"minified JS: `{st['skipped_minified_files']}`)"
         ),
-        f"- **Manifest**: `{st['manifest_path'] or 'None'}`",
+        (
+            f"- **Manifest**: `{st['manifest_path'] or 'None'}` "
+            f"(scope: `{st.get('manifest_scope', 'none')}`, "
+            f"per-module manifests discovered: `{st.get('module_manifests_discovered', 0)}`)"
+        ),
         f"- **Shards**: `{st['shards_count']}` (2D structural-entropy coupled pairs: `{th.get('coupled_shard_pairs', 0)}`)",
-        f"- **Call graph & Git churn**: `{th.get('call_graph', {})}` | git-churn enriched nodes: `{th.get('git_churn_nodes_enriched', 0)}`",
-        f"- **Total tagged functions/methods**: `{st['total_nodes']}` (exported top-K: `{st['exported_nodes']}`, selection: `{th.get('selection_algorithm', 'celf')}`)",
+        f"- **Call graph & Git churn**: `{th.get('call_graph', {})}` | git-churn enriched nodes: `{th.get('git_churn_nodes_enriched', 0)}` | constant-caller attenuated: `{th.get('constant_caller_attenuated_nodes', 0)}`",
+        f"- **Total tagged functions/methods**: `{st['total_nodes']}` (vendored duplicates merged: `{th.get('vendored_duplicates_collapsed', 0)}`, exported top-K: `{st['exported_nodes']}`, selection: `{th.get('selection_algorithm', 'celf')}`, display sort: `{th.get('sort_by', 'score')}`)",
         f"- **Nodes by language**: `{st['nodes_by_language']}`",
         f"- **Kleene K3 logic distribution**: `{th.get('logic_k3_distribution', {})}` | non-zero Causal ACE nodes: `{th.get('causal_nonzero_ace_nodes', 0)}`",
         f"- **RoleCast & Empirical Bayes**: rolecast=`{th.get('rolecast', {})}` | prior=`{th.get('empirical_bayes_guard_prior', {})}` | parser=`{th.get('parser_backend', 'regex_brace_zero_dep')}`",
@@ -306,20 +404,23 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             lines.append(f"| `{sig}` | {cnt} |")
         lines.append("")
 
-    lines.append(f"## Top Ranked Nodes (showing up to {max_preview_nodes})")
-    lines.append("| # | Lang | Score | P(prior) | K3 Logic | ACE | V(G) | File:Lines | Symbol | Top Shapley Driver |")
-    lines.append("| ---: | :---: | ---: | ---: | :---: | ---: | ---: | --- | --- | --- |")
+    lines.append(f"## Top Ranked Nodes (sorted by `{th.get('sort_by', 'score')}`, showing up to {max_preview_nodes})")
+    lines.append("| # | CELF# | Lang | Score | P(prior) | K3 Logic | ACE | V(G) | File:Lines | Symbol | Top Shapley Driver |")
+    lines.append("| ---: | ---: | :---: | ---: | ---: | :---: | ---: | ---: | --- | --- | --- |")
     for idx, n in enumerate(nodes[:max_preview_nodes], start=1):
         k3 = n.logic_verdict.get("status", "UNPROVEN")
         ace = n.causal_analysis.get("ace", 0.0)
         vg = n.cs_metrics.get("cyclomatic_complexity", 1)
+        celf_r = n.context.get("celf_rank", idx)
+        dup_cnt = int(n.context.get("duplicate_count", 1))
+        sym_disp = f"`{n.symbol}` (x{dup_cnt})" if dup_cnt > 1 else f"`{n.symbol}`"
         top_driver = "-"
         if n.shapley_attribution:
             k_best, v_best = max(n.shapley_attribution.items(), key=lambda kv: kv[1])
             top_driver = f"`{k_best}` ({v_best:.2f})"
         lines.append(
-            f"| {idx} | `{n.language}` | {n.priority_score:.1f} | {n.prior_probability:.2f} | "
-            f"`{k3}` | {ace:+.2f} | {vg} | `{n.file_path}:{n.start_line}-{n.end_line}` | `{n.symbol}` | {top_driver} |"
+            f"| {idx} | {celf_r} | `{n.language}` | {n.priority_score:.1f} | {n.prior_probability:.2f} | "
+            f"`{k3}` | {ace:+.2f} | {vg} | `{n.file_path}:{n.start_line}-{n.end_line}` | {sym_disp} | {top_driver} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -379,7 +480,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="hnuhound",
         description="Hnuhound: Six-pillar mathematically grounded Java/Android, C/C++, JS/TS & PHP static preprocessor.",
     )
-    p.add_argument("--sources", required=True, type=Path, help="Path to a source directory OR a single source file")
+    p.add_argument(
+        "--sources",
+        required=True,
+        nargs="+",
+        type=Path,
+        help="Path(s) to one or more source directories OR a single source file",
+    )
     p.add_argument(
         "--languages",
         default="all",
@@ -432,6 +539,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSON file with analyst labels {'tp': [...], 'fp': [...]} for Z-Ranking & Variant Hunting",
     )
+    p.add_argument(
+        "--sort-by",
+        choices=("score", "celf"),
+        default="score",
+        help="Display ordering of exported top-K nodes: 'score' (strict descending score, default) or 'celf' (submodular selection order)",
+    )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
@@ -441,9 +554,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    if not args.sources.exists():
-        print(f"[ERROR] Source path not found: {args.sources}", file=sys.stderr)
-        return 2
+    source_paths: list[Path] = list(args.sources)
+    for sp in source_paths:
+        if not sp.exists():
+            print(f"[ERROR] Source path not found: {sp}", file=sys.stderr)
+            return 2
 
     feedback_payload: dict[str, list[str]] | None = None
     if args.feedback is not None:
@@ -457,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     res = run_preprocess(
-        args.sources,
+        source_paths[0] if len(source_paths) == 1 else source_paths,
         languages=args.languages,
         manifest_path=args.manifest,
         include_packages=_split_csv(args.include_packages),
@@ -475,6 +590,7 @@ def main(argv: list[str] | None = None) -> int:
         mine_git_features=args.mine_git_features,
         feedback=feedback_payload,
         build_paired_dataset=args.build_paired_dataset,
+        sort_by=args.sort_by,
     )
     write_outputs(res, args.out_dir, include_snippets=not args.no_snippets)
 

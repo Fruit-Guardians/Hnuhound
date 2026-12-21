@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hnuhound"
-version = "1.0.0"
+version = "1.1.0"
 description = "Mathematically grounded zero-dependency Java/Android, C/C++, JS/TS & PHP static code preprocessor"
 readme = "README.md"
 requires-python = ">=3.10"

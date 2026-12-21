@@ -39,21 +39,27 @@
    - **无时间泄漏的贝叶斯 MAP Pairwise Learning-to-Rank**：严格按 **70% 历史提交训练 / 30% 未来提交测试** 的时间切分，以领域先验 $w_0$ 为锚点最大化 $\sum \ln\sigma(w^\top \Delta x) - \frac{\lambda}{2}\|w - w_0\|_2^2$，并计算 PrimeVul Pairwise Win-Rate。
    - **交互式反馈重排与同源变体挖掘（`--feedback feedback.json`，Z-Ranking + Variant Hunting）**：读入审查者标注的 `{"tp": [...], "fp": [...]}`，高精度压制误报簇，同时通过 Szymkiewicz–Simpson 重叠度 + IDF 加权信号 + 同类 $K_3$ 违背把全仓同源变体自动顶到前列。
 
-## 单文件 & 多文件模式
+## 单文件、多文件与多源根模式
 
-`--sources` 同时支持**整个源码目录**和**单个源码文件**（`.java`/`.c`/`.cpp`/`.h`/`.js`/`.ts`/`.php`）：
+`--sources` 同时支持**单个源码文件**、**整个源码目录**以及**多个源根目录**（如主工程 + 多插件目录），并自动发现嵌套多模块下的 `AndroidManifest.xml` 与任意路径深度的第三方 SDK 排除：
 
 ```bash
 # 多文件目录全语言扫描
 python -m hnuhound --sources /path/to/repo --out-dir ./preprocess_out
 
+# 多源根联合扫描（主业务 + 插件仓，自动合并跨插件重复 vendored 符号）
+python -m hnuhound --sources /path/to/app_src /path/to/plugins_src --languages java --out-dir ./preprocess_out
+
 # 单文件直接预处理（自动识别语言与所在目录 Git 历史）
 python -m hnuhound --sources /path/to/zip_file.cpp --out-dir ./preprocess_out
+
+# 可选展示排序：默认 `--sort-by score`（严格按风险分降序，并保留 CELF# 列），也可切换 `--sort-by celf`
+python -m hnuhound --sources /path/to/repo --sort-by score --out-dir ./preprocess_out
 ```
 
 ## 支持语言与过滤特性
 
-- **Java / Kotlin & Android**：支持自动关联 `AndroidManifest.xml` 导出组件与 DeepLink，默认排除常见第三方 SDK 包（`androidx`、`com/google`、`okhttp3` 等）。
+- **Java / Kotlin & Android**：支持同仓与嵌套多模块 `AndroidManifest.xml` 作用域感知发现（不再将父目录宿主 Manifest 误挂给子插件目录）、按组件类型精准限定导出入口方法、自动过滤 `addJavascriptInterface(new Object(), ...)` 空桥与 MD5/SHA 哈希循环噪音、过程间常量调用方衰减，以及任意路径深度的第三方 SDK 包排除（`androidx`、`com/google`、`com/taobao`、`okio`、`org/webrtc` 等）。
 - **C / C++**：支持 K&R/Allman/模板类方法切窗、IPC/Parcel、内存/并发、驱动 I/O 与 JNI 桥接。
 - **JavaScript / TypeScript / ArkTS**：支持函数声明、箭头函数、类方法、Express/Koa/Fastify 路由处理器及顶层脚本兜底，默认跳过 `node_modules`、`dist` 与 `*.min.js`/`*.bundle.js`。
 - **PHP**：同时支持 OOP 类/魔术方法与过程式顶层脚本（`<top-level>`），默认跳过 `vendor`。
