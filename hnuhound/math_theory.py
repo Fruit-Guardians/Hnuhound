@@ -416,6 +416,10 @@ def compute_impact_and_risk_scores(node: SurfaceNode) -> tuple[float, float, str
         base_impact += 3.0
     if geom.get("is_choke_point"):
         base_impact += 3.0
+    if ctx.get("metadata_high_priv_service") or ctx.get("metadata_idl_exposed"):
+        base_impact += 4.0
+    if ctx.get("metadata_fileprovider_broad"):
+        base_impact += 5.0
     if ctx.get("is_client_proxy"):
         base_impact -= 12.0
 

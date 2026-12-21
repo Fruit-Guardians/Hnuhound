@@ -47,6 +47,9 @@
     - **离散时间卡尔曼 / 贝叶斯对数几率状态机（`--runtime-trace` + `--state`）**：为每个节点维护潜状态 $(\hat{\theta}_i(t), \sigma_i^2(t))$，兼容通用 `JSON/JSONL` 事件（崩溃/Sanitizer、Hook 实参熵/污点、覆盖命中/冷分支、运行时校验触发）、标准 `LCOV .info` 覆盖率文件及 C/C++/Java 崩溃堆栈文本，按卡尔曼增益 $K_i = \sigma_i^2 / (\sigma_i^2 + R_k)$ 动态修正评分并收缩不确定度。
     - **李雅普诺夫稳定阻尼图扩散**：将观测误差 $\Delta\theta_i$ 按度归一化阻尼系数沿调用图与根因簇平滑扩散（谱半径 $< 1$，不振荡发散），并自动撤销已被运行时证伪的静态反证。
     - **期望信息增益主动探测控制器（`next_probes.json`）**：按 $\text{EIG}(i) = \sigma_i \cdot (\text{Impact}_i / 100) \cdot (0.35 + 0.65 \cdot 4 P_i (1 - P_i))$ 推荐下一轮最值得动态 Hook / Fuzz / 覆盖验证的高价值边界目标，形成“静态先验 → 主动探测 → 运行时观测 → 卡尔曼重排”完整闭环。
+12. **按需深层精化（Mini-CEGAR）与非代码安全元数据注入（`hnuhound/cegar_refiner.py`，`v1.7.0`）**：
+    - **非代码信任边界元数据注入（默认开启，`--no-metadata` 可关）**：自动解析 OpenHarmony `*.idl` 远程 IPC 方法、`sa_profile/*.json`（`foundation`/`distributed`）与 `*.cfg`（`uid`/`caps`/特权权限）、Android `*file_paths*.xml`（宽泛 FileProvider 路径暴露）与 `network_security_config.xml`，以及 Web 全局鉴权中间件，向卡尔曼闭环注入源码之外的新安全上下文。
+    - **按需 Mini-CEGAR 跨过程深层精化（默认 `--cegar-rounds 2 --cegar-probes 40`）**：每轮只对 Top-40 最高 EIG 且未探测过的 `UNPROVEN` 节点做按需深钻（不重叠、零重复计分），补充 4 类 Pass-0 未提取的新证据：调用点精确前序支配守卫（`pre_call_dominator_guard`）、2 跳调用方实参污点/常量溯源（`caller_tainted_arg` / `caller_const_origin`）、被调自定义校验函数体钻取（`callee_validated_guard`）及头文件/类常量成员不变量（`const_member_invariant`）。
 
 ## 单文件、多文件与多源根模式
 
@@ -104,6 +107,9 @@ python -m hnuhound --sources /path/to/cpp_src --feedback ./feedback.json --exclu
 
 # 控制论多轮闭环：接入运行时观测（JSONL / LCOV .info / ASan 堆栈），持久化信念状态并动态重排
 python -m hnuhound --sources /path/to/cpp_src --runtime-trace ./trace_r1.jsonl ./coverage.info --state ./audit_state.json --out-dir ./round2_out
+
+# 按需调整 Mini-CEGAR 精化轮次与每轮探针数（默认 2 轮 × 40 探针，设为 0 可关闭）
+python -m hnuhound --sources /path/to/cpp_src --cegar-rounds 2 --cegar-probes 40 --out-dir ./preprocess_out
 ```
 
 也可本地可编辑安装后直接使用 `hnuhound` 命令：

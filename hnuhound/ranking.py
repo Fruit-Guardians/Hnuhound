@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from .ast_backend import get_available_ast_languages
+from .cegar_refiner import (
+    extract_security_metadata,
+    run_demand_driven_cegar,
+)
 from .cs_security import (
     analyze_cpg_structural_patterns,
     build_glue_symbol_reachability,
@@ -423,6 +427,9 @@ def rank_and_enrich_nodes(
     exclude_feedback: bool = False,
     runtime_observations: list[RuntimeObservation] | None = None,
     prior_belief_state: dict[str, dict[str, Any]] | None = None,
+    cegar_rounds: int = 2,
+    cegar_max_probes: int = 40,
+    use_metadata: bool = True,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
     base_rate_intercept: float = -1.65,
@@ -726,17 +733,95 @@ def rank_and_enrich_nodes(
         )
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
-    # 3b-ia. Cybernetic Closed-Loop Runtime Kalman Controller & Damped Graph Diffusion
+    # Pre-compute initial Impact & Risk so EIG active probe selection has accurate stakes
+    for n in all_nodes_for_chains:
+        imp, rsk, tier = compute_impact_and_risk_scores(n)
+        n.impact_score = imp
+        n.risk_score = rsk
+        n.context["severity_tier"] = tier
+
+    # 3b-ia. Non-Code Security Metadata Injection (IDL / SA / CFG / XML / Middleware)
+    meta_obs: list[RuntimeObservation] = []
+    sec_metadata: dict[str, Any] = {"enabled": False}
+    if use_metadata:
+        meta_obs, sec_metadata = extract_security_metadata(source_root, all_nodes_for_chains)
+
+    # 3b-ib. Cybernetic Closed-Loop Kalman Controller (Metadata + External Runtime Telemetry)
+    pre_kalman_scores: dict[str, float] = {n.node_id: n.priority_score for n in all_nodes_for_chains}
+    combined_init_obs = [*meta_obs, *(runtime_observations or [])]
     cyber_meta, next_belief_state = apply_cybernetic_control(
         all_nodes_for_chains,
         directed_edges,
-        observations=runtime_observations,
+        observations=combined_init_obs,
         prior_state=prior_belief_state,
     )
-    if cyber_meta.get("enabled"):
+
+    # 3b-ic. Demand-Driven Mini-CEGAR Deep Refiner (Lazy New-Information Injection on Top-M EIG Probes)
+    cegar_round_reports: list[dict[str, Any]] = []
+    cegar_probed_ids: set[str] = set()
+    cegar_total_obs = 0
+    cegar_channel_totals: Counter[str] = Counter()
+    if cegar_rounds > 0 and cegar_max_probes > 0:
+        for r_idx in range(1, cegar_rounds + 1):
+            c_obs, c_meta = run_demand_driven_cegar(
+                source_root,
+                all_nodes_for_chains,
+                directed_edges,
+                max_probes=cegar_max_probes,
+                already_probed=cegar_probed_ids,
+            )
+            cegar_probed_ids.update(c_meta.get("probed_ids") or [])
+            cegar_total_obs += len(c_obs)
+            for ck, cv in (c_meta.get("by_channel") or {}).items():
+                cegar_channel_totals[ck] += cv
+            cegar_round_reports.append(
+                {
+                    "round": r_idx,
+                    "probed": c_meta.get("probed_count", 0),
+                    "new_observations": len(c_obs),
+                    "by_channel": c_meta.get("by_channel", {}),
+                }
+            )
+            if not c_obs:
+                break
+            r_cyb_meta, next_belief_state = apply_cybernetic_control(
+                all_nodes_for_chains,
+                directed_edges,
+                observations=c_obs,
+                prior_state=next_belief_state.get("nodes"),
+                process_noise_q=0.0,
+            )
+            cyber_meta["enabled"] = True
+            cyber_meta["observations_ingested"] = int(cyber_meta.get("observations_ingested", 0)) + len(c_obs)
+            cyber_meta["nodes_directly_updated"] = int(cyber_meta.get("nodes_directly_updated", 0)) + int(r_cyb_meta.get("nodes_directly_updated", 0))
+            cyber_meta["nodes_diffused"] = int(cyber_meta.get("nodes_diffused", 0)) + int(r_cyb_meta.get("nodes_diffused", 0))
+            cyber_meta["avg_epistemic_sigma"] = r_cyb_meta.get("avg_epistemic_sigma", cyber_meta.get("avg_epistemic_sigma", 1.0))
+            for n in all_nodes_for_chains:
+                # Preserve cumulative static_score & score_delta across all CEGAR rounds
+                cyb_n = n.context.get("cybernetics")
+                if isinstance(cyb_n, dict) and n.node_id in pre_kalman_scores:
+                    s0 = pre_kalman_scores[n.node_id]
+                    cyb_n["static_score"] = s0
+                    cyb_n["dynamic_score"] = n.priority_score
+                    cyb_n["score_delta"] = round(n.priority_score - s0, 2)
+                imp, rsk, tier = compute_impact_and_risk_scores(n)
+                n.impact_score = imp
+                n.risk_score = rsk
+                n.context["severity_tier"] = tier
+
+    cegar_summary = {
+        "enabled": cegar_rounds > 0,
+        "rounds_requested": cegar_rounds,
+        "rounds_executed": len(cegar_round_reports),
+        "total_probed": len(cegar_probed_ids),
+        "total_new_observations": cegar_total_obs,
+        "by_channel": dict(cegar_channel_totals.most_common()),
+        "rounds": cegar_round_reports,
+    }
+    if cyber_meta.get("enabled") or cegar_total_obs > 0:
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
-    # 3b-ii. Exclude already-audited / baseline findings AFTER context, variant & runtime updates
+    # 3b-ii. Exclude already-audited / baseline findings AFTER context, variant, CEGAR & runtime updates
     eff_excludes: list[str] = list(exclude_patterns or [])
     if exclude_feedback and feedback:
         for n in nodes:
@@ -747,7 +832,7 @@ def rank_and_enrich_nodes(
         nodes, excluded_meta = filter_excluded_nodes(nodes, eff_excludes)
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
-    # Compute orthogonal potential Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
+    # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
     evidence_meta = attach_evidence_balance(all_nodes_for_chains)
     for n in all_nodes_for_chains:
         imp, rsk, tier = compute_impact_and_risk_scores(n)
@@ -755,8 +840,9 @@ def rank_and_enrich_nodes(
         n.risk_score = rsk
         n.context["severity_tier"] = tier
 
-    # Active Exploration Controller: rank highest-EIG targets for next dynamic probe/fuzz round
-    next_probes = recommend_next_probes(nodes, max_probes=20)
+    # Active Exploration Controller: rank next highest-EIG targets (excluding already CEGAR-probed nodes when possible)
+    unprobed_active = [n for n in nodes if n.node_id not in cegar_probed_ids]
+    next_probes = recommend_next_probes(unprobed_active if len(unprobed_active) >= 10 else nodes, max_probes=20)
 
     # 3c. Optional PrimeVul-style Clean Paired Dataset Builder + Chronological Pairwise LTR
     paired_samples_dicts: list[dict[str, Any]] = []
@@ -903,6 +989,8 @@ def rank_and_enrich_nodes(
         "fp_diagnosis_full": fp_diagnosis,
         "cybernetics": cyber_meta,
         "internal_fixed_point": internal_fp_meta,
+        "security_metadata": sec_metadata,
+        "mini_cegar": cegar_summary,
         "next_probes": next_probes,
         "cybernetic_state": next_belief_state,
         "sort_by": sort_by,

@@ -198,3 +198,14 @@ $$F^{\#}(e) = 4 - \deg(u) - \deg(v) + 3\cdot\#\triangle(e), \qquad F^{\#}(v) = \
 3. **期望信息增益主动探测（`recommend_next_probes` → `next_probes.json`）**：
    $$\text{EIG}(i) = \sigma_i(t) \cdot \frac{\text{Impact}_i}{100} \cdot \Big(0.35 + 0.65 \cdot 4 P_i(t)\big(1 - P_i(t)\big)\Big)$$
    优先把动态测试/插桩/Fuzz 预算投向“潜在危害高 × 决策边界最模糊 × 认知不确定度最大”的节点，驱动下一轮观测采集。
+
+---
+
+## 12. 按需 Mini-CEGAR 精化与非代码安全元数据注入（`hnuhound/cegar_refiner.py`）
+
+为解决静态闭环收敛后信息耗尽的问题（Clarke et al., CAV 2000 CEGAR），在不引入外部依赖的前提下通过两条正交通道按需注入真实新信息（$\Delta I > 0$）：
+
+1. **非代码信任边界元数据注入（`extract_security_metadata`）**：
+   - 解析 OpenHarmony `*.idl`、`sa_profile/*.json`、`*.cfg`（`uid`、`CAP_*` 能力与特权权限）、Android `*file_paths*.xml` / `network_security_config.xml` 与 Web 全局鉴权中间件，转化为标准观测写入卡尔曼控制器并校准 `Impact`。
+2. **按需 Mini-CEGAR 深层精化（`run_demand_driven_cegar`）**：
+   - 仅对每轮 Top-$M$ 最高 EIG 且**尚未探测过**的 `UNPROVEN` 节点执行 4 项 Pass-0 未覆盖的细粒度分析（前序支配守卫、2 跳调用方实参污点/常量溯源、被调自定义校验函数体钻取、头文件/类 `const` 成员不变量），经卡尔曼控制器一次性吸收并沿图阻尼扩散，确保零重复计分。

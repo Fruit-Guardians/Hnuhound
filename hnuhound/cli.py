@@ -64,6 +64,9 @@ def run_preprocess(
     exclude_feedback: bool = False,
     runtime_traces: list[Path] | None = None,
     state_path: Path | None = None,
+    cegar_rounds: int = 2,
+    cegar_max_probes: int = 40,
+    use_metadata: bool = True,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
 ) -> dict[str, Any]:
@@ -188,6 +191,9 @@ def run_preprocess(
         exclude_feedback=exclude_feedback,
         runtime_observations=runtime_obs,
         prior_belief_state=prior_state,
+        cegar_rounds=cegar_rounds,
+        cegar_max_probes=cegar_max_probes,
+        use_metadata=use_metadata,
         build_paired_dataset=build_paired_dataset,
         sort_by=sort_by,
     )
@@ -311,6 +317,15 @@ def render_markdown_report(
             f"(+`{(th.get('internal_fixed_point') or {}).get('nodes_promoted', 0)}` / -`{(th.get('internal_fixed_point') or {}).get('nodes_attenuated', 0)}`) | "
             f"spec_guards=`{(th.get('internal_fixed_point') or {}).get('spec_guard_refined', 0)}` | "
             f"stale_withdrawn=`{(th.get('internal_fixed_point') or {}).get('stale_risk_withdrawn', 0)}`"
+        ),
+        (
+            f"- **Mini-CEGAR & Security Metadata**: cegar_rounds=`{(th.get('mini_cegar') or {}).get('rounds_executed', 0)}` "
+            f"(probed=`{(th.get('mini_cegar') or {}).get('total_probed', 0)}`, new_obs=`{(th.get('mini_cegar') or {}).get('total_new_observations', 0)}`, "
+            f"channels=`{(th.get('mini_cegar') or {}).get('by_channel', {})}`) | "
+            f"metadata=`idl:{(th.get('security_metadata') or {}).get('idl_methods_found', 0)}, "
+            f"sa:{(th.get('security_metadata') or {}).get('sa_profiles_found', 0)}, "
+            f"cfg:{(th.get('security_metadata') or {}).get('service_cfgs_found', 0)}, "
+            f"obs:{(th.get('security_metadata') or {}).get('metadata_observations_emitted', 0)}`"
         ),
         (
             f"- **Root-Cause Clustering**: `{(th.get('root_cause_clustering') or {}).get('total_nodes', 0)}` nodes -> "
@@ -727,6 +742,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Persistent cybernetic belief state JSON file (loaded before run and updated after run across multiple audit rounds)",
     )
     p.add_argument(
+        "--cegar-rounds",
+        type=int,
+        default=2,
+        help="Number of demand-driven Mini-CEGAR inter-procedural refinement rounds on highest-EIG probes (default: 2, 0 = disable)",
+    )
+    p.add_argument(
+        "--cegar-probes",
+        type=int,
+        default=40,
+        help="Max UNPROVEN nodes deeply inspected per Mini-CEGAR round (default: 40)",
+    )
+    p.add_argument(
+        "--no-metadata",
+        action="store_true",
+        help="Disable non-code security metadata injection (.idl, sa_profile, .cfg, file_paths.xml, middleware)",
+    )
+    p.add_argument(
         "--sort-by",
         choices=("score", "risk", "impact", "celf"),
         default="score",
@@ -796,6 +828,9 @@ def main(argv: list[str] | None = None) -> int:
         exclude_feedback=args.exclude_feedback,
         runtime_traces=args.runtime_trace,
         state_path=args.state,
+        cegar_rounds=max(0, args.cegar_rounds),
+        cegar_max_probes=max(0, args.cegar_probes),
+        use_metadata=not args.no_metadata,
         build_paired_dataset=args.build_paired_dataset,
         sort_by=args.sort_by,
     )
