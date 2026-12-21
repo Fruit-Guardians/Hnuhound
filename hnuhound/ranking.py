@@ -47,6 +47,7 @@ from .math_theory import (
     celf_submodular_select,
     code_structural_entropy,
     compute_file_risk_rankings,
+    compute_impact_and_risk_scores,
     compute_radon_nikodym_density,
     compute_structural_entropy_couplings,
     empirical_bayes_guard_inconsistency,
@@ -717,6 +718,13 @@ def rank_and_enrich_nodes(
         nodes, excluded_meta = filter_excluded_nodes(nodes, eff_excludes)
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
+    # Compute orthogonal potential Impact [0, 100] and Expected Risk [0, 100] for all nodes
+    for n in all_nodes_for_chains:
+        imp, rsk, tier = compute_impact_and_risk_scores(n)
+        n.impact_score = imp
+        n.risk_score = rsk
+        n.context["severity_tier"] = tier
+
     # 3c. Optional PrimeVul-style Clean Paired Dataset Builder + Chronological Pairwise LTR
     paired_samples_dicts: list[dict[str, Any]] = []
     paired_dataset_meta: dict[str, Any] = {"enabled": False}
@@ -797,7 +805,29 @@ def rank_and_enrich_nodes(
             ordered,
             key=lambda x: (
                 -x.priority_score,
+                -x.risk_score,
                 int(x.context.get("celf_rank", 999999)),
+                x.file_path,
+                x.start_line,
+            ),
+        )
+    elif sort_by == "risk":
+        ordered = sorted(
+            ordered,
+            key=lambda x: (
+                -x.risk_score,
+                -x.impact_score,
+                -x.priority_score,
+                x.file_path,
+                x.start_line,
+            ),
+        )
+    elif sort_by == "impact":
+        ordered = sorted(
+            ordered,
+            key=lambda x: (
+                -x.impact_score,
+                -x.priority_score,
                 x.file_path,
                 x.start_line,
             ),

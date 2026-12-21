@@ -317,6 +317,122 @@ SIGNAL_PROBS: dict[str, float] = {
     "storage_logging": 0.18,
 }
 
+# Potential security impact / CVSS-aligned severity weights on [0, 100] (orthogonal to likelihood)
+SIGNAL_IMPACT: dict[str, float] = {
+    # Critical (90-98): RCE, code/command execution, deserialization, kernel/memory corruption
+    "command_exec": 96.0,
+    "command_process": 95.0,
+    "code_eval": 96.0,
+    "deserialization": 94.0,
+    "deserialization_reflect": 92.0,
+    "file_inclusion": 93.0,
+    "kernel_driver_io": 94.0,
+    "unsafe_mem_copy": 92.0,
+    "webview_js_bridge": 90.0,
+    # High (76-89): Privilege/auth bypass, SQLi, integer overflow alloc, file write/TOCTOU, IPC/JNI
+    "integer_arith_alloc": 88.0,
+    "access_control_gate": 86.0,
+    "sql_query": 86.0,
+    "sql_provider": 84.0,
+    "sql_nosql_query": 84.0,
+    "path_file_upload": 86.0,
+    "prototype_deser": 84.0,
+    "auth_jwt_crypto": 85.0,
+    "ssrf_xxe_network": 84.0,
+    "file_path_toctou": 82.0,
+    "path_file_zip": 82.0,
+    "jni_bridge": 82.0,
+    "ipc_deserialization": 80.0,
+    "path_fs_io": 80.0,
+    "ssrf_network": 80.0,
+    "alloc_lifecycle": 78.0,
+    "webview_config": 78.0,
+    "dom_xss": 78.0,
+    "postmessage_webview": 78.0,
+    "xss_redirect": 76.0,
+    "raw_pointer_cast": 76.0,
+    # Medium (55-75): Resource exhaustion/DoS, race conditions, container OOB/crash, TLS/crypto, entry points
+    "crypto_auth_config": 74.0,
+    "superglobal_input": 72.0,
+    "stream_archive_decode": 70.0,
+    "concurrency_sync": 70.0,
+    "unbounded_loop_growth": 68.0,
+    "tls_crypto_config": 68.0,
+    "exported_entry_lifecycle": 68.0,
+    "unchecked_container_access": 66.0,
+    "intent_deeplink_input": 66.0,
+    "http_route_entry": 65.0,
+    "dynamic_ipc_receiver": 64.0,
+    "json_unchecked_access": 62.0,
+    # Low (30-50): Storage/logging exposure
+    "storage_logging": 38.0,
+}
+
+VIOLATION_IMPACT: dict[str, float] = {
+    "direct_superglobal_eval_or_include": 98.0,
+    "webview_js_and_universal_file_access": 94.0,
+    "quantifier_mismatch_forall_implements_exists": 92.0,
+    "fail_open_auth_return_true": 92.0,
+    "unchecked_alloc_before_copy": 92.0,
+    "relaxed_version_escape_auth_gate": 88.0,
+    "sql_string_concat": 86.0,
+    "unchecked_find_iterator_deref": 74.0,
+    "tls_trust_all_or_proceed": 74.0,
+    "unbounded_archive_inflate_loop": 72.0,
+}
+
+
+def compute_impact_and_risk_scores(node: SurfaceNode) -> tuple[float, float, str]:
+    """Compute orthogonal potential Impact [0, 100] and Expected Risk [0, 100].
+
+    - `impact_score`: Peak CWE/CVSS-aligned severity of the node's primitives & explicit
+      K3 violations, adjusted by exposure / choke-point blast radius (and attenuated for
+      client-side proxy stubs).
+    - `risk_score`: Cobb-Douglas expected risk combining Likelihood (`priority_score`) and
+      Impact (`impact_score`): `100 * (L / 100)^0.60 * (I / 100)^0.40`.
+    - `severity_tier`: `CRITICAL` (>=88), `HIGH` (>=72), `MEDIUM` (>=52), `LOW` (<52).
+    """
+    sig_impacts = [SIGNAL_IMPACT.get(s, 55.0) for s in node.signals]
+    viols = (node.logic_verdict or {}).get("explicit_violations") or []
+    viol_impacts = [VIOLATION_IMPACT.get(v, 80.0) for v in viols]
+
+    base_impact = max(sig_impacts + viol_impacts) if (sig_impacts or viol_impacts) else 50.0
+    # Slight multi-primitive synergy (up to +4) when multiple high-impact primitives co-occur
+    high_cnt = sum(1 for v in sig_impacts if v >= 75.0)
+    if high_cnt >= 2:
+        base_impact += min(4.0, (high_cnt - 1) * 2.0)
+
+    ctx = node.context or {}
+    cg = ctx.get("call_graph") or {}
+    geom = ctx.get("geometry") or {}
+
+    if ctx.get("rolecast_missing_auth"):
+        base_impact = max(base_impact, 88.0)
+
+    # Exposure & blast-radius adjustments
+    if (ctx.get("exported") and not ctx.get("permission")) or cg.get("entry_reachable"):
+        base_impact += 5.0
+    elif ctx.get("exported") or ctx.get("route") or ctx.get("top_level_script"):
+        base_impact += 3.0
+    if geom.get("is_choke_point"):
+        base_impact += 3.0
+    if ctx.get("is_client_proxy"):
+        base_impact -= 12.0
+
+    impact = round(min(100.0, max(10.0, base_impact)), 1)
+    likelihood = min(100.0, max(0.1, float(node.priority_score)))
+    risk = round(100.0 * ((likelihood / 100.0) ** 0.60) * ((impact / 100.0) ** 0.40), 1)
+
+    if impact >= 88.0:
+        tier = "CRITICAL"
+    elif impact >= 72.0:
+        tier = "HIGH"
+    elif impact >= 52.0:
+        tier = "MEDIUM"
+    else:
+        tier = "LOW"
+    return impact, risk, tier
+
 
 def noisy_or_probability(feature_probs: dict[str, float]) -> float:
     """Pearl (1988) Noisy-OR calibrated probability: P = 1 - Π (1 - p_i)."""

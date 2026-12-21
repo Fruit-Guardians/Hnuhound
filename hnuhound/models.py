@@ -22,6 +22,8 @@ class SurfaceNode:
     signals: list[str] = field(default_factory=list)
     has_guard_check: bool = False
     priority_score: float = 0.0
+    impact_score: float = 0.0
+    risk_score: float = 0.0
     prior_probability: float = 0.0
     posterior_probability: float = 0.0
     surprisal_bits: float = 0.0
@@ -62,6 +64,8 @@ class SurfaceNode:
             "signals": self.signals,
             "has_guard_check": self.has_guard_check,
             "priority_score": self.priority_score,
+            "impact_score": self.impact_score,
+            "risk_score": self.risk_score,
             "prior_probability": self.prior_probability,
             "posterior_probability": self.posterior_probability,
             "surprisal_bits": self.surprisal_bits,

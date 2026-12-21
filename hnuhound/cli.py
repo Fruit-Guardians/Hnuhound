@@ -420,8 +420,10 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         lines.append("")
 
     lines.append(f"## Top Ranked Nodes (sorted by `{th.get('sort_by', 'score')}`, showing up to {max_preview_nodes})")
-    lines.append("| # | CELF# | Lang | Score | P(prior) | K3 Logic | ACE | V(G) | File:Lines | Symbol | Top Shapley Driver |")
-    lines.append("| ---: | ---: | :---: | ---: | ---: | :---: | ---: | ---: | --- | --- | --- |")
+    lines.append("> `Score(P)` = posterior vulnerability likelihood (0-100) | `Impact` = potential CWE/CVSS severity (0-100) | `Risk` = expected risk $P^{0.6} \\cdot \\text{Impact}^{0.4}$ (0-100)")
+    lines.append("")
+    lines.append("| # | CELF# | Lang | Score(P) | Impact | Risk | K3 Logic | ACE | V(G) | File:Lines | Symbol | Top Shapley Driver |")
+    lines.append("| ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | --- | --- | --- |")
     for idx, n in enumerate(nodes[:max_preview_nodes], start=1):
         k3 = n.logic_verdict.get("status", "UNPROVEN")
         ace = n.causal_analysis.get("ace", 0.0)
@@ -434,7 +436,7 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             k_best, v_best = max(n.shapley_attribution.items(), key=lambda kv: kv[1])
             top_driver = f"`{k_best}` ({v_best:.2f})"
         lines.append(
-            f"| {idx} | {celf_r} | `{n.language}` | {n.priority_score:.1f} | {n.prior_probability:.2f} | "
+            f"| {idx} | {celf_r} | `{n.language}` | {n.priority_score:.1f} | {n.impact_score:.1f} | {n.risk_score:.1f} | "
             f"`{k3}` | {ace:+.2f} | {vg} | `{n.file_path}:{n.start_line}-{n.end_line}` | {sym_disp} | {top_driver} |"
         )
     lines.append("")
@@ -572,9 +574,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--sort-by",
-        choices=("score", "celf"),
+        choices=("score", "risk", "impact", "celf"),
         default="score",
-        help="Display ordering of exported top-K nodes: 'score' (strict descending score, default) or 'celf' (submodular selection order)",
+        help="Display ordering of exported top-K nodes: 'score' (likelihood, default), 'risk' (expected risk P^0.6 * Impact^0.4), 'impact' (potential severity), or 'celf'",
     )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")

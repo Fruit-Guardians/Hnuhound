@@ -53,8 +53,10 @@ python -m hnuhound --sources /path/to/app_src /path/to/plugins_src --languages j
 # 单文件直接预处理（自动识别语言与所在目录 Git 历史）
 python -m hnuhound --sources /path/to/zip_file.cpp --out-dir ./preprocess_out
 
-# 可选展示排序：默认 `--sort-by score`（严格按风险分降序，并保留 CELF# 列），也可切换 `--sort-by celf`
-python -m hnuhound --sources /path/to/repo --sort-by score --out-dir ./preprocess_out
+# 可选展示排序：报告同时展示 Score(P) 存在概率、Impact 潜在危害、Risk 期望风险三列，可按需切排序基准
+python -m hnuhound --sources /path/to/repo --sort-by score --out-dir ./preprocess_out   # 默认：按最可能出洞排序
+python -m hnuhound --sources /path/to/repo --sort-by risk --out-dir ./preprocess_out    # 按期望风险 P^0.6 * Impact^0.4 排序
+python -m hnuhound --sources /path/to/repo --sort-by impact --out-dir ./preprocess_out  # 按潜在危害等级排序
 ```
 
 ## 支持语言与过滤特性
@@ -108,7 +110,7 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 - `clusters.json`：基于代码结构骨架 3-gram Shingle 去重后的根因聚类列表（含簇大小、最高分代表节点与成员相似度），显著压缩重复 Stub/Proxy 噪音。
 - `paired_dataset.jsonl`（启用 `--build-paired-dataset` 时生成）：PrimeVul 风格按时间排序、已去重的洁净 `(Pre-Fix, Post-Fix)` 反事实配对样本集。
 - `learned_priors.json`（启用 `--mine-git-features` 时生成）：反事实 Git 修复特征挖掘结果与经验 LLR 先验表。
-- `report.md`：包含分片博弈配额表、根因聚类表、Pairwise LTR 评估摘要、文件级风险表与 Top 节点可解释归因表的 Markdown 汇总报告。
+- `report.md`：包含分片博弈配额表、根因聚类表、Pairwise LTR 评估摘要、文件级风险表与 Top 节点可解释归因表（**同表并行展示 `Score(P)` 存在概率、`Impact` 潜在危害与 `Risk` 期望风险三列**）的 Markdown 汇总报告。
 
 ## 运行测试
 

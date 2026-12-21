@@ -285,6 +285,62 @@ public class CustomCodec {
             self.assertEqual(len(nodes), 1)
             self.assertEqual(nodes[0]["context"]["duplicate_count"], 2)
 
+    def test_likelihood_impact_and_risk_scores_in_report_and_sort_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "mixed.cpp").write_text(
+                """
+bool ZipDoS::InflateNoCap(FILE *fp, uint8_t *buf) {
+    while (true) {
+        int r = unzReadCurrentFile(fp, buf, 4096);
+        if (r <= 0) break;
+        fwrite(buf, 1, r, out);
+    }
+    return true;
+}
+bool AuthMgr::VerifyCallingPermissionsForAll(const std::vector<std::string> &perms) {
+    for (const auto &p : perms) {
+        if (VerifyPermission(p)) {
+            return true;
+        }
+    }
+    return false;
+}
+void ShellExec::RunCmd(const char *arg) {
+    system(arg);
+}
+""",
+                encoding="utf-8",
+            )
+            out_dir = root / "out_risk"
+            rc = cli_main(
+                [
+                    "--sources", str(src),
+                    "--languages", "cpp",
+                    "--no-git-churn",
+                    "--sort-by", "risk",
+                    "--out-dir", str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            nodes = json.loads((out_dir / "nodes.json").read_text(encoding="utf-8"))
+            report_md = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("| # | CELF# | Lang | Score(P) | Impact | Risk |", report_md)
+            by_sym = {n["symbol"]: n for n in nodes}
+
+            # All 3 scores populated and risk sorted descending
+            risks = [n["risk_score"] for n in nodes]
+            self.assertEqual(risks, sorted(risks, reverse=True))
+            # RCE (`system`) and ForAll permission bypass have CRITICAL impact > Zip DoS impact
+            self.assertGreater(by_sym["ShellExec::RunCmd"]["impact_score"], by_sym["ZipDoS::InflateNoCap"]["impact_score"])
+            self.assertGreater(
+                by_sym["AuthMgr::VerifyCallingPermissionsForAll"]["impact_score"],
+                by_sym["ZipDoS::InflateNoCap"]["impact_score"],
+            )
+            self.assertEqual(by_sym["ShellExec::RunCmd"]["context"]["severity_tier"], "CRITICAL")
+
 
 if __name__ == "__main__":
     unittest.main()
