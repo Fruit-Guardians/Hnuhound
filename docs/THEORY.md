@@ -1,0 +1,92 @@
+# Hnuhound 数学理论基础（Six-Pillar Formal Foundations）
+
+Hnuhound 的静态代码预处理排序与切片引擎（`hnuhound/math_theory.py`）完全基于 Python 标准库实现（零第三方依赖），将六门基础学科的经典论文算法直接落到了静态代码预处理的六个核心环节：
+
+| 学科 | 经典论文与理论 | 解决的工程痛点 | 代码实现 |
+| :--- | :--- | :--- | :--- |
+| **信息论** | Li & Pan (2016) *Structural Information and Dynamical Complexity of Networks*；Shannon (1948)；Tishby, Pereira & Bialek (1999) *The Information Bottleneck Method* | 跨模块隐式耦合发现、罕见风险原语提权、超长函数压缩时避免丢失上游变量定义 | `delta_2d_structural_entropy`、`compute_structural_entropy_couplings`、`extract_backward_dependency_lines` |
+| **概率论** | Pearl (1988) *Probabilistic Reasoning in Intelligent Systems*；Robbins (1956) / Efron & Morris (1975) *Empirical Bayes* | 简单线性加权导致分数失真、小样本文件（如 3 个函数）兄弟校验比例方差过大 | `noisy_or_probability`、`estimate_empirical_bayes_guard_prior`、`empirical_bayes_guard_inconsistency` |
+| **测度论** | Nemhauser, Wolsey & Fisher (1978) *Monotone Submodular Maximization*；Leskovec et al. (2007) *CELF*；Radon-Nikodym 导数 | Top-K 结果被单个大文件或单一信号淹没、难以量化不同分片单位代码质量的风险集中度 | `celf_submodular_select`、`compute_radon_nikodym_density` |
+| **因果论** | Pearl (2009) *Causality*；Halpern & Pearl (2005) *Actual Causality* | 仅凭“命中危险函数名”导致常量参数/已消毒路径误报过高 | `analyze_intra_procedural_causality`（SCM + 反事实 ACE） |
+| **博弈论** | Shapley (1953) *A Value for n-Person Games*；Tambe (2011) *Security and Game Theory*（Strong Stackelberg Equilibrium） | 节点排序分不可解释、多模块审计配额缺乏最优攻防资源分配依据 | `exact_noisy_or_shapley`（$O(|S|^2)$ 精确解）、`solve_stackelberg_allocation` |
+| **逻辑学** | Hoare (1969) *An Axiomatic Basis for Computer Programming*；Kleene (1952) 三值逻辑 $K_3$；Engler et al. (2001) *Bugs as Deviant Behavior* | 缺乏显式安全前置条件规约，无法区分“已证违背 / 未知待审 / 已有防护” | `evaluate_hoare_k3_logic`（$K_3$ + Horn 子句推理） |
+
+---
+
+## 1. 信息论（Information Theory）
+
+### 1.1 二维结构熵跨分片耦合（Li & Pan, 2016）
+在跨语言（Java `import`、C/C++ `#include`、JS/TS `import/require`、PHP `use/include/require`）依赖图上，对任意相邻分片 $A, B$ 计算合并带来的二维结构熵变化量：
+
+$$\Delta H^{2D}(A, B) = \frac{(V_{AB} - g_{AB})\log_2 V_{AB} - (V_A - g_A)\log_2 V_A - (V_B - g_B)\log_2 V_B - 2 w_{AB} \log_2 V_{\text{total}}}{V_{\text{total}}}$$
+
+当 $\Delta H^{2D}(A, B) < 0$ 时，合并两分片严格降低随机游走编码长度，表明两者存在强结构耦合，工具将其输出在 `coupled_shards` 中以便跨模块组合审查。
+
+### 1.2 信息瓶颈（IB）一跳反向数据依赖切片压缩（Tishby et al., 1999）
+压缩超长方法时，除保留函数签名、控制流与高危汇点行外，提取汇点行引用的变量集合 $Y_{\text{sink}}$，反向保留函数前文对这些变量的赋值/消毒定义行，保留高互信息行 $I(X_{\text{line}}; Y_{\text{sink}})$ 并折叠低信息量日志与注释。
+
+---
+
+## 2. 概率论（Probability Theory）
+
+### 2.1 Noisy-OR 校准风险先验（Pearl, 1988）
+对节点激活的特征集合 $S$（信号、导出暴露、因果连通、逻辑违背），以独立因果致障模型融合为有界概率：
+
+$$P(\text{risk} \mid S) = 1 - \prod_{i \in S} (1 - p_i) \in (0, 1)$$
+
+### 2.2 经验贝叶斯 Beta-Binomial 收缩（Robbins, 1956; Efron & Morris, 1975）
+先用矩估计法从全仓多方法文件中估计全局 Guard 比例先验 $\text{Beta}(\alpha_0, \beta_0)$，再对单个文件（$g_f$ 个有校验、$n_f$ 个方法）计算后验校验率与遗漏惊异度：
+
+$$\hat{p}_{\text{guard}}(f) = \frac{g_f + \alpha_0}{n_f + \alpha_0 + \beta_0}, \qquad I_{\text{EB}} = -\log_2\bigl(\max(0.05, 1 - \hat{p}_{\text{guard}}(f))\bigr)$$
+
+---
+
+## 3. 测度论（Measure Theory）
+
+### 3.1 单调次模最大化与 CELF 加速（Nemhauser-Wolsey-Fisher 1978; Leskovec et al. 2007）
+Top-$K$ 选择建模为凹覆盖测度最大化问题：
+
+$$F(A) = \sum_{v \in A} \frac{w(v)}{1 + 0.35 \cdot c_{\text{file}}(v \mid A)} + \lambda_{\text{shard}}\sum_s \sqrt{\sum_{v \in A \cap s} w(v)} + \lambda_{\text{file}}\sum_f \sqrt{\sum_{v \in A \cap f} w(v)} + \lambda_{\text{sig}}\sum_\sigma \sqrt{\sum_{v \in A, \sigma \in \text{sig}(v)} w(v)}$$
+
+由于 $\sqrt{\cdot}$ 单调递增且凹，$F(A)$ 满足次模性（边际收益递减），通过惰性优先队列（CELF）求解可保证 $(1 - 1/e) \approx 63.2\%$ 的理论近似下界，同时避免单个大文件霸占榜单。
+
+### 3.2 Radon-Nikodym 风险密度比
+以风险测度 $\nu$ 对代码体量测度 $\mu$ 的 Radon-Nikodym 导数 $\rho(s) = \frac{d\nu}{d\mu}(s) = \frac{\nu(s)/\nu(V)}{\mu(s)/\mu(V)}$ 度量每个分片的单位代码风险浓度。
+
+---
+
+## 4. 因果论（Causal Inference）
+
+### 4.1 过程内结构因果模型（SCM）与反事实平均因果效应（Pearl, 2009; Halpern & Pearl, 2005）
+在每个函数内部构建轻量级两跳因果数据流图 $X \text{ (外部输入/参数)} \to G \text{ (校验/消毒中介)} \to Y \text{ (汇点参数)}$，估算反事实效应：
+
+$$\text{ACE}(v) = P(Y = 1 \mid do(X = \text{untrusted}), G_{\text{obs}}) - P(Y = 1 \mid do(X = \text{const}), G_{\text{obs}})$$
+
+- 若汇点参数全部为静态常量（`constant_sink_only = true`），大幅衰减得分；
+- 若中介校验 $G$ 阻断了 $X \to Y$ 路径（`mediator_blocked = true`），抑制误报；
+- 若外部输入无阻断流入汇点，显著提权。
+
+---
+
+## 5. 博弈论（Game Theory）
+
+### 5.1 Noisy-OR 合作博弈的 $O(|S|^2)$ 精确 Shapley 值归因（Shapley, 1953）
+令 $q_j = 1 - p_j$，对特征联盟 $v(T) = 1 - \prod_{j \in T} q_j$，特征 $i$ 的边际贡献为 $p_i \prod_{j \in T} q_j$，因此其**精确闭式 Shapley 值**为：
+
+$$\phi_i(v) = p_i \sum_{k=0}^{m-1} \frac{k!(m-1-k)!}{m!}\, e_k(\{q_j : j \neq i\})$$
+
+其中 $e_k$ 为 $k$ 阶初等对称多项式，通过动态规划与多项式除法在 $O(m^2)$ 内精确求出，并严格满足效率公理 $\sum_{i \in S} \phi_i(v) = v(S)$。
+
+### 5.2 Stackelberg 安全博弈均衡审计预算分配（Tambe, 2011; Conitzer & Sandholm, 2006）
+将各分片建模为防御者-攻击者 Stackelberg 安全博弈的目标集：防御者选择审查覆盖率 $x_t \in [0, 1]$（$\sum_t x_t \le B$），最小化攻击者的最大期望收益：
+
+$$\min_{x} \max_{t \in \mathcal{T}} \bigl[(1 - x_t) R_a(t) - x_t C_a(t)\bigr]$$
+
+通过精确注水二分（Water-Filling）求出强 Stackelberg 均衡解 $x_t^*$，输出每个分片的推荐审查配额（`recommended_slots`）。
+
+---
+
+## 6. 逻辑学（Formal Logic）
+
+### 6.1 Hoare 安全前置条件与 Kleene 三值逻辑 $K_3$（Hoare, 1969; Kleene, 1952）
+为每类高风险信号绑定显式 Hoare 前置条件义务 $\{P_{\text{safe}}\}\;\text{sink}\;\{Q\}$（如路径操作要求规范化与前缀约束、SQL 要求参数化绑定、IPC 要求调用者鉴权），在 Kleene 三值逻辑 $K_3 = \{\text{VIOLATED}, \text{UNPROVEN}, \text{SATISFIED}\}$ 下求合取真值（`VIOLATED` 支配 `UNPROVEN` 支配 `SATISFIED`），并触发 Horn 子句推导规则输出可审计的逻辑判定结论。

@@ -1,7 +1,7 @@
-"""Information-theoretic ranking, multi-language sharding, and IB slice compression.
+"""Six-pillar ranking, multi-language sharding, and IB slice compression.
 
-Extracted and generalized from ArkHound's `info_theory.py` and `repo_sharding.py`
-for zero-dependency Java/Kotlin, C/C++, JS/TS, and PHP preprocessing.
+Integrates Information Theory, Probability Theory, Measure Theory,
+Causal Inference, Game Theory, and Formal Logic from `math_theory.py`.
 """
 
 from __future__ import annotations
@@ -11,7 +11,23 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+from .math_theory import (
+    SIGNAL_PROBS,
+    analyze_intra_procedural_causality,
+    celf_submodular_select,
+    code_structural_entropy,
+    compute_radon_nikodym_density,
+    compute_structural_entropy_couplings,
+    empirical_bayes_guard_inconsistency,
+    estimate_empirical_bayes_guard_prior,
+    evaluate_hoare_k3_logic,
+    exact_noisy_or_shapley,
+    extract_backward_dependency_lines,
+    noisy_or_probability,
+    solve_stackelberg_allocation,
+)
 from .models import SurfaceNode
 
 BUILD_MARKERS: frozenset[str] = frozenset(
@@ -87,12 +103,26 @@ _LOW_MI_LOG_RE = re.compile(
 
 @dataclass(slots=True)
 class ModuleShard:
-    """Zero-copy logical shard grouped by build-unit or package/directory hierarchy."""
+    """Zero-copy logical shard enriched with 2D entropy coupling, Radon-Nikodym density & Stackelberg budget."""
 
     shard_id: str
     files: list[str] = field(default_factory=list)
     node_count: int = 0
     has_build_file: bool = False
+    radon_nikodym_density: float = 1.0
+    coupled_shards: list[dict[str, Any]] = field(default_factory=list)
+    stackelberg: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "shard_id": self.shard_id,
+            "file_count": len(self.files),
+            "node_count": self.node_count,
+            "has_build_file": self.has_build_file,
+            "radon_nikodym_density": self.radon_nikodym_density,
+            "coupled_shards": self.coupled_shards,
+            "stackelberg": self.stackelberg,
+        }
 
 
 def _has_build_marker(dir_path: Path, cache: dict[Path, bool]) -> bool:
@@ -220,23 +250,6 @@ def compute_node_surprisal_bonuses(
     return out
 
 
-def compute_guard_inconsistency_surprisal(
-    *,
-    guarded_siblings: int,
-    total_siblings: int,
-    max_bonus: float = 14.0,
-) -> tuple[float, float]:
-    """Conditional surprisal when a node omits guards present in >= 60% of sibling functions."""
-    if guarded_siblings < 2 or total_siblings < 3:
-        return 0.0, 0.0
-    p_guard = guarded_siblings / float(total_siblings)
-    if p_guard < 0.60:
-        return 0.0, 0.0
-    bits = -math.log2(max(0.05, 1.0 - p_guard + 0.05))
-    bonus = round(min(max_bonus, 5.0 * bits), 2)
-    return bonus, round(bits, 3)
-
-
 def _high_mi_pattern_for_language(language: str) -> re.Pattern[str]:
     if language == "java":
         return _HIGH_MI_JAVA_RE
@@ -254,7 +267,7 @@ def compress_code_slice(
     language: str = "java",
     max_lines: int = 80,
 ) -> str:
-    """Compress a long Java, C/C++, JS/TS, or PHP function slice while preserving exact 1-based line numbers."""
+    """Information-Bottleneck slice compression preserving 1-hop backward variable dependencies."""
     raw_lines = code.splitlines()
     if len(raw_lines) <= max_lines:
         return "\n".join(f"{start_line + i:>5}: {line}" for i, line in enumerate(raw_lines))
@@ -266,15 +279,22 @@ def compress_code_slice(
     for i in range(max(0, len(raw_lines) - 4), len(raw_lines)):
         keep[i] = True
 
+    high_mi_indices: set[int] = set()
     for i, line in enumerate(raw_lines):
         if _LOW_MI_LOG_RE.match(line):
             continue
         if high_mi_re.search(line):
+            high_mi_indices.add(i)
             keep[i] = True
             if i > 0:
                 keep[i - 1] = True
             if i + 1 < len(raw_lines):
                 keep[i + 1] = True
+
+    # Tishby IB 1-hop backward data-dependency preservation: keep assignments feeding sink variables
+    for dep_idx in extract_backward_dependency_lines(raw_lines, high_mi_indices):
+        if not _LOW_MI_LOG_RE.match(raw_lines[dep_idx]):
+            keep[dep_idx] = True
 
     out: list[str] = []
     skipped = 0
@@ -296,15 +316,27 @@ def compress_code_slice(
     return "\n".join(out)
 
 
+def _is_exposed_entry(node: SurfaceNode) -> bool:
+    ctx = node.context or {}
+    if ctx.get("exported") or ctx.get("route") or ctx.get("top_level_script"):
+        return True
+    return bool(
+        set(node.signals)
+        & {"http_route_entry", "superglobal_input", "exported_entry_lifecycle", "ipc_deserialization", "jni_bridge"}
+    )
+
+
 def rank_and_enrich_nodes(
     source_root: Path,
     nodes: list[SurfaceNode],
     rel_files: list[str],
     *,
+    top_k: int = 200,
     compress_snippets: bool = True,
     max_snippet_lines: int = 80,
-) -> tuple[list[SurfaceNode], dict[str, ModuleShard]]:
-    """Assign shards, apply Shannon & guard-inconsistency surprisal, and sort nodes."""
+    use_submodular_selection: bool = True,
+) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
+    """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
     shards = partition_repo_shards(source_root, rel_files)
     for n in nodes:
         sid = assign_shard_id(n.file_path, shards)
@@ -312,7 +344,61 @@ def rank_and_enrich_nodes(
         if sid in shards:
             shards[sid].node_count += 1
 
-    # 1. Repo-adaptive Shannon Surprisal over signal families
+    # 1. Information Theory: 2D Structural Entropy cross-shard coupling (Li & Pan 2016)
+    shard_file_map = {sid: sh.files for sid, sh in shards.items()}
+    couplings = compute_structural_entropy_couplings(source_root, shard_file_map)
+    for sid, edges in couplings.items():
+        if sid in shards:
+            shards[sid].coupled_shards = [e.to_dict() for e in edges]
+
+    # 2. Per-node Causal Inference (Pearl SCM), Formal Logic (Hoare + Kleene K3),
+    #    Probability Theory (Noisy-OR), Game Theory (exact Shapley), & Token Entropy
+    for n in nodes:
+        raw_code = n.snippet
+        exposed = _is_exposed_entry(n)
+        n.structural_entropy = code_structural_entropy(raw_code)
+
+        causal = analyze_intra_procedural_causality(raw_code, has_external_entry=exposed)
+        n.causal_analysis = causal.to_dict()
+
+        logic = evaluate_hoare_k3_logic(raw_code, n.signals, causal, is_exposed_entry=exposed)
+        n.logic_verdict = logic.to_dict()
+
+        # Construct Noisy-OR coalition features for calibrated prior & exact Shapley attribution
+        feat_probs: dict[str, float] = {}
+        for sig in n.signals:
+            feat_probs[sig] = SIGNAL_PROBS.get(sig, 0.30)
+        if n.context.get("exported"):
+            feat_probs["manifest_exported"] = 0.45 if not n.context.get("permission") else 0.22
+        if n.context.get("deeplinks"):
+            feat_probs["manifest_deeplink"] = 0.35
+        if n.context.get("route"):
+            feat_probs["http_route_handler"] = 0.30
+        if causal.causal_path_linked and not causal.mediator_blocked:
+            feat_probs["causal_unblocked_flow"] = 0.38
+        if logic.status == "VIOLATED":
+            feat_probs["hoare_k3_violated"] = 0.55
+
+        p_prior = noisy_or_probability(feat_probs)
+        # Apply counterfactual causal attenuation when mediator blocks or sink uses constants only
+        if causal.constant_sink_only:
+            p_prior = round(max(0.05, p_prior * 0.45), 6)
+        elif causal.mediator_blocked and logic.status == "SATISFIED":
+            p_prior = round(max(0.08, p_prior * 0.65), 6)
+
+        n.prior_probability = p_prior
+        n.shapley_attribution = exact_noisy_or_shapley(feat_probs)
+
+        # Combine calibrated probabilistic score + causal ACE + Hoare K3 logic status
+        k3_delta = 14.0 if logic.status == "VIOLATED" else (-8.0 if logic.status == "SATISFIED" else 0.0)
+        causal_delta = round(causal.ace * 25.0, 2)
+        entropy_bonus = round(min(4.0, n.structural_entropy * 1.5), 2)
+        n.priority_score = round(
+            max(1.0, p_prior * 70.0 + 0.30 * n.priority_score + k3_delta + causal_delta + entropy_bonus),
+            2,
+        )
+
+    # 3. Information Theory: Repo-adaptive Shannon Surprisal
     sig_map = {n.node_id: n.signals for n in nodes}
     surprisals = compute_node_surprisal_bonuses(sig_map)
     for n in nodes:
@@ -321,17 +407,25 @@ def rank_and_enrich_nodes(
             n.priority_score = round(n.priority_score + pts, 2)
             n.surprisal_bits = bits
 
-    # 2. Cross-sibling guard-inconsistency surprisal within the same file
+    # 4. Probability Theory: Empirical Bayes Beta-Binomial shrinkage for sibling guard anomalies
     by_file: dict[str, list[SurfaceNode]] = {}
     for n in nodes:
         by_file.setdefault(n.file_path, []).append(n)
+    file_guard_stats = [
+        (sum(1 for x in grp if x.has_guard_check), len(grp))
+        for grp in by_file.values()
+        if len(grp) >= 2
+    ]
+    alpha0, beta0 = estimate_empirical_bayes_guard_prior(file_guard_stats)
     for grp in by_file.values():
         if len(grp) < 3:
             continue
-        guarded = [n for n in grp if n.has_guard_check]
-        bonus, bits = compute_guard_inconsistency_surprisal(
-            guarded_siblings=len(guarded),
+        guarded = sum(1 for x in grp if x.has_guard_check)
+        bonus, bits, p_post = empirical_bayes_guard_inconsistency(
+            guarded_siblings=guarded,
             total_siblings=len(grp),
+            alpha0=alpha0,
+            beta0=beta0,
         )
         if bonus <= 0.0:
             continue
@@ -339,8 +433,38 @@ def rank_and_enrich_nodes(
             if not n.has_guard_check:
                 n.priority_score = round(n.priority_score + bonus, 2)
                 n.guard_inconsistency_bits = bits
+                n.context["eb_sibling_guard_posterior"] = p_post
 
-    # 3. Format/compress snippets with exact line numbers
+    # 5. Measure Theory (Radon-Nikodym density) & Game Theory (Strong Stackelberg Equilibrium)
+    shard_risk_mass: dict[str, float] = {sid: 0.0 for sid in shards}
+    shard_code_mass: dict[str, float] = {sid: float(max(1, len(sh.files))) for sid, sh in shards.items()}
+    shard_guarded_counts: Counter[str] = Counter()
+    for n in nodes:
+        shard_risk_mass[n.shard_id] = shard_risk_mass.get(n.shard_id, 0.0) + n.priority_score
+        if n.has_guard_check:
+            shard_guarded_counts[n.shard_id] += 1
+
+    rn_densities = compute_radon_nikodym_density(shard_risk_mass, shard_code_mass)
+    shard_payoffs: dict[str, tuple[float, float]] = {}
+    for sid, sh in shards.items():
+        sh.radon_nikodym_density = rn_densities.get(sid, 1.0)
+        r_a = max(1.0, shard_risk_mass.get(sid, 0.0) / max(1.0, math.sqrt(len(sh.files))))
+        guard_ratio = shard_guarded_counts[sid] / float(max(1, sh.node_count))
+        c_a = round(5.0 + 25.0 * guard_ratio, 3)
+        shard_payoffs[sid] = (r_a, c_a)
+
+    effective_slots = top_k if top_k > 0 else max(1, len(nodes))
+    stackelberg_budget = max(1.0, len(shards) * 0.45)
+    stackelberg_allocs = solve_stackelberg_allocation(
+        shard_payoffs,
+        total_budget=stackelberg_budget,
+        total_slots=effective_slots,
+    )
+    for sid, alloc in stackelberg_allocs.items():
+        if sid in shards:
+            shards[sid].stackelberg = alloc.to_dict()
+
+    # 6. Information Bottleneck: Format/compress snippets with 1-hop backward dependency preservation
     for n in nodes:
         if compress_snippets:
             n.snippet = compress_code_slice(
@@ -355,14 +479,19 @@ def rank_and_enrich_nodes(
                 for i, line in enumerate(n.snippet.splitlines())
             )
 
-    # 4. Sort with per-file cooldown so one huge file does not starve other modules
+    # 7. Measure Theory: Monotone Submodular Maximization (CELF) for diverse top-K ordering
     nodes.sort(key=lambda x: (-x.priority_score, x.file_path, x.start_line))
-    file_seen: Counter[str] = Counter()
-    cooled: list[tuple[float, SurfaceNode]] = []
-    for n in nodes:
-        seen = file_seen[n.file_path]
-        effective = round(n.priority_score - min(18.0, seen * 3.0), 2)
-        file_seen[n.file_path] += 1
-        cooled.append((effective, n))
-    cooled.sort(key=lambda pair: (-pair[0], pair[1].file_path, pair[1].start_line))
-    return [n for _, n in cooled], shards
+    if use_submodular_selection and len(nodes) > 1:
+        ordered = celf_submodular_select(nodes, k=top_k if top_k > 0 else len(nodes))
+    else:
+        ordered = nodes[:top_k] if top_k > 0 else nodes
+
+    k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)
+    theory_meta = {
+        "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
+        "logic_k3_distribution": dict(k3_counts),
+        "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
+        "selection_algorithm": "celf_monotone_submodular" if use_submodular_selection else "linear_sort",
+        "stackelberg_total_budget": round(stackelberg_budget, 3),
+    }
+    return ordered, shards, theory_meta

@@ -22,10 +22,15 @@ class SurfaceNode:
     signals: list[str] = field(default_factory=list)
     has_guard_check: bool = False
     priority_score: float = 0.0
+    prior_probability: float = 0.0
     surprisal_bits: float = 0.0
     guard_inconsistency_bits: float = 0.0
+    structural_entropy: float = 0.0
     shard_id: str = "."
     context: dict[str, Any] = field(default_factory=dict)
+    causal_analysis: dict[str, Any] = field(default_factory=dict)
+    logic_verdict: dict[str, Any] = field(default_factory=dict)
+    shapley_attribution: dict[str, float] = field(default_factory=dict)
     snippet: str = ""
 
     @property
@@ -55,10 +60,15 @@ class SurfaceNode:
             "signals": self.signals,
             "has_guard_check": self.has_guard_check,
             "priority_score": self.priority_score,
+            "prior_probability": self.prior_probability,
             "surprisal_bits": self.surprisal_bits,
             "guard_inconsistency_bits": self.guard_inconsistency_bits,
+            "structural_entropy": self.structural_entropy,
             "shard_id": self.shard_id,
             "context": self.context,
+            "causal_analysis": self.causal_analysis,
+            "logic_verdict": self.logic_verdict,
+            "shapley_attribution": self.shapley_attribution,
         }
         if include_snippet:
             out["snippet"] = self.snippet

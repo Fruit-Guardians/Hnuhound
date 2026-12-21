@@ -35,8 +35,9 @@ def run_preprocess(
     top_k: int = 200,
     compress_snippets: bool = True,
     max_snippet_lines: int = 80,
+    use_submodular_selection: bool = True,
 ) -> dict[str, Any]:
-    """Run the zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline."""
+    """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline."""
     t0 = time.perf_counter()
     repo_index = index_sources(
         source_root,
@@ -77,23 +78,25 @@ def run_preprocess(
         rel_files.append(_rel(fpath))
         all_nodes.extend(parse_php_file(fpath, repo_index.source_root))
 
-    ranked_nodes, shards = rank_and_enrich_nodes(
+    total_before_selection = len(all_nodes)
+    ranked_nodes, shards, theory_meta = rank_and_enrich_nodes(
         repo_index.source_root,
         all_nodes,
         rel_files,
+        top_k=top_k,
         compress_snippets=compress_snippets,
         max_snippet_lines=max_snippet_lines,
+        use_submodular_selection=use_submodular_selection,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     signal_counts: Counter[str] = Counter()
     lang_counts: Counter[str] = Counter()
-    for n in ranked_nodes:
+    for n in all_nodes:
         lang_counts[n.language] += 1
         for s in n.signals:
             signal_counts[s] += 1
 
-    top_nodes = ranked_nodes[:top_k] if top_k > 0 else ranked_nodes
     return {
         "stats": {
             "source_root": str(repo_index.source_root),
@@ -109,30 +112,31 @@ def run_preprocess(
             "skipped_third_party_dirs": repo_index.skipped_third_party_dirs,
             "skipped_minified_files": repo_index.skipped_minified_files,
             "shards_count": len(shards),
-            "total_nodes": len(ranked_nodes),
-            "exported_nodes": len(top_nodes),
+            "total_nodes": total_before_selection,
+            "exported_nodes": len(ranked_nodes),
             "nodes_by_language": dict(lang_counts.most_common()),
             "elapsed_ms": elapsed_ms,
             "signal_counts": dict(signal_counts.most_common()),
         },
+        "theory": theory_meta,
         "manifest": manifest.to_dict(),
         "shards": [
-            {
-                "shard_id": sh.shard_id,
-                "file_count": len(sh.files),
-                "node_count": sh.node_count,
-                "has_build_file": sh.has_build_file,
-            }
-            for sh in sorted(shards.values(), key=lambda x: (-x.node_count, x.shard_id))
+            sh.to_dict()
+            for sh in sorted(
+                shards.values(),
+                key=lambda x: (-x.stackelberg.get("defense_coverage", 0.0), -x.node_count, x.shard_id),
+            )
         ],
-        "nodes": top_nodes,
+        "nodes": ranked_nodes,
     }
 
 
 def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 40) -> str:
-    """Render a compact Markdown index of shards, manifest entries, and top nodes."""
+    """Render a compact Markdown index of shards, theory diagnostics, and top nodes."""
     st = result["stats"]
+    th = result.get("theory", {})
     mf = result["manifest"]
+    shards = result["shards"]
     nodes: list[SurfaceNode] = result["nodes"]
 
     lines: list[str] = [
@@ -150,9 +154,11 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             f"minified JS: `{st['skipped_minified_files']}`)"
         ),
         f"- **Manifest**: `{st['manifest_path'] or 'None'}`",
-        f"- **Shards**: `{st['shards_count']}`",
-        f"- **Total tagged functions/methods**: `{st['total_nodes']}` (exported top-K: `{st['exported_nodes']}`)",
+        f"- **Shards**: `{st['shards_count']}` (2D structural-entropy coupled pairs: `{th.get('coupled_shard_pairs', 0)}`)",
+        f"- **Total tagged functions/methods**: `{st['total_nodes']}` (exported top-K: `{st['exported_nodes']}`, selection: `{th.get('selection_algorithm', 'celf')}`)",
         f"- **Nodes by language**: `{st['nodes_by_language']}`",
+        f"- **Kleene K3 logic distribution**: `{th.get('logic_k3_distribution', {})}`",
+        f"- **Empirical Bayes guard prior**: `{th.get('empirical_bayes_guard_prior', {})}`",
         f"- **Elapsed**: `{st['elapsed_ms']} ms`",
         "",
     ]
@@ -168,6 +174,20 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             ]
         )
 
+    if shards:
+        lines.append("## Shard Hotspots (Radon-Nikodym Density & Stackelberg Equilibrium)")
+        lines.append("| Shard | Files | Nodes | dν/dμ | Stackelberg x* | Rec. Slots | Coupled Shards |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
+        for sh in shards[:20]:
+            stk = sh.get("stackelberg") or {}
+            coupled = ", ".join(c["partner_shard"] for c in sh.get("coupled_shards", [])) or "-"
+            lines.append(
+                f"| `{sh['shard_id']}` | {sh['file_count']} | {sh['node_count']} | "
+                f"{sh.get('radon_nikodym_density', 1.0):.2f} | "
+                f"{stk.get('defense_coverage', 0.0):.3f} | {stk.get('recommended_slots', 0)} | {coupled} |"
+            )
+        lines.append("")
+
     if st["signal_counts"]:
         lines.append("## Signal Distribution")
         lines.append("| Signal | Count |")
@@ -177,13 +197,18 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         lines.append("")
 
     lines.append(f"## Top Ranked Nodes (showing up to {max_preview_nodes})")
-    lines.append("| # | Lang | Score | File:Lines | Symbol | Signals | Guard |")
-    lines.append("| ---: | :---: | ---: | --- | --- | --- | :---: |")
+    lines.append("| # | Lang | Score | P(prior) | K3 Logic | Causal ACE | File:Lines | Symbol | Top Shapley Driver |")
+    lines.append("| ---: | :---: | ---: | ---: | :---: | ---: | --- | --- | --- |")
     for idx, n in enumerate(nodes[:max_preview_nodes], start=1):
-        sigs = ", ".join(f"`{s}`" for s in n.signals)
-        guard = "Y" if n.has_guard_check else "N"
+        k3 = n.logic_verdict.get("status", "UNPROVEN")
+        ace = n.causal_analysis.get("ace", 0.0)
+        top_driver = "-"
+        if n.shapley_attribution:
+            k_best, v_best = max(n.shapley_attribution.items(), key=lambda kv: kv[1])
+            top_driver = f"`{k_best}` ({v_best:.2f})"
         lines.append(
-            f"| {idx} | `{n.language}` | {n.priority_score:.1f} | `{n.file_path}:{n.start_line}-{n.end_line}` | `{n.symbol}` | {sigs} | {guard} |"
+            f"| {idx} | `{n.language}` | {n.priority_score:.1f} | {n.prior_probability:.2f} | "
+            f"`{k3}` | {ace:+.2f} | `{n.file_path}:{n.start_line}-{n.end_line}` | `{n.symbol}` | {top_driver} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -193,6 +218,7 @@ def write_outputs(result: dict[str, Any], out_dir: Path, *, include_snippets: bo
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_payload = {
         "stats": result["stats"],
+        "theory": result["theory"],
         "manifest": result["manifest"],
         "shards": result["shards"],
     }
@@ -220,7 +246,7 @@ def _split_csv(val: str | None) -> list[str]:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hnuhound",
-        description="Hnuhound: Standalone Java/Android, C/C++, JS/TS & PHP zero-token static code preprocessor.",
+        description="Hnuhound: Six-pillar mathematically grounded Java/Android, C/C++, JS/TS & PHP static preprocessor.",
     )
     p.add_argument("--sources", required=True, type=Path, help="Path to source root directory")
     p.add_argument(
@@ -249,6 +275,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-minified", action="store_true", help="Include minified/bundled JS files (*.min.js)")
     p.add_argument("--max-files", type=int, default=None, help="Optional cap on scanned files")
     p.add_argument("--top-k", type=int, default=200, help="Max ranked nodes to export (0 = all)")
+    p.add_argument(
+        "--no-submodular",
+        action="store_true",
+        help="Use plain score sorting instead of CELF monotone submodular top-K selection",
+    )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
@@ -276,17 +307,18 @@ def main(argv: list[str] | None = None) -> int:
         top_k=args.top_k,
         compress_snippets=not args.no_compress,
         max_snippet_lines=args.max_snippet_lines,
+        use_submodular_selection=not args.no_submodular,
     )
     write_outputs(res, args.out_dir, include_snippets=not args.no_snippets)
 
     st = res["stats"]
+    th = res["theory"]
     print(
         f"[OK] Scanned Java={st['java_files_scanned']}, C={st['c_files_scanned']}, "
         f"C++={st['cpp_files_scanned']}, Headers={st['header_files_scanned']}, "
         f"JS/TS={st['js_ts_files_scanned']}, PHP={st['php_files_scanned']} "
-        f"in {st['elapsed_ms']} ms (skipped {st['skipped_third_party_dirs']} third-party dirs, "
-        f"{st['skipped_minified_files']} minified JS) -> "
-        f"{st['total_nodes']} nodes ({st['exported_nodes']} exported) across {st['shards_count']} shards."
+        f"in {st['elapsed_ms']} ms -> {st['total_nodes']} nodes ({st['exported_nodes']} exported, "
+        f"K3={th['logic_k3_distribution']}) across {st['shards_count']} shards."
     )
     print(f"[OK] Wrote summary.json, nodes.json, and report.md to {args.out_dir.resolve()}")
     return 0

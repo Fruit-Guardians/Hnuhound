@@ -1,29 +1,41 @@
 # Hnuhound
 
-**零第三方依赖的多语言静态代码预处理工具（支持 Java/Android、C/C++、JS/TS 与 PHP）**
+**零第三方依赖、六学科数学理论驱动的多语言静态代码预处理工具（Java/Android、C/C++、JS/TS、PHP）**
 
-从 ArkHound 的零 Token 静态测绘层抽离并重构，适用于大规模 Java/Android、C/C++、JavaScript/TypeScript 及 PHP 源码仓库的快速索引、函数/方法级切窗、信息熵排序与紧凑上下文导出。
+从 ArkHound 的零 Token 静态测绘层抽离并深度重构，将**信息论、概率论、测度论、因果论、博弈论与形式逻辑**的经典论文算法融入零依赖预处理流水线，适用于大规模代码仓的高速索引、函数/方法级切窗、可解释优先级排序、均衡预算分配与紧凑上下文导出。
 
-## 核心能力
+详细公式与论文出处见 [docs/THEORY.md](docs/THEORY.md)。
 
-- **多语言高速遍历（`hnuhound/fs_walk.py`）**
-  - 原地目录剪枝扫描 `.java`/`.kt`、`.c`/`.cc`/`.cpp`/`.cxx`/`.h`/`.hpp`/`.hh`、`.js`/`.mjs`/`.cjs`/`.jsx`/`.ts`/`.tsx`/`.ets` 以及 `.php`/`.phtml`/`.inc`。
-  - 默认过滤常见第三方 SDK 包（`androidx`、`com/google`、`kotlin`、`okhttp3` 等）、`node_modules`、`vendor`、`dist` 与压缩混淆产物（`*.min.js`、`*.bundle.js`、`*.d.ts`），支持 `--include-packages` 白名单收敛与逗号组合的 `--languages`。
-- **Android Manifest 暴露面关联（`hnuhound/manifest_parser.py`）**
-  - 自动探测 `AndroidManifest.xml`，解析 `debuggable`/`allowBackup`/`usesCleartextTraffic`、显式/隐式导出组件、权限与 DeepLink，并映射到对应 Java 类。
-- **四语种函数/方法/路由级切窗与打标**
-  - **Java（`hnuhound/java_parser.py`）**：WebView/JSBridge、Intent/DeepLink 输入、File/Zip 路径处理、SQL/ContentProvider、反序列化与反射、TLS/加密配置、动态广播/IPC。
-  - **C/C++（`hnuhound/cpp_parser.py`）**：不安全内存拷贝、内存分配生命周期、IPC/Parcel 反序列化、驱动/内核 I/O、JNI 桥接、命令执行、并发锁同步、文件 TOCTOU、JSON 未校验访问与裸指针转换。
-  - **JS/TS（`hnuhound/js_parser.py`）**：支持函数声明、箭头函数、类/对象方法、Express/Koa/Fastify 路由处理函数及顶层脚本兜底（自动跳过引号与模板字符串内花括号）；覆盖动态代码执行、命令执行、DOM XSS、SSRF、文件/路径 I/O、SQL/NoSQL、原型链/反序列化、JWT/TLS 配置与 postMessage/WebView。
-  - **PHP（`hnuhound/php_parser.py`）**：支持 OOP 类方法、魔术方法（`__wakeup`/`__destruct`）以及传统过程式顶层脚本（`<top-level>` 兜底）；覆盖命令执行、动态求值、反序列化/Phar、动态文件包含、文件读写/上传、SQL 查询、SSRF/XXE、超全局变量输出与认证/加密配置。
-- **信息论排序与 IB 切片压缩（`hnuhound/ranking.py`）**
-  - 按构建文件（`CMakeLists.txt`/`BUILD.gn`/`Makefile`/`build.gradle`/`package.json`/`composer.json`）或包层级执行零拷贝虚拟分片。
-  - 应用 **Shannon Surprisal** 罕见信号提权、**同文件兄弟函数 Guard 缺失惊异度**加权与单文件冷却。
-  - 内置保留精确行号的 IB 风格代码切片压缩，折叠冗长日志和注释，方便下游人工审查或接入模型分析。
+## 六大数学支柱与核心能力
+
+1. **信息论（Information Theory）**：
+   - **Li & Pan (2016) 二维结构熵（$\Delta H^{2D}$）**：构建跨 Java/C++/JS/PHP 的 import/include 依赖图，自动识别 $\Delta H^{2D} < 0$ 的强耦合分片对。
+   - **Tishby 信息瓶颈（IB）切片压缩**：保留精确行号与汇点变量的 **1-hop 反向数据依赖赋值行**，折叠低信息量日志与注释。
+   - **Shannon Surprisal & Token 结构熵**：对全仓罕见风险原语自动提权。
+2. **概率论（Probability Theory）**：
+   - **Pearl (1988) Noisy-OR 融合**：输出校准风险先验 $P(\text{risk}\mid S) \in (0,1)$。
+   - **Robbins / Efron-Morris 经验贝叶斯 Beta-Binomial 收缩**：先估计全仓 Guard 先验 $\text{Beta}(\alpha_0,\beta_0)$，平滑小样本波动并精准捕捉兄弟函数校验遗漏。
+3. **测度论（Measure Theory）**：
+   - **Nemhauser-Wolsey-Fisher (1978) 单调次模最大化 + CELF (Leskovec et al., 2007)**：以 $(1-1/e)$ 近似保证选取兼顾高风险密度、跨分片与多信号覆盖的 Top-K 节点。
+   - **Radon-Nikodym 风险密度比（$d\nu/d\mu$）**：识别单位代码体量风险浓度最高的热点分片。
+4. **因果论（Causal Inference）**：
+   - **Pearl SCM & Halpern-Pearl 反事实 ACE**：轻量级过程内两跳数据流追踪（Source → Sanitizer/Guard → Sink），自动衰减常量汇点与已被中介阻断路径的误报。
+5. **博弈论（Game Theory）**：
+   - **Shapley (1953) $O(|S|^2)$ 精确闭式归因**：基于初等对称多项式 DP 精确计算每个节点各风险特征的 Shapley 贡献值（严格满足 $\sum \phi_i = v(S)$）。
+   - **Tambe (2011) Strong Stackelberg Security Game**：通过精确注水二分求解各分片的最优攻防均衡覆盖率 $x_t^*$ 与推荐审查配额。
+6. **逻辑学（Formal Logic）**：
+   - **Hoare 前置条件 + Kleene 三值逻辑 $K_3$（`VIOLATED` / `UNPROVEN` / `SATISFIED`）+ Horn 子句推理**：显式检出违背安全前置条件的反模式，并区分已防护与待核验节点。
+
+## 支持语言与过滤特性
+
+- **Java / Kotlin & Android**：支持自动关联 `AndroidManifest.xml` 导出组件与 DeepLink，默认排除常见第三方 SDK 包（`androidx`、`com/google`、`okhttp3` 等）。
+- **C / C++**：支持 K&R/Allman/模板类方法切窗、IPC/Parcel、内存/并发、驱动 I/O 与 JNI 桥接。
+- **JavaScript / TypeScript / ArkTS**：支持函数声明、箭头函数、类方法、Express/Koa/Fastify 路由处理器及顶层脚本兜底，默认跳过 `node_modules`、`dist` 与 `*.min.js`/`*.bundle.js`。
+- **PHP**：同时支持 OOP 类/魔术方法与过程式顶层脚本（`<top-level>`），默认跳过 `vendor`。
 
 ## 快速开始
 
-纯 Python 标准库（Python 3.10+），无需安装第三方包：
+纯 Python 标准库（Python 3.10+），无需安装第三方依赖：
 
 ```bash
 # 全语言混合扫描（Java + C/C++ + JS/TS + PHP）
@@ -48,10 +60,10 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 
 ## 输出产物
 
-运行后会在 `--out-dir` 生成三个文件：
-- `summary.json`：扫描统计、分语言计数、AndroidManifest 摘要与分片分布。
-- `nodes.json`：排序后的结构化函数/方法节点列表（含文件路径、精确起止行号、风险特征标签、分片 ID 与可选压缩代码切片）。
-- `report.md`：便于直接阅读的 Markdown 汇总索引。
+运行后在 `--out-dir` 生成：
+- `summary.json`：扫描统计、经验贝叶斯先验、$K_3$ 分布、分片 Radon-Nikodym 密度、2D 结构熵耦合边与 Stackelberg 均衡预算分配。
+- `nodes.json`：经 CELF 次模优选后的节点列表，每个节点均含 `prior_probability`、`causal_analysis`、`logic_verdict`、`shapley_attribution`、`structural_entropy` 与带 1-hop 反向数据依赖的压缩代码切片。
+- `report.md`：包含分片博弈配额表与 Top 节点可解释归因表的 Markdown 汇总报告。
 
 ## 运行测试
 

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hnuhound"
-version = "0.3.0"
-description = "Standalone zero-dependency Java/Android, C/C++, JS/TS & PHP static code preprocessor extracted from ArkHound"
+version = "0.4.0"
+description = "Mathematically grounded zero-dependency Java/Android, C/C++, JS/TS & PHP static code preprocessor"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
