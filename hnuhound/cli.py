@@ -321,6 +321,15 @@ def render_markdown_report(
             f"stale_withdrawn=`{(th.get('internal_fixed_point') or {}).get('stale_risk_withdrawn', 0)}`"
         ),
         (
+            f"- **AST Symbol & Type Resolution**: engine=`{(th.get('symbol_table') or {}).get('engine', 'structural-fallback')}` | "
+            f"classes=`{(th.get('symbol_table') or {}).get('classes_indexed', 0)}` | "
+            f"bases_with_subclasses=`{(th.get('symbol_table') or {}).get('interfaces_or_bases_with_subclasses', 0)}` | "
+            f"fields=`{(th.get('symbol_table') or {}).get('typed_fields_indexed', 0)}` | "
+            f"methods=`{(th.get('symbol_table') or {}).get('methods_indexed', 0)}` | "
+            f"typed_edges=`{(th.get('call_graph') or {}).get('typed_edges_resolved', 0)}` "
+            f"(iface_dispatches=`{(th.get('call_graph') or {}).get('interface_dispatches_resolved', 0)}`)"
+        ),
+        (
             f"- **Mini-CEGAR & Security Metadata**: cegar_rounds=`{(th.get('mini_cegar') or {}).get('rounds_executed', 0)}` "
             f"(probed=`{(th.get('mini_cegar') or {}).get('total_probed', 0)}`, new_obs=`{(th.get('mini_cegar') or {}).get('total_new_observations', 0)}`, "
             f"channels=`{(th.get('mini_cegar') or {}).get('by_channel', {})}`) | "

@@ -417,6 +417,7 @@ def _build_repo_symbol_and_callsite_index(
     *,
     index_validators: bool = True,
     max_files_scan: int = 12000,
+    file_texts: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
     """Single-pass repo-wide index of cross-file call sites AND custom validator bodies.
 
@@ -452,14 +453,18 @@ def _build_repo_symbol_and_callsite_index(
     )
 
     root = source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()
+    cached = file_texts or {}
     for rel in rel_files[:max_files_scan]:
-        fpath = root / rel
-        try:
-            if not fpath.is_file() or fpath.stat().st_size > 512_000:
+        if rel in cached:
+            text = cached[rel]
+        else:
+            fpath = root / rel
+            try:
+                if not fpath.is_file() or fpath.stat().st_size > 512_000:
+                    continue
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
                 continue
-            text = fpath.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
 
         # 1. Index cross-file validator function bodies (first 900 chars of each definition)
         if index_validators:
@@ -727,6 +732,7 @@ def run_demand_driven_cegar(
     max_probes: int = 60,
     already_probed: set[str] | None = None,
     shared_validator_index: dict[str, str] | None = None,
+    symbol_table: Any | None = None,
 ) -> tuple[list[RuntimeObservation], dict[str, Any]]:
     """Run demand-driven Mini-CEGAR inter-procedural refinement on Top-M highest-EIG UNPROVEN probes.
 
@@ -771,6 +777,7 @@ def run_demand_driven_cegar(
             rel_files,
             probe_method_names,
             index_validators=not bool(repo_validators),
+            file_texts=getattr(symbol_table, "file_texts", None),
         )
         repo_call_sites = cs_map
         if shared_validator_index is not None:
@@ -890,6 +897,35 @@ def run_demand_driven_cegar(
             )
             channel_counts["const_member_invariant"] += 1
             node_cegar_notes.append(f"const_field:{','.join(const_fields[:2])}")
+
+        # Channel E (v1.9.0): Up-to-4-Hop Typed Backward Taint Chain with Struct-Field Propagation
+        if (
+            not any_tainted
+            and symbol_table is not None
+            and len(n.method_name) >= 6
+            and n.method_name not in _GENERIC_CROSS_FILE_METHODS
+        ):
+            taint_chains = symbol_table.trace_multihop_taint_chains(
+                n.class_name, n.method_name, max_hops=4
+            )
+            if taint_chains:
+                formatted_chains = [" -> ".join(ch) for ch in taint_chains]
+                n.context["cegar_taint_chains"] = formatted_chains
+                max_h = max(len(ch) - 1 for ch in taint_chains)
+                observations.append(
+                    RuntimeObservation(
+                        event_type="tainted_arg",
+                        target_node_id=n.node_id,
+                        target_symbol=n.symbol,
+                        count=len(taint_chains),
+                        arg_entropy=2.3,
+                        detail=f"cegar_multihop_taint_chain({max_h}hop)",
+                        z_obs=2.65,
+                        obs_variance=0.55,
+                    )
+                )
+                channel_counts["multihop_tainted_chain"] += 1
+                node_cegar_notes.append(f"multihop_taint:{max_h}hop")
 
         if node_cegar_notes:
             n.context["cegar_refinement"] = node_cegar_notes

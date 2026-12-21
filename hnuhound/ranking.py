@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .ast_backend import get_available_ast_languages
+from .symbol_table import build_repo_symbol_table
 from .cegar_refiner import (
     extract_security_metadata,
     run_demand_driven_cegar,
@@ -616,15 +617,24 @@ def rank_and_enrich_nodes(
                 min(0.85, 0.25 * float(rc_info.get("surprisal_bits", 0.0))), 4
             )
 
-    # Topology-disambiguated bidirectional call graph + 4-hop full-repo glue reachability
+    # Build dual-mode AST / Structural Symbol, Inheritance & Type Table (single pass, shared file cache)
+    symbol_table = build_repo_symbol_table(source_root, rel_files)
+
+    # Type- & topology-disambiguated bidirectional call graph + 4-hop full-repo glue reachability
     glue_dist = build_glue_symbol_reachability(
-        source_root, rel_files, nodes, entry_node_ids, max_hops=4
+        source_root,
+        rel_files,
+        nodes,
+        entry_node_ids,
+        max_hops=4,
+        file_texts=symbol_table.file_texts,
     )
     cg_raw = enrich_interprocedural_callgraph(
         nodes,
         entry_node_ids=entry_node_ids,
         coupled_shards_map=coupled_shards_map,
         glue_reachable_dist=glue_dist,
+        symbol_table=symbol_table,
         apply_direct_score_boost=False,
         return_edges=True,
     )
@@ -644,7 +654,12 @@ def rank_and_enrich_nodes(
             llr_by_node[nid]["caller_guarded"] = cg_pen
 
     infeas_llrs, infeas_meta = compute_infeasibility_disproofs(
-        source_root, rel_files, nodes, entry_node_ids, len(directed_edges)
+        source_root,
+        rel_files,
+        nodes,
+        entry_node_ids,
+        len(directed_edges),
+        file_texts=symbol_table.file_texts,
     )
     for nid, dmap in infeas_llrs.items():
         if nid not in llr_by_node:
@@ -775,6 +790,7 @@ def rank_and_enrich_nodes(
                 max_probes=cegar_max_probes,
                 already_probed=cegar_probed_ids,
                 shared_validator_index=shared_validator_index,
+                symbol_table=symbol_table,
             )
             cegar_probed_ids.update(c_meta.get("probed_ids") or [])
             cegar_total_obs += len(c_obs)
@@ -1008,6 +1024,7 @@ def rank_and_enrich_nodes(
         "pairwise_ltr": pairwise_ltr_meta,
         "base_rate_intercept": base_rate_intercept,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
+        "symbol_table": symbol_table.summary_dict(),
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
         "parser_backend": f"tree_sitter({','.join(ast_langs)})" if ast_langs else "regex_brace_zero_dep",

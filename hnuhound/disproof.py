@@ -246,6 +246,8 @@ def compute_infeasibility_disproofs(
     nodes: list[SurfaceNode],
     entry_node_ids: set[str],
     cg_edges_count: int,
+    *,
+    file_texts: dict[str, str] | None = None,
 ) -> tuple[dict[str, dict[str, float]], dict[str, Any]]:
     """Compute multi-mechanism infeasibility disproofs across all nodes.
 
@@ -276,7 +278,7 @@ def compute_infeasibility_disproofs(
     # Scan up to 500 highest-priority candidates in one single regex pass for high-precision disproofs
     const_targets.sort(key=lambda x: -x.priority_score)
     const_hits = (
-        detect_constant_only_callers(source_root, rel_files, const_targets[:500])
+        detect_constant_only_callers(source_root, rel_files, const_targets[:500], file_texts=file_texts)
         if const_targets
         else {}
     )

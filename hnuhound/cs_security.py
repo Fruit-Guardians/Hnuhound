@@ -301,6 +301,7 @@ def detect_constant_only_callers(
     target_nodes: list[SurfaceNode],
     *,
     max_files_scan: int = 12000,
+    file_texts: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Inter-procedural constant-argument propagation for high-severity candidate sinks.
 
@@ -332,14 +333,18 @@ def detect_constant_only_callers(
         for m in by_name
     }
     root = source_root.resolve()
+    cached = file_texts or {}
     for rel in rel_files[:max_files_scan]:
-        fpath = root / rel
-        try:
-            if fpath.stat().st_size > 512_000:
+        if rel in cached:
+            text = cached[rel]
+        else:
+            fpath = root / rel
+            try:
+                if fpath.stat().st_size > 512_000:
+                    continue
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
                 continue
-            text = fpath.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
         for m in pat.finditer(text):
             mname = m.group(1)
             # Skip method declaration headers (`public String getCookieSetting(String domain) {`)
@@ -378,6 +383,7 @@ def build_glue_symbol_reachability(
     *,
     max_hops: int = 4,
     max_read_bytes: int = 180_000,
+    file_texts: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Lightweight 4-hop forward BFS over ALL functions (including non-risky glue wrappers).
 
@@ -398,14 +404,20 @@ def build_glue_symbol_reachability(
 
     # Build lightweight bare_name -> called_bare_names adjacency across all indexed files
     sym_callees: dict[str, set[str]] = {}
+    cached = file_texts or {}
     for rel in rel_files:
-        fpath = source_root / rel
-        try:
-            if not fpath.is_file() or fpath.stat().st_size > max_read_bytes:
+        if rel in cached:
+            text = cached[rel]
+            if len(text) > max_read_bytes:
                 continue
-            text = fpath.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+        else:
+            fpath = source_root / rel
+            try:
+                if not fpath.is_file() or fpath.stat().st_size > max_read_bytes:
+                    continue
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
         matches = list(_LIGHTWEIGHT_FN_HEADER_RE.finditer(text))
         for idx, m in enumerate(matches):
             fname = m.group(1)
@@ -447,20 +459,29 @@ def enrich_interprocedural_callgraph(
     entry_node_ids: set[str] | None = None,
     coupled_shards_map: dict[str, set[str]] | None = None,
     glue_reachable_dist: dict[str, int] | None = None,
+    symbol_table: Any | None = None,
     apply_direct_score_boost: bool = True,
     return_edges: bool = False,
 ) -> dict[str, Any]:
-    """Build a topology-disambiguated bidirectional call graph over extracted nodes.
+    """Build a type- & topology-disambiguated bidirectional call graph over extracted nodes.
 
-    1. Symbol disambiguation prefers same-file > same-shard > 2D-entropy-coupled-shard
-       > global unique symbol, suppressing cross-module name collisions.
-    2. Forward 2-hop BFS from exposed entry nodes marks downstream sinks with
+    1. When `symbol_table` is supplied, resolves typed receiver expressions (local vars,
+       params, class member fields, factory returns) and expands interface/base-class
+       dispatches to concrete subclasses (`sptr<IFoo>->Bar()` -> `FooImpl::Bar`).
+    2. Falls back to topology disambiguation (same-file > same-shard > 2D-entropy-coupled
+       shard > global unique symbol) when receiver type is unavailable.
+    3. Forward 2-hop BFS from exposed entry nodes marks downstream sinks with
        `entry_reachable` & `entry_distance` (IFDS reachability approximation).
-    3. Backward propagation lifts callers invoking high-risk callees.
-    4. Stores `call_graph_llr` in `node.context["call_graph"]` for Bayesian Log-Odds.
+    4. Backward propagation lifts callers invoking high-risk callees.
     """
     if len(nodes) < 2:
-        out = {"edges": 0, "propagated_callers": 0, "entry_reachable_nodes": 0}
+        out = {
+            "edges": 0,
+            "typed_edges_resolved": 0,
+            "interface_dispatches_resolved": 0,
+            "propagated_callers": 0,
+            "entry_reachable_nodes": 0,
+        }
         if return_edges:
             out["directed_edges"] = []
         return out
@@ -476,42 +497,90 @@ def enrich_interprocedural_callgraph(
     caller_counts: Counter[str] = Counter()
     callee_links: dict[str, list[SurfaceNode]] = {}
     directed_edges: list[tuple[str, str]] = []
+    seen_edges: set[tuple[str, str]] = set()
     total_edges = 0
+    typed_edges_resolved = 0
+    interface_dispatches_resolved = 0
     coupled = coupled_shards_map or {}
 
     for caller in nodes:
-        raw_calls = set(_CALL_INVOCATION_RE.findall(caller.snippet))
         bare_self = caller.method_name.rsplit("::", 1)[-1]
-        raw_calls.discard(bare_self)
         linked: list[SurfaceNode] = []
         caller_coupled = coupled.get(caller.shard_id, set())
 
-        for sym in raw_calls:
+        # Collect call targets with optional receiver types from RepoSymbolTable
+        typed_calls_map: dict[str, set[str]] = {}
+        if symbol_table is not None:
+            for mname, rtypes, _op in symbol_table.extract_typed_calls_from_code(
+                caller.snippet, caller.class_name
+            ):
+                if mname == bare_self or len(mname) < 4 or mname in _CALL_IGNORE:
+                    continue
+                typed_calls_map.setdefault(mname, set()).update(rtypes)
+
+        raw_calls = set(_CALL_INVOCATION_RE.findall(caller.snippet))
+        raw_calls.discard(bare_self)
+        all_call_syms = raw_calls | set(typed_calls_map.keys())
+
+        for sym in all_call_syms:
             cands = [t for t in name_to_nodes.get(sym, ()) if t.node_id != caller.node_id]
             if not cands:
                 continue
-            # Topology-aware disambiguation: same file > same shard > coupled shard > unique global
-            same_file = [t for t in cands if t.file_path == caller.file_path]
-            if same_file:
-                chosen = same_file[:2]
-            else:
-                same_shard = [t for t in cands if t.shard_id == caller.shard_id]
-                if same_shard:
-                    chosen = same_shard[:2]
+
+            chosen: list[SurfaceNode] = []
+            resolved_by_type = False
+            resolved_via_iface = False
+            rtypes = typed_calls_map.get(sym)
+            if rtypes:
+                type_matched = [t for t in cands if t.class_name and t.class_name in rtypes]
+                if type_matched:
+                    # Prefer non-proxy concrete implementations when available
+                    non_proxy = [
+                        t for t in type_matched
+                        if not t.context.get("is_client_proxy") and not t.class_name.endswith("Proxy")
+                    ]
+                    chosen = (non_proxy or type_matched)[:3]
+                    resolved_by_type = True
+                    if symbol_table is not None:
+                        for t in chosen:
+                            if any(
+                                anc != t.class_name and anc in rtypes
+                                for anc in symbol_table.get_ancestors(t.class_name)
+                            ):
+                                resolved_via_iface = True
+                                break
+
+            if not chosen:
+                # Topology-aware disambiguation: same file > same shard > coupled shard > unique global
+                same_file = [t for t in cands if t.file_path == caller.file_path]
+                if same_file:
+                    chosen = same_file[:2]
                 else:
-                    in_coupled = [t for t in cands if t.shard_id in caller_coupled]
-                    if in_coupled:
-                        chosen = in_coupled[:2]
-                    elif len(cands) <= 2:
-                        chosen = cands
+                    same_shard = [t for t in cands if t.shard_id == caller.shard_id]
+                    if same_shard:
+                        chosen = same_shard[:2]
                     else:
-                        continue  # Ambiguous common name across unrelated shards -> skip false edge
+                        in_coupled = [t for t in cands if t.shard_id in caller_coupled]
+                        if in_coupled:
+                            chosen = in_coupled[:2]
+                        elif len(cands) <= 2:
+                            chosen = cands
+                        else:
+                            continue  # Ambiguous common name across unrelated shards -> skip false edge
 
             for tgt in chosen:
+                ek = (caller.node_id, tgt.node_id)
+                if ek in seen_edges:
+                    continue
+                seen_edges.add(ek)
                 linked.append(tgt)
                 caller_counts[tgt.node_id] += 1
-                directed_edges.append((caller.node_id, tgt.node_id))
+                directed_edges.append(ek)
                 total_edges += 1
+                if resolved_by_type:
+                    typed_edges_resolved += 1
+                if resolved_via_iface:
+                    interface_dispatches_resolved += 1
 
         if linked:
             callee_links[caller.node_id] = linked
@@ -590,6 +659,8 @@ def enrich_interprocedural_callgraph(
 
     res: dict[str, Any] = {
         "edges": total_edges,
+        "typed_edges_resolved": typed_edges_resolved,
+        "interface_dispatches_resolved": interface_dispatches_resolved,
         "propagated_callers": propagated,
         "entry_reachable_nodes": reachable_downstream,
     }
