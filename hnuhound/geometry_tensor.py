@@ -149,11 +149,13 @@ def compute_forman_ricci_curvature(
 
     vals = sorted(node_curv.values())
     avg_c = round(sum(vals) / float(len(vals)), 3) if vals else 0.0
-    # Architectural choke points: degree >= 3 and strongly negative curvature (bottom decile & <= -6.0)
+    # Robust architectural choke points: immune to single extreme hub skewing p10
     p10_idx = max(0, int(len(vals) * 0.10) - 1)
     neg_thresh = min(-6.0, vals[p10_idx]) if vals else -6.0
     choke_ids = {
-        v for v, c in node_curv.items() if len(adj[v]) >= 3 and c <= neg_thresh
+        v
+        for v, c in node_curv.items()
+        if (len(adj[v]) >= 3 and c <= neg_thresh) or (len(adj[v]) >= 8 and c <= -20.0)
     }
 
     return FormanGeometryReport(

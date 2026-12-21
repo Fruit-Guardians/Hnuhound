@@ -209,11 +209,91 @@ _CALL_IGNORE = frozenset(
 )
 
 
+_LIGHTWEIGHT_FN_HEADER_RE = re.compile(
+    r"^[ \t]*(?:(?:public|protected|private|static|inline|virtual|async|export|function)\s+)*"
+    r"(?:[\w:<>&*,$.\[\]]+[ \t]+)?"
+    r"(?:[A-Za-z_]\w*::)?([A-Za-z_]\w{3,})[ \t]*\([^;{}]{0,300}\)[^{;]{0,60}\{",
+    re.MULTILINE,
+)
+
+
+def build_glue_symbol_reachability(
+    source_root: Path,
+    rel_files: list[str],
+    nodes: list[SurfaceNode],
+    entry_node_ids: set[str],
+    *,
+    max_hops: int = 4,
+    max_read_bytes: int = 180_000,
+) -> dict[str, int]:
+    """Lightweight 4-hop forward BFS over ALL functions (including non-risky glue wrappers).
+
+    Bridges entry points to deep sink functions (e.g. IPC -> Parser -> Extractor -> Unzip)
+    even when intermediate glue methods carry no risk signals of their own.
+    """
+    if not entry_node_ids or not nodes:
+        return {}
+
+    node_by_bare: dict[str, list[str]] = {}
+    entry_bare_names: set[str] = set()
+    for n in nodes:
+        bare = n.method_name.rsplit("::", 1)[-1]
+        if len(bare) >= 4 and bare not in _CALL_IGNORE and not bare.startswith("<"):
+            node_by_bare.setdefault(bare, []).append(n.node_id)
+            if n.node_id in entry_node_ids:
+                entry_bare_names.add(bare)
+
+    # Build lightweight bare_name -> called_bare_names adjacency across all indexed files
+    sym_callees: dict[str, set[str]] = {}
+    for rel in rel_files:
+        fpath = source_root / rel
+        try:
+            if not fpath.is_file() or fpath.stat().st_size > max_read_bytes:
+                continue
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        matches = list(_LIGHTWEIGHT_FN_HEADER_RE.finditer(text))
+        for idx, m in enumerate(matches):
+            fname = m.group(1)
+            if fname in _CALL_IGNORE:
+                continue
+            seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else min(len(text), m.end() + 4000)
+            body = text[m.end() : min(seg_end, m.end() + 4000)]
+            called = {c for c in _CALL_INVOCATION_RE.findall(body) if len(c) >= 4 and c not in _CALL_IGNORE and c != fname}
+            if called:
+                sym_callees.setdefault(fname, set()).update(called)
+
+    # 4-hop BFS over symbol names from exposed entry symbols
+    sym_dist: dict[str, int] = {s: 0 for s in entry_bare_names}
+    frontier = list(entry_bare_names)
+    for hop in range(1, max_hops + 1):
+        nxt: list[str] = []
+        for s in frontier:
+            for callee in sym_callees.get(s, ()):
+                if callee not in sym_dist:
+                    sym_dist[callee] = hop
+                    nxt.append(callee)
+        frontier = nxt
+        if not frontier:
+            break
+
+    reached_nodes: dict[str, int] = {}
+    for bare, nids in node_by_bare.items():
+        d = sym_dist.get(bare)
+        if d is not None and d > 0:
+            for nid in nids:
+                if nid not in entry_node_ids:
+                    reached_nodes[nid] = d
+    return reached_nodes
+
+
 def enrich_interprocedural_callgraph(
     nodes: list[SurfaceNode],
     *,
     entry_node_ids: set[str] | None = None,
     coupled_shards_map: dict[str, set[str]] | None = None,
+    glue_reachable_dist: dict[str, int] | None = None,
     apply_direct_score_boost: bool = True,
     return_edges: bool = False,
 ) -> dict[str, Any]:
@@ -296,6 +376,12 @@ def enrich_interprocedural_callgraph(
                     next_frontier.append(tgt.node_id)
         frontier = next_frontier
 
+    # Merge 4-hop glue-bridged reachability for nodes not reached in 2-hop candidate-only graph
+    if glue_reachable_dist:
+        for nid, gdist in glue_reachable_dist.items():
+            if nid in node_by_id and (nid not in entry_dist or gdist < entry_dist[nid]):
+                entry_dist[nid] = gdist
+
     multi_file = len({n.file_path for n in nodes}) > 1
     propagated = 0
     reachable_downstream = 0
@@ -314,7 +400,11 @@ def enrich_interprocedural_callgraph(
         if dist == 1:
             llr += 0.42
         elif dist == 2:
-            llr += 0.22
+            llr += 0.28
+        elif dist == 3:
+            llr += 0.18
+        elif dist is not None and dist >= 4:
+            llr += 0.12
         if risky_callees:
             max_callee = risky_callees[0].priority_score
             # Scale smoothly for both [0,100] and legacy scores

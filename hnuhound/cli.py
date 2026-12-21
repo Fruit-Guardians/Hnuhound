@@ -37,6 +37,7 @@ def run_preprocess(
     max_snippet_lines: int = 80,
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
+    mine_git_features: bool = False,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline."""
     t0 = time.perf_counter()
@@ -89,6 +90,7 @@ def run_preprocess(
         max_snippet_lines=max_snippet_lines,
         use_submodular_selection=use_submodular_selection,
         use_git_churn=use_git_churn,
+        mine_git_features=mine_git_features,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -196,6 +198,22 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             )
         lines.append("")
 
+    gm = th.get("git_counterfactual_mining") or {}
+    if gm.get("enabled"):
+        lines.append("## Counterfactual Git Fix-Diff Mined Features (VCCFinder / Empirical LLR)")
+        lines.append(
+            f"- **Code hunks analyzed**: `{gm.get('code_hunks_analyzed', 0)}` | "
+            f"**Fail-open polarity flips**: `{gm.get('fail_open_polarity_flips', 0)}`"
+        )
+        lines.append("| Missing Invariant Feature | Added in Fix | Removed in Fix | Asymmetry | Empirical LLR | Info Gain |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+        for feat in gm.get("top_counterfactual_features", [])[:10]:
+            lines.append(
+                f"| `{feat['feature']}` | {feat['added_in_fix_hunks']} | {feat['removed_in_fix_hunks']} | "
+                f"{feat['counterfactual_asymmetry']:.2f}x | {feat['empirical_llr']:+.2f} | {feat['info_gain']:.4f} |"
+            )
+        lines.append("")
+
     top_files = th.get("top_files") or []
     if top_files:
         lines.append("## Top Risky Files (Concave Weighted File Ranking)")
@@ -257,6 +275,12 @@ def write_outputs(result: dict[str, Any], out_dir: Path, *, include_snippets: bo
         json.dumps(result.get("chains", []), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    gm = (result.get("theory") or {}).get("git_counterfactual_mining") or {}
+    if gm.get("enabled"):
+        (out_dir / "learned_priors.json").write_text(
+            json.dumps(gm, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     (out_dir / "report.md").write_text(
         render_markdown_report(result),
         encoding="utf-8",
@@ -311,6 +335,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable optional Nagappan-Ball Git churn & bugfix-density prior",
     )
+    p.add_argument(
+        "--mine-git-features",
+        action="store_true",
+        help="Run counterfactual Git fix-diff mining to discover repo defect patterns & calibrate empirical LLRs",
+    )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
@@ -340,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
         max_snippet_lines=args.max_snippet_lines,
         use_submodular_selection=not args.no_submodular,
         use_git_churn=not args.no_git_churn,
+        mine_git_features=args.mine_git_features,
     )
     write_outputs(res, args.out_dir, include_snippets=not args.no_snippets)
 

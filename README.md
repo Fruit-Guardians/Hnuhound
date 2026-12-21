@@ -28,7 +28,7 @@
    - **Son et al. (OOPSLA 2011, RoleCast) & Pradel & Sen (OOPSLA 2018)**：自动检出同角色缺失权限校验、Fail-Open 权限分支、版本放宽闸门以及“函数名声明 $\forall$（ForAll）但循环实现 $\exists$（首个命中即 `return true`）”的量词不匹配缺陷。
 7. **计算机科学与软件安全（CS & Software Security）**：
    - **McCabe (1976) 圈复杂度 $V(G)$ & Halstead (1977) 软件科学指标**；**Yamaguchi et al. (2014) 类 CPG 结构模式**；**拓扑消歧双向调用图**；**Nagappan & Ball (2005) Git 变动先验**。
-   - **IRIS (ICLR 2025) 私有 Guard 自动挖掘** + **LLMDFA (NeurIPS 2024) / RepoAudit (ICML 2025) 调用链包（`chains.json`）** + **可选 `tree-sitter` AST 后端**。
+   - **IRIS (ICLR 2025) 私有 Guard 自动挖掘** + **LLMDFA (NeurIPS 2024) / RepoAudit (ICML 2025) 调用链包（`chains.json`）** + **反事实 Git 修复特征挖掘与经验 LLR 自校准（`--mine-git-features` → `learned_priors.json`）** + **可选 `tree-sitter` AST 后端**。
 8. **离散微分几何、代数拓扑与张量数学（`hnuhound/geometry_tensor.py`）**：
    - **Forman-Ricci 离散图曲率**：纯整数 $O(|E|)$ 定位负曲率跨模块几何咽喉点（Choke Point）。
    - **Tarjan $H_1$ 调用环检测**：发现互相递归/回调强连通环路。

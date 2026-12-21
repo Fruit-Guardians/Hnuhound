@@ -338,12 +338,20 @@ def log_odds_to_prob(logit: float) -> float:
     return round(1.0 / (1.0 + math.exp(-clamped)), 6)
 
 
-def bayesian_log_odds_update(prior_prob: float, llr_components: dict[str, float]) -> tuple[float, float]:
+def bayesian_log_odds_update(
+    prior_prob: float,
+    llr_components: dict[str, float],
+    *,
+    base_rate_intercept: float = 0.0,
+) -> tuple[float, float]:
     """Unified Bayesian log-odds evidence fusion without raw-weight double counting.
 
+    Optional `base_rate_intercept` (e.g. -1.65) anchors scores to realistic repository
+    defect base rates so background UNPROVEN nodes spread across 35-70 while true
+    VIOLATED findings separate cleanly at 85-97.
     Returns `(posterior_probability, bounded_score_0_to_100)`.
     """
-    logit = prob_to_log_odds(prior_prob)
+    logit = prob_to_log_odds(prior_prob) + float(base_rate_intercept)
     for delta in llr_components.values():
         logit += float(delta)
     post_p = log_odds_to_prob(logit)

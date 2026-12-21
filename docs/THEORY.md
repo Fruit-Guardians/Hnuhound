@@ -31,16 +31,16 @@ $$\Delta H^{2D}(A, B) = \frac{(V_{AB} - g_{AB})\log_2 V_{AB} - (V_A - g_A)\log_2
 
 ## 2. 概率论（Probability Theory）
 
-### 2.1 Noisy-OR 先验与统一贝叶斯对数几率（Log-Odds）校准（Pearl, 1988）
+### 2.1 Noisy-OR 先验与带基率截距的统一贝叶斯对数几率（Log-Odds）校准（Pearl, 1988）
 对节点激活的特征集合 $S$，先以独立因果致障模型计算 Noisy-OR 先验概率：
 
 $$P_0(\text{risk} \mid S) = 1 - \prod_{i \in S} (1 - p_i) \in (0, 1)$$
 
-随后转入对数几率（Log-Odds）空间 $\ell_0 = \ln\frac{P_0}{1 - P_0}$，将 Hoare $K_3$、因果 ACE、复杂度、Shannon Surprisal、经验贝叶斯 Guard 异常、RoleCast 缺鉴权异常、双向调用图可达性与 Git 变动统一作为有界对数似然比（LLR）做贝叶斯更新：
+随后转入对数几率（Log-Odds）空间 $\ell_0 = \ln\frac{P_0}{1 - P_0} + \beta_{\text{base}}$（默认基率截距 $\beta_{\text{base}} = -1.65$，反映真实仓库低缺陷基率），将 Hoare $K_3$、因果 ACE、复杂度、Shannon Surprisal、经验贝叶斯 Guard 异常、RoleCast 缺鉴权异常、4 跳双向调用图可达性、Forman-Ricci 几何咽喉、三阶张量残差、Git 变动与反事实学习先验统一作为有界对数似然比（LLR）做贝叶斯更新：
 
 $$\ell_{\text{post}} = \ell_0 + \sum_{k} \text{LLR}_k, \qquad P_{\text{post}} = \sigma(\ell_{\text{post}}) \in (0, 1), \qquad \text{Score} = 100 \cdot P_{\text{post}} \in (0, 100)$$
 
-彻底消除不同语言原始权重重复计分，确保跨语言分数严格有界且具备概率语义。
+彻底消除不同语言原始权重重复计分，拉开背景普通待审节点与高危违背节点的清晰梯度。
 
 ### 2.2 经验贝叶斯 Beta-Binomial 收缩（Robbins, 1956; Efron & Morris, 1975）
 先用矩估计法从全仓多方法文件中估计全局 Guard 比例先验 $\text{Beta}(\alpha_0, \beta_0)$，再对单个文件（$g_f$ 个有校验、$n_f$ 个方法）计算后验校验率与遗漏惊异度：
@@ -125,9 +125,12 @@ $$\min_{x} \max_{t \in \mathcal{T}} \bigl[(1 - x_t) R_a(t) - x_t C_a(t)\bigr]$$
 ### 7.3 相对代码变动与缺陷修复密度（Nagappan & Ball, 2005; Shin et al., 2011）
 当目标路径位于 Git 仓库中时，在严格限时（默认 2.5s、`git log -n800`）内统计每个文件的历史提交次数与修复提交密度，赋予平滑对数先验加成（可通过 `--no-git-churn` 关闭）。
 
-### 7.4 IRIS 私有校验挖掘与 LLMDFA / RepoAudit 调用链上下文包（2024–2025）
-- **私有 Guard 自动挖掘**：自动扫描 `if (!CustomCheck(...)) { return false/ERR; }` 高频失败即拒模式，零硬编码发现当前仓库私有校验函数（如 `CheckUserFromShell`、`IsFileNameValid`、`CheckCodec`）。
-- **调用链上下文包（`chains.json`）**：为 Top-30 节点打包 1-hop 上游调用者摘要、1-hop 下游高危被调者摘要、耦合分片伴侣文件、几何曲率与压缩切片，可直接喂给人工或下游大模型深审。
+### 7.4 IRIS 私有校验挖掘、LLMDFA 调用链包与反事实 Git 修复特征挖掘（`hnuhound/feature_miner.py`）
+- **私有 Guard 自动挖掘（IRIS, ICLR 2025）**：自动扫描 `if (!CustomCheck(...)) { return false/ERR; }` 高频失败即拒模式，零硬编码发现当前仓库私有校验函数。
+- **调用链上下文包（`chains.json`, LLMDFA 2024 / RepoAudit 2025）**：为 Top-30 节点打包 1-hop 上游调用者摘要、1-hop 下游高危被调者摘要、耦合分片伴侣文件、几何曲率与压缩切片。
+- **反事实 Git 修复差分特征挖掘（`--mine-git-features`, VCCFinder CCS 2015; Arp et al. USENIX Security 2022）**：
+  - 仅在抽象结构不变量空间（剥离业务变量名，避免伪相关性）对比历史缺陷修复提交的 `-`（修复前）与 `+`（修复后）代码块；
+  - 计算各缺失不变量的方向不对称度、经验 LLR、点互信息（PMI）与信息增益（IG），导出 `learned_priors.json` 并反哺贝叶斯 Log-Odds 自校准；同时提供 `attribute_positive_nodes()` 支持对已知正样本做全仓微特征归因。
 
 ---
 

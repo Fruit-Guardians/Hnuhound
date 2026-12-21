@@ -16,11 +16,13 @@ from typing import Any
 from .ast_backend import get_available_ast_languages
 from .cs_security import (
     analyze_cpg_structural_patterns,
+    build_glue_symbol_reachability,
     compute_git_churn_prior,
     compute_halstead_metrics,
     compute_mccabe_complexity,
     enrich_interprocedural_callgraph,
 )
+from .feature_miner import mine_git_fix_features
 from .geometry_tensor import (
     build_call_chain_bundles,
     compute_cp_tensor_anomalies,
@@ -354,6 +356,8 @@ def rank_and_enrich_nodes(
     max_snippet_lines: int = 80,
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
+    mine_git_features: bool = False,
+    base_rate_intercept: float = -1.65,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
     shards = partition_repo_shards(source_root, rel_files)
@@ -483,7 +487,9 @@ def rank_and_enrich_nodes(
         llr_by_node[n.node_id] = local_llrs
 
         # Preliminary local posterior score (used as input to backward call-graph propagation)
-        p_local, score_local = bayesian_log_odds_update(p_prior, local_llrs)
+        p_local, score_local = bayesian_log_odds_update(
+            p_prior, local_llrs, base_rate_intercept=base_rate_intercept
+        )
         n.posterior_probability = p_local
         n.priority_score = score_local
 
@@ -532,11 +538,15 @@ def rank_and_enrich_nodes(
                 min(0.85, 0.25 * float(rc_info.get("surprisal_bits", 0.0))), 4
             )
 
-    # Topology-disambiguated bidirectional call graph (Forward Entry Reachability + Backward Callee Risk)
+    # Topology-disambiguated bidirectional call graph + 4-hop full-repo glue reachability
+    glue_dist = build_glue_symbol_reachability(
+        source_root, rel_files, nodes, entry_node_ids, max_hops=4
+    )
     cg_raw = enrich_interprocedural_callgraph(
         nodes,
         entry_node_ids=entry_node_ids,
         coupled_shards_map=coupled_shards_map,
+        glue_reachable_dist=glue_dist,
         apply_direct_score_boost=False,
         return_edges=True,
     )
@@ -584,10 +594,25 @@ def rank_and_enrich_nodes(
                     llr_by_node[n.node_id]["git_churn"] = round(min(0.40, 0.05 * float(ch["churn_bonus"])), 4)
                     churn_files_hit += 1
 
-    # Unified Bayesian Log-Odds Calibration -> bounded [0, 100] posterior score
+    # Optional counterfactual Git fix-diff feature mining & empirical LLR calibration
+    git_feature_mining: dict[str, Any] = {"enabled": False}
+    if mine_git_features and nodes:
+        git_feature_mining = mine_git_fix_features(source_root)
+        learned_llrs = git_feature_mining.get("learned_signal_llrs") or {}
+        if learned_llrs:
+            for n in nodes:
+                if n.logic_verdict.get("status") == "SATISFIED":
+                    continue
+                matched_vals = [learned_llrs[s] for s in n.signals if s in learned_llrs]
+                if matched_vals:
+                    llr_by_node[n.node_id]["learned_git_prior"] = round(max(matched_vals), 4)
+
+    # Unified Bayesian Log-Odds Calibration with base-rate intercept -> spread [0, 100] posterior score
     for n in nodes:
         llrs = llr_by_node[n.node_id]
-        post_p, score_100 = bayesian_log_odds_update(n.prior_probability, llrs)
+        post_p, score_100 = bayesian_log_odds_update(
+            n.prior_probability, llrs, base_rate_intercept=base_rate_intercept
+        )
         n.posterior_probability = post_p
         n.priority_score = score_100
         n.context["llr_breakdown"] = llrs
@@ -674,6 +699,8 @@ def rank_and_enrich_nodes(
             "nodes_in_h1_cycles": len(h1_cycles),
         },
         "tensor_cp_als": tensor_meta,
+        "git_counterfactual_mining": git_feature_mining,
+        "base_rate_intercept": base_rate_intercept,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
