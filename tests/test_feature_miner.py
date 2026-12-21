@@ -12,7 +12,7 @@ from hnuhound.feature_miner import (
     attribute_positive_nodes,
     compute_feature_stats,
 )
-from hnuhound.math_theory import bayesian_log_odds_update
+from hnuhound.math_theory import bayesian_log_odds_update, evaluate_hoare_k3_logic, analyze_intra_procedural_causality
 from hnuhound.models import SurfaceNode
 
 
@@ -114,6 +114,29 @@ class TestFeatureMinerAndCalibration(unittest.TestCase):
         )
         self.assertLess(bg_score, 65.0)
         self.assertGreater(viol_score, 85.0)
+
+    def test_data_mined_unchecked_find_iterator_deref(self) -> None:
+        bad_code = """
+        int lookup(std::map<int, int> &m, int k) {
+            auto it = m.find(k);
+            return it->second;
+        }
+        """
+        c_bad = analyze_intra_procedural_causality(bad_code)
+        v_bad = evaluate_hoare_k3_logic(bad_code, ["unchecked_container_access"], c_bad)
+        self.assertEqual(v_bad.status, "VIOLATED")
+        self.assertIn("unchecked_find_iterator_deref", v_bad.explicit_violations)
+
+        safe_code = """
+        int lookupSafe(std::map<int, int> &m, int k) {
+            auto it = m.find(k);
+            if (it == m.end()) { return -1; }
+            return it->second;
+        }
+        """
+        c_safe = analyze_intra_procedural_causality(safe_code)
+        v_safe = evaluate_hoare_k3_logic(safe_code, ["unchecked_container_access"], c_safe)
+        self.assertEqual(v_safe.status, "SATISFIED")
 
 
 if __name__ == "__main__":

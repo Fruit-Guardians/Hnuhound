@@ -146,6 +146,14 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "unchecked_container_access",
+        16.0,
+        re.compile(
+            r"(?:\.(?:front|back)\s*\(\s*\)|"
+            r"\b(?:auto|const\s+auto)\s+\w+\s*=\s*[\w.>-]+\.find\s*\([^)]+\))"
+        ),
+    ),
+    (
         "raw_pointer_cast",
         12.0,
         re.compile(r"\b(?:reinterpret_cast|const_cast)\s*<"),

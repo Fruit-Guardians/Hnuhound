@@ -46,7 +46,7 @@ _FIX_PATTERN_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
     (
         "missing_container_empty_or_key_check",
-        "alloc_lifecycle",
+        "unchecked_container_access",
         re.compile(r"\.(?:empty|isEmpty)\s*\(\s*\)|\b(?:find|count|contains|containsKey)\s*\("),
     ),
     (

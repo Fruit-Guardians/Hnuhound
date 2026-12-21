@@ -312,6 +312,7 @@ SIGNAL_PROBS: dict[str, float] = {
     "superglobal_input": 0.28,
     "exported_entry_lifecycle": 0.30,
     "access_control_gate": 0.42,
+    "unchecked_container_access": 0.36,
     "raw_pointer_cast": 0.24,
     "storage_logging": 0.18,
 }
@@ -674,6 +675,11 @@ _UNCHECKED_MALLOC_COPY_RE = re.compile(
     r"(?:(?!\b\1\s*(?:==|!=)\s*(?:nullptr|NULL|0)|\bif\s*\(\s*!?\s*\1\b)[\s\S]){0,220}"
     r"\b(?:memcpy|memmove|memset|strcpy|strncpy)\s*\(\s*\1\b"
 )
+_UNCHECKED_FIND_DEREF_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*=\s*[\w.>-]+\.find\s*\([^;\n]+\)\s*;"
+    r"(?:(?!\b\1\s*(?:==|!=)\s*[\w.>-]*\.end\s*\()[\s\S]){0,180}"
+    r"\b\1\s*->\s*(?:first|second)\b"
+)
 
 # Full Hoare safety obligation table covering ALL 4-language signal families
 _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
@@ -699,6 +705,7 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "ipc_deserialization": ("CALLER_AUTH_PRECONDITION", re.compile(r"\b(?:VerifyPermission|VerifyCallingPermission\w*|CheckPermission|CheckCallingPermission|GetCallingUid|GetCallingTokenId|IsSystemApp)\b")),
     "exported_entry_lifecycle": ("CALLER_PERMISSION_OR_INTENT_CHECK", re.compile(r"\b(?:checkCallingPermission|getCallingPackage|verifySignature|isValid|equalsIgnoreCase)\b", re.I)),
     "access_control_gate": ("STRICT_AUTH_DENY_ON_FAILURE", re.compile(r"\breturn\s+(?:false|ERR_[A-Z0-9_]+|-1|403|401)\b")),
+    "unchecked_container_access": ("CONTAINER_EMPTY_OR_END_GUARD", re.compile(r"(?:\.empty\s*\(\s*\)|\.size\s*\(\s*\)|!=\s*[\w.>-]*\.end\s*\(\s*\)|==\s*[\w.>-]*\.end\s*\(\s*\)|\.count\s*\()")),
     "deserialization": ("CLASS_ALLOWLIST_PRECONDITION", re.compile(r"\ballowed_classes\b|\bObjectInputFilter\b", re.I)),
     "deserialization_reflect": ("CLASS_ALLOWLIST_PRECONDITION", re.compile(r"\b(?:ObjectInputFilter|resolveClass|allowlist|whitelist)\b", re.I)),
     "postmessage_webview": ("MESSAGE_ORIGIN_VERIFICATION", re.compile(r"\b(?:event\.origin|allowedOrigins?|origin\s*===)\b", re.I)),
@@ -752,6 +759,10 @@ def evaluate_hoare_k3_logic(
     # CPG / Memory safety: unchecked malloc/new(nothrow) directly copied into
     if _UNCHECKED_MALLOC_COPY_RE.search(code):
         explicit_violations.append("unchecked_alloc_before_copy")
+
+    # Data-mined C++ container safety: `.find(...)` dereferenced without `!= .end()` guard
+    if _UNCHECKED_FIND_DEREF_RE.search(code):
+        explicit_violations.append("unchecked_find_iterator_deref")
 
     # CPG / Resource exhaustion: unbounded stream/loop growth without cumulative output cap
     if "unbounded_loop_growth" in signals and "stream_archive_decode" in signals:
