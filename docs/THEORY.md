@@ -10,7 +10,8 @@ Hnuhound 的静态代码预处理排序与切片引擎（`hnuhound/math_theory.p
 | **因果论** | Pearl (2009) *Causality*；Halpern & Pearl (2005) *Actual Causality*；Arzt et al. (PLDI 2014) *FlowDroid*（字段敏感污点流） | 仅凭“命中危险函数名”导致常量参数/已消毒路径误报过高；C++ 结构体字段流丢失 | `analyze_intra_procedural_causality`（字段敏感 SCM + 反事实 ACE） |
 | **博弈论** | Shapley (1953) *A Value for n-Person Games*；Tambe (2011) *Security and Game Theory*（Strong Stackelberg Equilibrium） | 节点排序分不可解释、多模块审计配额缺乏最优攻防资源分配依据 | `exact_noisy_or_shapley`（$O(|S|^2)$ 精确解）、`solve_stackelberg_allocation` |
 | **逻辑学** | Hoare (1969) *An Axiomatic Basis for Computer Programming*；Kleene (1952) 三值逻辑 $K_3$；Engler et al. (2001) *Bugs as Deviant Behavior*；Son, McKinley & Shmatikov (OOPSLA 2011) *RoleCast*；Pradel & Sen (OOPSLA 2018) *DeepBugs* | 缺乏显式安全前置条件、难以捕捉“权限缺失 / Fail-Open / 量词名实不符”等访问控制与逻辑缺陷 | `evaluate_hoare_k3_logic`（全信号 $K_3$ + 量词/Fail-Open 规则）、`analyze_rolecast_consistency` |
-| **计算机科学与软件安全** | McCabe (1976) *A Complexity Measure*；Halstead (1977) *Elements of Software Science*；Yamaguchi et al. (2014) *Code Property Graphs* (IEEE S&P)；Reps et al. (1995) *IFDS*；Nagappan & Ball (2005) / Shin et al. (2011) *Code Churn* | 单靠正则漏掉循环无上限增长、整数溢出分配、跨函数调用传播与高频修复热点 | `compute_mccabe_complexity`、`compute_halstead_metrics`、`analyze_cpg_structural_patterns`、`enrich_interprocedural_callgraph`、`compute_git_churn_prior` |
+| **计算机科学与软件安全** | McCabe (1976)；Halstead (1977)；Yamaguchi et al. (2014) *CPG*；Reps et al. (1995) *IFDS*；Nagappan & Ball (2005)；Li et al. (ICLR 2025, *IRIS*)；Wang et al. (NeurIPS 2024, *LLMDFA*)；*RepoAudit* (ICML 2025) | 单靠正则漏掉循环无上限增长、整数溢出分配、私有校验词表缺失与跨函数调用链上下文断裂 | `compute_mccabe_complexity`、`compute_halstead_metrics`、`analyze_cpg_structural_patterns`、`enrich_interprocedural_callgraph`、`mine_repo_private_guards`、`build_call_chain_bundles` |
+| **离散微分几何、代数拓扑与张量数学** | Sreejith, Jost, Saucan & Samal (2016) / Samal et al. (2018) *Forman-Ricci Curvature*；Tarjan (1972) / 离散 Hodge $H_1$ 环；Kolda & Bader (2009, *SIAM Review*) *CP-ALS 3rd-Order Tensor* | 仅看局部度难以识别跨模块几何咽喉点、互相递归/回调死锁环与高阶三维交互异常 | `compute_forman_ricci_curvature`、`find_h1_call_cycles`、`cp_als_3d_decompose`、`compute_cp_tensor_anomalies` |
 
 ---
 
@@ -123,3 +124,24 @@ $$\min_{x} \max_{t \in \mathcal{T}} \bigl[(1 - x_t) R_a(t) - x_t C_a(t)\bigr]$$
 
 ### 7.3 相对代码变动与缺陷修复密度（Nagappan & Ball, 2005; Shin et al., 2011）
 当目标路径位于 Git 仓库中时，在严格限时（默认 2.5s、`git log -n800`）内统计每个文件的历史提交次数与修复提交密度，赋予平滑对数先验加成（可通过 `--no-git-churn` 关闭）。
+
+### 7.4 IRIS 私有校验挖掘与 LLMDFA / RepoAudit 调用链上下文包（2024–2025）
+- **私有 Guard 自动挖掘**：自动扫描 `if (!CustomCheck(...)) { return false/ERR; }` 高频失败即拒模式，零硬编码发现当前仓库私有校验函数（如 `CheckUserFromShell`、`IsFileNameValid`、`CheckCodec`）。
+- **调用链上下文包（`chains.json`）**：为 Top-30 节点打包 1-hop 上游调用者摘要、1-hop 下游高危被调者摘要、耦合分片伴侣文件、几何曲率与压缩切片，可直接喂给人工或下游大模型深审。
+
+---
+
+## 8. 离散微分几何、代数拓扑与三阶张量数学（`hnuhound/geometry_tensor.py`）
+
+### 8.1 增强 Forman-Ricci 图曲率（Sreejith et al., 2016; Samal et al., 2018）
+对无向化调用图每条边 $e=(u,v)$ 计算增强 Forman-Ricci 曲率：
+
+$$F^{\#}(e) = 4 - \deg(u) - \deg(v) + 3\cdot\#\triangle(e), \qquad F^{\#}(v) = \frac{1}{\deg(v)}\sum_{e \ni v} F^{\#}(e)$$
+
+强负曲率且度数 $\ge 3$ 的节点即为跨模块**几何咽喉/桥接瓶颈（Choke Point）**，作为高爆炸半径证据注入贝叶斯 Log-Odds。
+
+### 8.2 代数拓扑 $H_1$ 调用环（Tarjan SCC / 离散 Hodge 旋度）
+在有向调用图上以迭代 Tarjan 算法 $O(|V|+|E|)$ 提取所有 $|C|\ge 2$ 的强连通分量（非平凡 1-维同调环），识别互相递归与回调环路（重入/死锁/状态机泄漏温床）。
+
+### 8.3 三阶稀疏张量 CP-ALS 重构残差异常（Kolda & Bader, *SIAM Review* 2009）
+构造三阶计数张量 $\mathcal{X} \in \mathbb{R}^{|\text{Shards}|\times|\text{Signals}|\times 4}$（状态维：`VIOLATED`、`UNPROVEN_UNBLOCKED`、`UNPROVEN_GUARDED`、`SATISFIED`），以纯 Python 交替最小二乘（CP-ALS）求低秩近似 $\hat{\mathcal{X}} = \sum_{r=1}^R \mathbf{a}_r \circ \mathbf{b}_r \circ \mathbf{c}_r$，高正残差（$Z > 1.5$）的非安全单元格即为偏离全仓低秩流形的高阶三维结构异常。

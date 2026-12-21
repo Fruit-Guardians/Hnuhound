@@ -121,7 +121,8 @@ def run_preprocess(
             "elapsed_ms": elapsed_ms,
             "signal_counts": dict(signal_counts.most_common()),
         },
-        "theory": theory_meta,
+        "theory": {k: v for k, v in theory_meta.items() if k != "call_chain_bundles"},
+        "chains": theory_meta.get("call_chain_bundles", []),
         "manifest": manifest.to_dict(),
         "shards": [
             sh.to_dict()
@@ -163,6 +164,9 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         f"- **Nodes by language**: `{st['nodes_by_language']}`",
         f"- **Kleene K3 logic distribution**: `{th.get('logic_k3_distribution', {})}` | non-zero Causal ACE nodes: `{th.get('causal_nonzero_ace_nodes', 0)}`",
         f"- **RoleCast & Empirical Bayes**: rolecast=`{th.get('rolecast', {})}` | prior=`{th.get('empirical_bayes_guard_prior', {})}` | parser=`{th.get('parser_backend', 'regex_brace_zero_dep')}`",
+        f"- **Geometry & Topology (Forman-Ricci / H1)**: `{th.get('geometry_topology', {})}`",
+        f"- **Tensor CP-ALS (3rd-order)**: enabled=`{(th.get('tensor_cp_als') or {}).get('enabled')}`, shape=`{(th.get('tensor_cp_als') or {}).get('shape')}`, rel_err=`{(th.get('tensor_cp_als') or {}).get('relative_error')}`, anomalous_cells=`{(th.get('tensor_cp_als') or {}).get('anomalous_cells_count', 0)}`",
+        f"- **IRIS Mined Private Guards**: `{len(th.get('iris_mined_guards') or {})}` discovered (top: `{list((th.get('iris_mined_guards') or {}).keys())[:6]}`)",
         f"- **Elapsed**: `{st['elapsed_ms']} ms`",
         "",
     ]
@@ -247,6 +251,10 @@ def write_outputs(result: dict[str, Any], out_dir: Path, *, include_snippets: bo
     nodes_payload = [n.to_dict(include_snippet=include_snippets) for n in result["nodes"]]
     (out_dir / "nodes.json").write_text(
         json.dumps(nodes_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (out_dir / "chains.json").write_text(
+        json.dumps(result.get("chains", []), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     (out_dir / "report.md").write_text(
@@ -344,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         f"in {st['elapsed_ms']} ms -> {st['total_nodes']} nodes ({st['exported_nodes']} exported, "
         f"K3={th['logic_k3_distribution']}) across {st['shards_count']} shards."
     )
-    print(f"[OK] Wrote summary.json, nodes.json, and report.md to {args.out_dir.resolve()}")
+    print(f"[OK] Wrote summary.json, nodes.json, chains.json, and report.md to {args.out_dir.resolve()}")
     return 0
 
 

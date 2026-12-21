@@ -27,9 +27,12 @@
    - **Hoare 前置条件 + Kleene 三值逻辑 $K_3$（`VIOLATED` / `UNPROVEN` / `SATISFIED`）**：覆盖全 26 类信号，过滤 55%~68% 安全 RAII/已防护样板。
    - **Son et al. (OOPSLA 2011, RoleCast) & Pradel & Sen (OOPSLA 2018)**：自动检出同角色缺失权限校验、Fail-Open 权限分支、版本放宽闸门以及“函数名声明 $\forall$（ForAll）但循环实现 $\exists$（首个命中即 `return true`）”的量词不匹配缺陷。
 7. **计算机科学与软件安全（CS & Software Security）**：
-   - **McCabe (1976) 圈复杂度 $V(G)$ & Halstead (1977) 软件科学指标（体积 $V$、难度 $D$、估算缺陷 $B=V/3000$）**。
-   - **Yamaguchi et al. (2014) 类 CPG 结构模式**：检出循环无上限输出/增长（CWE-400/770）与分配/拷贝前整数算术（CWE-190）。
-   - **一跳过程间调用图传播** + **Nagappan & Ball (2005) Git 变动/修复密度先验** + **可选 `tree-sitter` AST 后端自动探测**。
+   - **McCabe (1976) 圈复杂度 $V(G)$ & Halstead (1977) 软件科学指标**；**Yamaguchi et al. (2014) 类 CPG 结构模式**；**拓扑消歧双向调用图**；**Nagappan & Ball (2005) Git 变动先验**。
+   - **IRIS (ICLR 2025) 私有 Guard 自动挖掘** + **LLMDFA (NeurIPS 2024) / RepoAudit (ICML 2025) 调用链包（`chains.json`）** + **可选 `tree-sitter` AST 后端**。
+8. **离散微分几何、代数拓扑与张量数学（`hnuhound/geometry_tensor.py`）**：
+   - **Forman-Ricci 离散图曲率**：纯整数 $O(|E|)$ 定位负曲率跨模块几何咽喉点（Choke Point）。
+   - **Tarjan $H_1$ 调用环检测**：发现互相递归/回调强连通环路。
+   - **三阶稀疏张量 CP-ALS 分解**：在 `Shard × Signal × State` 三维张量上通过低秩重构残差检出高阶结构异常。
 
 ## 单文件 & 多文件模式
 
@@ -78,9 +81,10 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 ## 输出产物
 
 运行后在 `--out-dir` 生成：
-- `summary.json`：扫描统计、经验贝叶斯先验、$K_3$ 分布、分片 Radon-Nikodym 密度、2D 结构熵耦合边与 Stackelberg 均衡预算分配。
-- `nodes.json`：经 CELF 次模优选后的节点列表，每个节点均含 `prior_probability`、`causal_analysis`、`logic_verdict`、`shapley_attribution`、`structural_entropy` 与带 1-hop 反向数据依赖的压缩代码切片。
-- `report.md`：包含分片博弈配额表与 Top 节点可解释归因表的 Markdown 汇总报告。
+- `summary.json`：扫描统计、经验贝叶斯先验、$K_3$ 分布、IRIS 挖掘私有校验词表、Forman-Ricci/$H_1$ 几何拓扑摘要、三阶张量 CP-ALS 异常单元、文件级风险排名与 Stackelberg 均衡预算分配。
+- `nodes.json`：经 Stackelberg→CELF 闭环次模优选后的节点列表，每个节点均含严格 `[0, 100]` 后验风险分、`llr_breakdown`、`causal_analysis`、`logic_verdict`、`shapley_attribution`、`geometry` 与带 1-hop 反向数据依赖的压缩代码切片。
+- `chains.json`：Top-30 高危节点的自底向上调用链上下文包（含 1-hop 上游调用者、下游高危被调者、耦合伴侣文件与几何信息），便于直接喂给人工或下游大模型深审。
+- `report.md`：包含分片博弈配额表、文件级风险表与 Top 节点可解释归因表的 Markdown 汇总报告。
 
 ## 运行测试
 

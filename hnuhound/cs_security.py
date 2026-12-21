@@ -215,6 +215,7 @@ def enrich_interprocedural_callgraph(
     entry_node_ids: set[str] | None = None,
     coupled_shards_map: dict[str, set[str]] | None = None,
     apply_direct_score_boost: bool = True,
+    return_edges: bool = False,
 ) -> dict[str, Any]:
     """Build a topology-disambiguated bidirectional call graph over extracted nodes.
 
@@ -226,7 +227,10 @@ def enrich_interprocedural_callgraph(
     4. Stores `call_graph_llr` in `node.context["call_graph"]` for Bayesian Log-Odds.
     """
     if len(nodes) < 2:
-        return {"edges": 0, "propagated_callers": 0, "entry_reachable_nodes": 0}
+        out = {"edges": 0, "propagated_callers": 0, "entry_reachable_nodes": 0}
+        if return_edges:
+            out["directed_edges"] = []
+        return out
 
     name_to_nodes: dict[str, list[SurfaceNode]] = {}
     node_by_id: dict[str, SurfaceNode] = {}
@@ -238,6 +242,7 @@ def enrich_interprocedural_callgraph(
 
     caller_counts: Counter[str] = Counter()
     callee_links: dict[str, list[SurfaceNode]] = {}
+    directed_edges: list[tuple[str, str]] = []
     total_edges = 0
     coupled = coupled_shards_map or {}
 
@@ -272,6 +277,7 @@ def enrich_interprocedural_callgraph(
             for tgt in chosen:
                 linked.append(tgt)
                 caller_counts[tgt.node_id] += 1
+                directed_edges.append((caller.node_id, tgt.node_id))
                 total_edges += 1
 
         if linked:
@@ -339,11 +345,14 @@ def enrich_interprocedural_callgraph(
                 n.priority_score = round(n.priority_score + boost, 2)
                 n.context["call_graph"]["propagated_boost"] = boost
 
-    return {
+    res: dict[str, Any] = {
         "edges": total_edges,
         "propagated_callers": propagated,
         "entry_reachable_nodes": reachable_downstream,
     }
+    if return_edges:
+        res["directed_edges"] = directed_edges
+    return res
 
 
 # ---------------------------------------------------------------------------

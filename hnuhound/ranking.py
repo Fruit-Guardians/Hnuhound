@@ -21,6 +21,13 @@ from .cs_security import (
     compute_mccabe_complexity,
     enrich_interprocedural_callgraph,
 )
+from .geometry_tensor import (
+    build_call_chain_bundles,
+    compute_cp_tensor_anomalies,
+    compute_forman_ricci_curvature,
+    find_h1_call_cycles,
+    mine_repo_private_guards,
+)
 from .math_theory import (
     SIGNAL_PROBS,
     analyze_intra_procedural_causality,
@@ -372,6 +379,14 @@ def rank_and_enrich_nodes(
                     partner_files.append(cf)
         coupled_files_map[sid] = partner_files[:6]
 
+    # 1b. IRIS-inspired (ICLR 2025) repo-specific private fail-closed guard mining
+    mined_guards = mine_repo_private_guards(nodes)
+    mined_guard_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(g) for g in mined_guards) + r")\s*\(")
+        if mined_guards
+        else None
+    )
+
     # 2. Local Stage: Per-node CS/Security metrics, Field-Sensitive Causal SCM,
     #    Check-Before-Use Hoare K3, Noisy-OR prior, Exact Shapley, & Local Log-Odds
     entry_node_ids: set[str] = set()
@@ -384,6 +399,14 @@ def rank_and_enrich_nodes(
             entry_node_ids.add(n.node_id)
         if coupled_files_map.get(n.shard_id):
             n.context["coupled_partner_files"] = coupled_files_map[n.shard_id]
+
+        # Apply IRIS mined private guards before guard-inconsistency & logic calibration
+        mined_hits: list[str] = []
+        if mined_guard_re is not None:
+            mined_hits = sorted(set(m.group(0).rstrip("( \t") for m in mined_guard_re.finditer(raw_code)))
+            if mined_hits:
+                n.has_guard_check = True
+                n.context["iris_mined_guards"] = mined_hits
 
         n.structural_entropy = code_structural_entropy(raw_code)
 
@@ -453,6 +476,8 @@ def rank_and_enrich_nodes(
             "causal_ace": causal_llr,
             "complexity": complexity_llr,
         }
+        if mined_hits and logic.status == "UNPROVEN":
+            local_llrs["iris_private_guard"] = -0.22
         if proxy_llr != 0.0:
             local_llrs["client_proxy"] = proxy_llr
         llr_by_node[n.node_id] = local_llrs
@@ -508,16 +533,45 @@ def rank_and_enrich_nodes(
             )
 
     # Topology-disambiguated bidirectional call graph (Forward Entry Reachability + Backward Callee Risk)
-    cg_stats = enrich_interprocedural_callgraph(
+    cg_raw = enrich_interprocedural_callgraph(
         nodes,
         entry_node_ids=entry_node_ids,
         coupled_shards_map=coupled_shards_map,
         apply_direct_score_boost=False,
+        return_edges=True,
     )
+    directed_edges: list[tuple[str, str]] = cg_raw.pop("directed_edges", [])
+    cg_stats = cg_raw
     for n in nodes:
         cg_llr = float((n.context.get("call_graph") or {}).get("call_graph_llr", 0.0))
         if abs(cg_llr) > 1e-6:
             llr_by_node[n.node_id]["call_graph"] = round(cg_llr, 4)
+
+    # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
+    forman_rep = compute_forman_ricci_curvature(directed_edges)
+    h1_cycles = find_h1_call_cycles(directed_edges)
+    unique_cycles = {tuple(c) for c in h1_cycles.values()}
+    for n in nodes:
+        f_v = forman_rep.node_curvature.get(n.node_id)
+        is_choke = n.node_id in forman_rep.choke_point_ids
+        cyc_members = h1_cycles.get(n.node_id)
+        if f_v is not None or cyc_members:
+            n.context["geometry"] = {
+                "forman_ricci_curvature": f_v if f_v is not None else 0.0,
+                "is_choke_point": is_choke,
+                "in_h1_call_cycle": bool(cyc_members),
+                "h1_cycle_size": len(cyc_members) if cyc_members else 0,
+            }
+        if is_choke and f_v is not None and f_v < 0.0:
+            llr_by_node[n.node_id]["forman_choke_point"] = round(min(0.45, 0.08 * math.log1p(-f_v)), 4)
+        if cyc_members:
+            llr_by_node[n.node_id]["h1_call_cycle"] = 0.25
+
+    # 3rd-Order Tensor CP-ALS Residual Anomaly Detection over (Shard x Signal x State)
+    tensor_llrs, tensor_meta = compute_cp_tensor_anomalies(nodes)
+    for nid, t_llr in tensor_llrs.items():
+        if nid in llr_by_node:
+            llr_by_node[nid]["tensor_cp_anomaly"] = t_llr
 
     churn_files_hit = 0
     if use_git_churn and nodes:
@@ -598,6 +652,9 @@ def rank_and_enrich_nodes(
     else:
         ordered = nodes[:top_k] if top_k > 0 else nodes
 
+    # 7. Bottom-Up Call-Chain Bundles (LLMDFA 2024 / RepoAudit 2025)
+    call_chain_bundles = build_call_chain_bundles(ordered, nodes, directed_edges, max_bundles=30)
+
     k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)
     nonzero_ace = sum(1 for n in nodes if abs(float(n.causal_analysis.get("ace", 0.0))) > 1e-6)
     ast_langs = get_available_ast_languages()
@@ -607,6 +664,16 @@ def rank_and_enrich_nodes(
         "logic_k3_distribution": dict(k3_counts),
         "causal_nonzero_ace_nodes": nonzero_ace,
         "rolecast": rolecast_stats,
+        "iris_mined_guards": mined_guards,
+        "geometry_topology": {
+            "forman_edges_analyzed": forman_rep.edges_analyzed,
+            "forman_avg_curvature": forman_rep.avg_node_curvature,
+            "forman_min_edge_curvature": forman_rep.min_edge_curvature,
+            "choke_points_count": len(forman_rep.choke_point_ids),
+            "h1_call_cycles_count": len(unique_cycles),
+            "nodes_in_h1_cycles": len(h1_cycles),
+        },
+        "tensor_cp_als": tensor_meta,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
@@ -614,5 +681,6 @@ def rank_and_enrich_nodes(
         "selection_algorithm": "stackelberg_celf_submodular" if use_submodular_selection else "linear_sort",
         "stackelberg_total_budget": round(stackelberg_budget, 3),
         "top_files": [fr.to_dict() for fr in file_rankings],
+        "call_chain_bundles": call_chain_bundles,
     }
     return ordered, shards, theory_meta
