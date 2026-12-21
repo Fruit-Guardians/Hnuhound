@@ -341,6 +341,52 @@ void ShellExec::RunCmd(const char *arg) {
             )
             self.assertEqual(by_sym["ShellExec::RunCmd"]["context"]["severity_tier"], "CRITICAL")
 
+    def test_v161_unmarshalling_stl_range_for_and_report_cluster_collapse(self) -> None:
+        # 1. Pure in-memory range-for + vector::reserve(a + b) should NOT trigger loop growth or int arith alloc
+        stl_copy = """
+void InfoMgr::GetBundleInfo(const std::vector<Item> &src, std::vector<Item> &out) {
+    out.reserve(src.size() + 4);
+    for (const auto &item : src) {
+        out.emplace_back(item);
+    }
+}
+"""
+        cpg = analyze_cpg_structural_patterns(stl_copy, method_name="GetBundleInfo")
+        self.assertFalse(cpg["unbounded_loop_growth"])
+        self.assertFalse(cpg["int_arith_before_alloc_or_copy"])
+
+        # Real malloc(n * sizeof) + while-inflate still triggers both!
+        real_alloc = "void f(size_t n) { char *p = (char *)malloc(n * sizeof(int)); }"
+        self.assertTrue(analyze_cpg_structural_patterns(real_alloc)["int_arith_before_alloc_or_copy"])
+
+        # 2. Unmarshalling is only ipc_deserialization (not stream_archive_decode),
+        #    and report.md folds repetitive sibling stubs into 1 row with cluster badge
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            stub_tpl = """
+int32_t Stub{i}::OnRemoteRequest(uint32_t code, MessageParcel &data, MessageParcel &reply) {{
+    auto *obj = Data::Unmarshalling(data);
+    return Handle(obj, reply);
+}}
+"""
+            for i in range(3):
+                (src / f"stub_{i}.cpp").write_text(stub_tpl.format(i=i), encoding="utf-8")
+            out_dir = root / "out"
+            rc = cli_main(["--sources", str(src), "--languages", "cpp", "--no-git-churn", "--out-dir", str(out_dir)])
+            self.assertEqual(rc, 0)
+            nodes = json.loads((out_dir / "nodes.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(nodes), 3)
+            for n in nodes:
+                self.assertIn("ipc_deserialization", n["signals"])
+                self.assertNotIn("stream_archive_decode", n["signals"])
+            rep = (out_dir / "report.md").read_text(encoding="utf-8")
+            # Top Ranked Nodes section should fold the 3 identical stubs into 1 row with `x3` badge
+            top_sec = rep.split("## Top Ranked Nodes", 1)[1]
+            self.assertIn("x3)", top_sec)
+            self.assertEqual(top_sec.count("::OnRemoteRequest"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,6 +159,7 @@ def compute_halstead_metrics(code: str) -> HalsteadMetrics:
 # ---------------------------------------------------------------------------
 
 _LOOP_HEADER_RE = re.compile(r"\b(?:while|for)\s*\([^;\n]{1,160}\)\s*\{")
+_RANGE_FOR_HEADER_RE = re.compile(r"^\s*for\s*\([^;:\n]{1,120}:(?!:)[^;\n]{1,80}\)\s*\{")
 _LOOP_GROWTH_OP_RE = re.compile(
     r"\b(?:inflate|unzReadCurrentFile|write|fwrite|push_back|emplace_back|append|"
     r"realloc|malloc|calloc|memcpy|memmove|ReadBuffer|ReadRawData|insert|putNextEntry)\s*\("
@@ -178,17 +179,18 @@ _LOOP_OUTPUT_CAP_RE = re.compile(
 )
 
 _INT_ARITH_ALLOC_RE = re.compile(
-    r"\b(?:malloc|calloc|realloc|alloca|memcpy|memmove|resize|reserve|new\s+[A-Za-z_]\w*\s*\[)\s*"
-    r"\(?[^;\n]{0,80}(?:\*|<<|\+)"
+    r"(?:\b(?:malloc|calloc|realloc|alloca|memcpy|memmove|new\s+[A-Za-z_]\w*\s*\[)\s*"
+    r"\(?[^;\n]{0,80}(?:\*|<<|\+)|\bresize\s*\([^;\n]{0,80}(?:\*|<<))"
 )
 
 
 def analyze_cpg_structural_patterns(code: str, *, method_name: str = "") -> dict[str, Any]:
     """Detect Yamaguchi-CPG-inspired loop-unbounded-growth & integer-arithmetic-alloc patterns.
 
-    Suppresses fixed-space streaming hash/digest & hex-encoding loops (e.g. `md5`, `fileMD5`,
-    `MessageDigest.update` + `StringBuilder.append(toHexString(...))`) which do not grow
-    unboundedly with input size.
+    Suppresses:
+    - Fixed-space streaming hash/digest & hex-encoding loops (`md5`, `fileMD5`, `MessageDigest`).
+    - Pure in-memory C++ range-based `for (const auto &x : container)` STL copy/transform loops
+      that lack any external stream/IO/raw-allocation growth operation.
     """
     is_hash_helper = bool(
         _HASH_DIGEST_CONTEXT_RE.search(code)
@@ -201,6 +203,8 @@ def analyze_cpg_structural_patterns(code: str, *, method_name: str = "") -> dict
         if _LOOP_OUTPUT_CAP_RE.search(window):
             continue
         if is_hash_helper and not _LOOP_STRONG_IO_OR_ALLOC_RE.search(window):
+            continue
+        if _RANGE_FOR_HEADER_RE.match(m.group(0)) and not _LOOP_STRONG_IO_OR_ALLOC_RE.search(window):
             continue
         if _LOOP_GROWTH_OP_RE.search(window):
             has_unbounded_loop_growth = True

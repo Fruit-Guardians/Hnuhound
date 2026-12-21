@@ -258,7 +258,12 @@ def run_preprocess(
     }
 
 
-def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 40) -> str:
+def render_markdown_report(
+    result: dict[str, Any],
+    *,
+    max_preview_nodes: int = 40,
+    collapse_clusters: bool = True,
+) -> str:
     """Render a compact Markdown index of shards, theory diagnostics, and top nodes."""
     st = result["stats"]
     th = result.get("theory", {})
@@ -496,18 +501,46 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             lines.append(f"| `{sig}` | {cnt} |")
         lines.append("")
 
-    lines.append(f"## Top Ranked Nodes (sorted by `{th.get('sort_by', 'score')}`, showing up to {max_preview_nodes})")
+    cluster_size_map: dict[str, int] = {
+        cl["cluster_id"]: int(cl.get("cluster_size", 1))
+        for cl in (result.get("clusters") or [])
+    }
+    display_nodes: list[SurfaceNode] = []
+    if collapse_clusters:
+        seen_cids: set[str] = set()
+        for n in nodes:
+            cid = str(n.context.get("cluster_id") or "")
+            is_viol = n.logic_verdict.get("status") == "VIOLATED"
+            if cid and not is_viol and cid in seen_cids:
+                continue
+            if cid:
+                seen_cids.add(cid)
+            display_nodes.append(n)
+            if len(display_nodes) >= max_preview_nodes:
+                break
+    else:
+        display_nodes = nodes[:max_preview_nodes]
+
+    collapse_note = ", 1 row per root-cause cluster" if collapse_clusters else ", all cluster members expanded"
+    lines.append(f"## Top Ranked Nodes (sorted by `{th.get('sort_by', 'score')}`{collapse_note}, showing up to {max_preview_nodes})")
     lines.append("> `Score(P)` = posterior vulnerability likelihood (0-100) | `Impact` = potential CWE/CVSS severity (0-100) | `Risk` = expected risk $P^{0.6} \\cdot \\text{Impact}^{0.4}$ (0-100)")
     lines.append("")
     lines.append("| # | CELF# | Lang | Score(P) | Impact | Risk | K3 Logic | ACE | V(G) | File:Lines | Symbol | Top Shapley Driver |")
     lines.append("| ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | --- | --- | --- |")
-    for idx, n in enumerate(nodes[:max_preview_nodes], start=1):
+    for idx, n in enumerate(display_nodes, start=1):
         k3 = n.logic_verdict.get("status", "UNPROVEN")
         ace = n.causal_analysis.get("ace", 0.0)
         vg = n.cs_metrics.get("cyclomatic_complexity", 1)
         celf_r = n.context.get("celf_rank", idx)
         dup_cnt = int(n.context.get("duplicate_count", 1))
-        sym_disp = f"`{n.symbol}` (x{dup_cnt})" if dup_cnt > 1 else f"`{n.symbol}`"
+        cid = str(n.context.get("cluster_id") or "")
+        cl_sz = cluster_size_map.get(cid, 1)
+        badges: list[str] = []
+        if dup_cnt > 1:
+            badges.append(f"dup x{dup_cnt}")
+        if collapse_clusters and cl_sz > 1:
+            badges.append(f"{cid} x{cl_sz}")
+        sym_disp = f"`{n.symbol}` ({', '.join(badges)})" if badges else f"`{n.symbol}`"
         cyb_n = n.context.get("cybernetics") or {}
         d_sc = float(cyb_n.get("score_delta", 0.0))
         score_disp = f"{n.priority_score:.1f} ({d_sc:+.1f})" if abs(d_sc) >= 0.5 else f"{n.priority_score:.1f}"
@@ -530,6 +563,7 @@ def write_outputs(
     include_snippets: bool = True,
     write_fp_diagnosis: bool = False,
     state_path: Path | None = None,
+    collapse_clusters: bool = True,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_payload = {
@@ -583,7 +617,7 @@ def write_outputs(
             encoding="utf-8",
         )
     (out_dir / "report.md").write_text(
-        render_markdown_report(result),
+        render_markdown_report(result, collapse_clusters=collapse_clusters),
         encoding="utf-8",
     )
 
@@ -698,6 +732,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="score",
         help="Display ordering of exported top-K nodes: 'score' (likelihood, default), 'risk' (expected risk P^0.6 * Impact^0.4), 'impact' (potential severity), or 'celf'",
     )
+    p.add_argument(
+        "--expand-clusters",
+        action="store_true",
+        help="Show all duplicate root-cause cluster members in report.md Top Ranked Nodes instead of folding to 1 row per cluster",
+    )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
@@ -766,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         include_snippets=not args.no_snippets,
         write_fp_diagnosis=args.diagnose_fp,
         state_path=args.state,
+        collapse_clusters=not args.expand_clusters,
     )
 
     st = res["stats"]

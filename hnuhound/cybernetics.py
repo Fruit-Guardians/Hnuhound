@@ -75,7 +75,7 @@ def run_internal_fixed_point_refinement(
     directed_edges: list[tuple[str, str]],
     mined_guards: dict[str, int] | None = None,
     *,
-    max_iters: int = 5,
+    max_iters: int = 10,
     tol: float = 0.01,
     damping: float = 0.45,
 ) -> dict[str, Any]:

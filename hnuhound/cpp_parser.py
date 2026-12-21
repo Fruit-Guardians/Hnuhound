@@ -73,7 +73,7 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:OnRemoteRequest|OnRemoteMessageRequest|MessageParcel|HdfSbufRead\w*|"
             r"ReadBuffer|ReadRawData|ReadUnpadBuffer|ReadUint32|ReadInt32|ReadString|"
-            r"ReadFileDescriptor|ReadParcelable|readInplace|readCString)\s*\("
+            r"ReadFileDescriptor|ReadParcelable|readInplace|readCString|Unmarshalling)\s*\("
         ),
     ),
     (
@@ -125,15 +125,15 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         20.0,
         re.compile(
             r"\b(?:inflate|inflateInit\w*|unzReadCurrentFile|ZipEntry|UnzipWithInflated|"
-            r"Unmarshalling|avcodec_\w+|png_read_\w+|jpeg_read_\w+|avifDecoder\w*|Decompress\w*)\s*\("
+            r"avcodec_\w+|png_read_\w+|jpeg_read_\w+|avifDecoder\w*|Decompress\w*)\s*\("
         ),
     ),
     (
         "integer_arith_alloc",
         20.0,
         re.compile(
-            r"\b(?:malloc|calloc|realloc|alloca|memcpy|memmove|resize|reserve|new\s+[A-Za-z_]\w*\s*\[)\s*"
-            r"\(?[^;\n]{0,80}(?:\*|<<|\+)"
+            r"(?:\b(?:malloc|calloc|realloc|alloca|memcpy|memmove|new\s+[A-Za-z_]\w*\s*\[)\s*"
+            r"\(?[^;\n]{0,80}(?:\*|<<|\+)|\bresize\s*\([^;\n]{0,80}(?:\*|<<))"
         ),
     ),
     (
