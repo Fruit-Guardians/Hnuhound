@@ -31,6 +31,7 @@ class SurfaceNode:
     causal_analysis: dict[str, Any] = field(default_factory=dict)
     logic_verdict: dict[str, Any] = field(default_factory=dict)
     shapley_attribution: dict[str, float] = field(default_factory=dict)
+    cs_metrics: dict[str, Any] = field(default_factory=dict)
     snippet: str = ""
 
     @property
@@ -69,6 +70,7 @@ class SurfaceNode:
             "causal_analysis": self.causal_analysis,
             "logic_verdict": self.logic_verdict,
             "shapley_attribution": self.shapley_attribution,
+            "cs_metrics": self.cs_metrics,
         }
         if include_snippet:
             out["snippet"] = self.snippet

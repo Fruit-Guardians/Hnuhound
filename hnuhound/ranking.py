@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .cs_security import (
+    analyze_cpg_structural_patterns,
+    compute_git_churn_prior,
+    compute_halstead_metrics,
+    compute_mccabe_complexity,
+    enrich_interprocedural_callgraph,
+)
 from .math_theory import (
     SIGNAL_PROBS,
     analyze_intra_procedural_causality,
@@ -335,6 +342,7 @@ def rank_and_enrich_nodes(
     compress_snippets: bool = True,
     max_snippet_lines: int = 80,
     use_submodular_selection: bool = True,
+    use_git_churn: bool = True,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
     shards = partition_repo_shards(source_root, rel_files)
@@ -351,12 +359,27 @@ def rank_and_enrich_nodes(
         if sid in shards:
             shards[sid].coupled_shards = [e.to_dict() for e in edges]
 
-    # 2. Per-node Causal Inference (Pearl SCM), Formal Logic (Hoare + Kleene K3),
-    #    Probability Theory (Noisy-OR), Game Theory (exact Shapley), & Token Entropy
+    # 2. Per-node CS/Security metrics (McCabe, Halstead, CPG), Causal Inference (Pearl SCM),
+    #    Formal Logic (Hoare + Kleene K3), Probability Theory (Noisy-OR), Game Theory (exact Shapley)
     for n in nodes:
         raw_code = n.snippet
         exposed = _is_exposed_entry(n)
         n.structural_entropy = code_structural_entropy(raw_code)
+
+        v_g, max_nest = compute_mccabe_complexity(raw_code)
+        hal = compute_halstead_metrics(raw_code)
+        cpg_pat = analyze_cpg_structural_patterns(raw_code)
+        if cpg_pat["unbounded_loop_growth"] and "unbounded_loop_growth" not in n.signals:
+            n.signals.append("unbounded_loop_growth")
+        if cpg_pat["int_arith_before_alloc_or_copy"] and "integer_arith_alloc" not in n.signals:
+            n.signals.append("integer_arith_alloc")
+
+        n.cs_metrics = {
+            "cyclomatic_complexity": v_g,
+            "max_nesting_depth": max_nest,
+            "halstead": hal.to_dict(),
+            "cpg_patterns": cpg_pat,
+        }
 
         causal = analyze_intra_procedural_causality(raw_code, has_external_entry=exposed)
         n.causal_analysis = causal.to_dict()
@@ -389,12 +412,13 @@ def rank_and_enrich_nodes(
         n.prior_probability = p_prior
         n.shapley_attribution = exact_noisy_or_shapley(feat_probs)
 
-        # Combine calibrated probabilistic score + causal ACE + Hoare K3 logic status
+        # Combine calibrated probabilistic score + causal ACE + Hoare K3 + McCabe/Halstead complexity prior
         k3_delta = 14.0 if logic.status == "VIOLATED" else (-8.0 if logic.status == "SATISFIED" else 0.0)
         causal_delta = round(causal.ace * 25.0, 2)
         entropy_bonus = round(min(4.0, n.structural_entropy * 1.5), 2)
+        complexity_bonus = round(min(6.0, 1.4 * math.log1p(max(0, v_g - 1)) + min(2.5, hal.estimated_bugs * 3.0)), 2)
         n.priority_score = round(
-            max(1.0, p_prior * 70.0 + 0.30 * n.priority_score + k3_delta + causal_delta + entropy_bonus),
+            max(1.0, p_prior * 70.0 + 0.30 * n.priority_score + k3_delta + causal_delta + entropy_bonus + complexity_bonus),
             2,
         )
 
@@ -434,6 +458,19 @@ def rank_and_enrich_nodes(
                 n.priority_score = round(n.priority_score + bonus, 2)
                 n.guard_inconsistency_bits = bits
                 n.context["eb_sibling_guard_posterior"] = p_post
+
+    # 4b. CS & Security: 1-hop Inter-Procedural Call-Graph Risk Propagation & Nagappan-Ball Git Churn Prior
+    cg_stats = enrich_interprocedural_callgraph(nodes)
+    churn_files_hit = 0
+    if use_git_churn and nodes:
+        churn_map = compute_git_churn_prior(source_root)
+        if churn_map:
+            for n in nodes:
+                ch = churn_map.get(n.file_path)
+                if ch is not None:
+                    n.priority_score = round(n.priority_score + ch["churn_bonus"], 2)
+                    n.context["git_churn"] = ch
+                    churn_files_hit += 1
 
     # 5. Measure Theory (Radon-Nikodym density) & Game Theory (Strong Stackelberg Equilibrium)
     shard_risk_mass: dict[str, float] = {sid: 0.0 for sid in shards}
@@ -491,6 +528,8 @@ def rank_and_enrich_nodes(
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
         "logic_k3_distribution": dict(k3_counts),
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
+        "call_graph": cg_stats,
+        "git_churn_nodes_enriched": churn_files_hit,
         "selection_algorithm": "celf_monotone_submodular" if use_submodular_selection else "linear_sort",
         "stackelberg_total_budget": round(stackelberg_budget, 3),
     }

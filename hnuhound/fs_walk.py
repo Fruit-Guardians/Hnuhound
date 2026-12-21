@@ -186,6 +186,8 @@ class MultiLangRepoIndex:
     """Categorized single-pass inventory of Java/Kotlin, C/C++, JS/TS, and PHP files."""
 
     source_root: Path
+    is_single_file: bool = False
+    single_file_path: Path | None = None
     java_files: list[Path] = field(default_factory=list)
     kotlin_files: list[Path] = field(default_factory=list)
     c_files: list[Path] = field(default_factory=list)
@@ -242,20 +244,48 @@ def index_sources(
     max_files: int | None = None,
     explicit_manifest: Path | None = None,
 ) -> MultiLangRepoIndex:
-    """Walk `source_root` with in-place directory pruning for Java, C/C++, JS/TS, and PHP."""
-    resolved_root = source_root.resolve()
+    """Walk a directory OR index a single source file for Java, C/C++, JS/TS, and PHP."""
+    resolved = source_root.resolve()
     langs = parse_language_selection(languages)
     want_java = "java" in langs
     want_cpp = "cpp" in langs
     want_js = "js" in langs
     want_php = "php" in langs
 
+    if not resolved.exists():
+        return MultiLangRepoIndex(source_root=resolved)
+
+    # First-class single-file mode
+    if resolved.is_file():
+        parent_dir = resolved.parent
+        idx = MultiLangRepoIndex(
+            source_root=parent_dir,
+            is_single_file=True,
+            single_file_path=resolved,
+            manifest_path=discover_manifest(parent_dir, explicit_manifest) if want_java else None,
+        )
+        ext = resolved.suffix.lower()
+        if want_java and ext == ".java":
+            idx.java_files.append(resolved)
+        elif want_java and ext == ".kt":
+            idx.kotlin_files.append(resolved)
+        elif want_cpp and ext in C_SRC_EXTS:
+            idx.c_files.append(resolved)
+        elif want_cpp and ext in CPP_SRC_EXTS:
+            idx.cpp_files.append(resolved)
+        elif want_cpp and ext in HEADER_EXTS:
+            idx.header_files.append(resolved)
+        elif want_js and ext in JS_TS_EXTS:
+            idx.js_ts_files.append(resolved)
+        elif want_php and ext in PHP_EXTS:
+            idx.php_files.append(resolved)
+        return idx
+
+    resolved_root = resolved
     idx = MultiLangRepoIndex(
         source_root=resolved_root,
         manifest_path=discover_manifest(resolved_root, explicit_manifest) if want_java else None,
     )
-    if not resolved_root.exists():
-        return idx
 
     skip_names = set(ALWAYS_SKIP_DIRS)
     if not include_tests:

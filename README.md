@@ -25,6 +25,22 @@
    - **Tambe (2011) Strong Stackelberg Security Game**：通过精确注水二分求解各分片的最优攻防均衡覆盖率 $x_t^*$ 与推荐审查配额。
 6. **逻辑学（Formal Logic）**：
    - **Hoare 前置条件 + Kleene 三值逻辑 $K_3$（`VIOLATED` / `UNPROVEN` / `SATISFIED`）+ Horn 子句推理**：显式检出违背安全前置条件的反模式，并区分已防护与待核验节点。
+7. **计算机科学与软件安全（CS & Software Security）**：
+   - **McCabe (1976) 圈复杂度 $V(G)$ & Halstead (1977) 软件科学指标（体积 $V$、难度 $D$、估算缺陷 $B=V/3000$）**。
+   - **Yamaguchi et al. (2014) 类 CPG 结构模式**：检出循环无上限输出/增长（CWE-400/770）与分配/拷贝前整数算术（CWE-190）。
+   - **一跳过程间调用图传播** + **Nagappan & Ball (2005) Git 变动/修复密度先验**（自动检测 Git 仓库，可用 `--no-git-churn` 关闭）。
+
+## 单文件 & 多文件模式
+
+`--sources` 同时支持**整个源码目录**和**单个源码文件**（`.java`/`.c`/`.cpp`/`.h`/`.js`/`.ts`/`.php`）：
+
+```bash
+# 多文件目录全语言扫描
+python -m hnuhound --sources /path/to/repo --out-dir ./preprocess_out
+
+# 单文件直接预处理（自动识别语言与所在目录 Git 历史）
+python -m hnuhound --sources /path/to/zip_file.cpp --out-dir ./preprocess_out
+```
 
 ## 支持语言与过滤特性
 

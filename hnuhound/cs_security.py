@@ -1,0 +1,381 @@
+"""Computer Science & Software Security analysis primitives for Hnuhound.
+
+Zero-dependency implementations grounded in classic CS & Security papers:
+
+1. McCabe (1976), IEEE TSE — *A Complexity Measure*:
+   Cyclomatic complexity V(G) = 1 + decision_points and maximum brace nesting depth.
+
+2. Halstead (1977) — *Elements of Software Science*:
+   Operator/operand vocabulary (n1, n2), length (N1, N2), volume V, difficulty D,
+   and Halstead estimated defect prior B = V / 3000.
+
+3. Yamaguchi et al. (2014), IEEE S&P (Test of Time) — *Modeling and Discovering
+   Vulnerabilities with Code Property Graphs* & Reps, Horwitz & Sagiv (1995) IFDS:
+   - Lightweight CPG-style loop-growth & integer-arithmetic-before-alloc/copy detectors.
+   - Fast 1-hop inter-procedural call-graph propagation (entries calling risky callees).
+
+4. Nagappan & Ball (2005), ICSE & Shin et al. (2011), IEEE TSE — *Relative Code
+   Churn & Complexity Indicators of Software Vulnerabilities*:
+   Optional bounded-time Git churn & bugfix-density prior when scanning a Git repo.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import subprocess
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .models import SurfaceNode
+
+# ---------------------------------------------------------------------------
+# 1. McCabe (1976) Cyclomatic Complexity & Nesting Depth
+# ---------------------------------------------------------------------------
+
+_DECISION_TOKEN_RE = re.compile(
+    r"\b(?:if|else\s+if|elseif|for|foreach|while|case|catch)\b|&&|\|\||\?(?!\s*:|\.)"
+)
+
+
+def compute_mccabe_complexity(code: str) -> tuple[int, int]:
+    """Compute McCabe cyclomatic complexity V(G) and max brace nesting depth.
+
+    Returns `(cyclomatic_complexity, max_nesting_depth)`.
+    """
+    if not code:
+        return 1, 0
+    decisions = len(_DECISION_TOKEN_RE.findall(code))
+    v_g = 1 + decisions
+
+    depth = 0
+    max_depth = 0
+    in_str = ""
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = ""
+        else:
+            if ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+                if depth > max_depth:
+                    max_depth = depth
+            elif ch == "}":
+                depth = max(0, depth - 1)
+        i += 1
+    # Subtract 1 for the outer function body brace itself
+    return v_g, max(0, max_depth - 1)
+
+
+# ---------------------------------------------------------------------------
+# 2. Halstead (1977) Software Science Metrics
+# ---------------------------------------------------------------------------
+
+_HALSTEAD_OPERATOR_RE = re.compile(
+    r"===|!==|==|!=|<=|>=|&&|\|\||<<|>>|->|::|\+=|-=|\*=|/=|%=|\+\+|--|"
+    r"[+\-*/%&|^~!<>?:=]|"
+    r"\b(?:if|else|elseif|for|foreach|while|switch|case|return|try|catch|throw|new|delete|sizeof|await|yield)\b"
+)
+_HALSTEAD_OPERAND_RE = re.compile(
+    r"\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\$?[A-Za-z_]\w*"
+)
+_HALSTEAD_KEYWORDS = frozenset(
+    {
+        "if", "else", "elseif", "for", "foreach", "while", "switch", "case", "return",
+        "try", "catch", "throw", "new", "delete", "sizeof", "await", "yield", "break",
+        "continue", "public", "private", "protected", "static", "final", "const", "void",
+        "class", "struct", "namespace", "function", "async", "export", "default",
+    }
+)
+
+
+@dataclass(slots=True)
+class HalsteadMetrics:
+    """Halstead (1977) Software Science metrics."""
+
+    unique_operators: int
+    unique_operands: int
+    total_operators: int
+    total_operands: int
+    volume: float
+    difficulty: float
+    effort: float
+    estimated_bugs: float  # V / 3000
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n1": self.unique_operators,
+            "n2": self.unique_operands,
+            "N1": self.total_operators,
+            "N2": self.total_operands,
+            "volume": self.volume,
+            "difficulty": self.difficulty,
+            "effort": self.effort,
+            "estimated_bugs": self.estimated_bugs,
+        }
+
+
+def compute_halstead_metrics(code: str) -> HalsteadMetrics:
+    """Compute Halstead Volume V, Difficulty D, Effort E, and Defect Prior B = V/3000."""
+    ops = _HALSTEAD_OPERATOR_RE.findall(code)
+    raw_operands = _HALSTEAD_OPERAND_RE.findall(code)
+    operands = [t for t in raw_operands if t not in _HALSTEAD_KEYWORDS]
+
+    n1 = len(set(ops))
+    n2 = len(set(operands))
+    cap_n1 = len(ops)
+    cap_n2 = len(operands)
+    vocab = max(2, n1 + n2)
+    length = cap_n1 + cap_n2
+    volume = length * math.log2(vocab) if length > 0 else 0.0
+    difficulty = (n1 / 2.0) * (cap_n2 / float(max(1, n2))) if n1 > 0 else 0.0
+    effort = volume * difficulty
+    est_bugs = volume / 3000.0
+
+    return HalsteadMetrics(
+        unique_operators=n1,
+        unique_operands=n2,
+        total_operators=cap_n1,
+        total_operands=cap_n2,
+        volume=round(volume, 2),
+        difficulty=round(difficulty, 2),
+        effort=round(effort, 2),
+        estimated_bugs=round(est_bugs, 4),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Yamaguchi (2014) CPG-Style Structural Defect Patterns
+# ---------------------------------------------------------------------------
+
+_LOOP_HEADER_RE = re.compile(r"\b(?:while|for)\s*\([^;\n]{1,160}\)\s*\{")
+_LOOP_GROWTH_OP_RE = re.compile(
+    r"\b(?:inflate|unzReadCurrentFile|write|fwrite|push_back|emplace_back|append|"
+    r"realloc|malloc|calloc|memcpy|memmove|read|fread|ReadBuffer|ReadRawData|insert)\s*\("
+)
+_LOOP_OUTPUT_CAP_RE = re.compile(
+    r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|limit|totalWritten|totalOut|outputLimit|maxBytes|maxSize)\b"
+)
+
+_INT_ARITH_ALLOC_RE = re.compile(
+    r"\b(?:malloc|calloc|realloc|alloca|memcpy|memmove|resize|reserve|new\s+[A-Za-z_]\w*\s*\[)\s*"
+    r"\(?[^;\n]{0,80}(?:\*|<<|\+)"
+)
+
+
+def analyze_cpg_structural_patterns(code: str) -> dict[str, Any]:
+    """Detect Yamaguchi-CPG-inspired loop-unbounded-growth & integer-arithmetic-alloc patterns."""
+    has_unbounded_loop_growth = False
+    for m in _LOOP_HEADER_RE.finditer(code):
+        # Inspect window up to 40 lines / 1800 chars after loop header
+        window = code[m.start() : min(len(code), m.start() + 1800)]
+        if _LOOP_GROWTH_OP_RE.search(window) and not _LOOP_OUTPUT_CAP_RE.search(window):
+            has_unbounded_loop_growth = True
+            break
+
+    has_int_arith_alloc = bool(_INT_ARITH_ALLOC_RE.search(code))
+    return {
+        "unbounded_loop_growth": has_unbounded_loop_growth,
+        "int_arith_before_alloc_or_copy": has_int_arith_alloc,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Lightweight 1-Hop Inter-Procedural Call Graph (IFDS / Taint Proximity)
+# ---------------------------------------------------------------------------
+
+_CALL_INVOCATION_RE = re.compile(r"\b([A-Za-z_]\w{2,})\s*\(")
+_CALL_IGNORE = frozenset(
+    {
+        "if", "for", "while", "switch", "catch", "return", "sizeof", "typeof", "new",
+        "static_cast", "reinterpret_cast", "const_cast", "dynamic_cast", "std",
+        "get", "set", "add", "put", "run", "log", "str", "len", "size", "empty",
+        "clear", "close", "open", "read", "write", "begin", "end", "find", "push_back",
+        "emplace_back", "toString", "equals", "valueOf", "format", "print", "println",
+        "printf", "snprintf", "HILOG_INFO", "HILOG_ERROR", "HILOG_WARN", "HILOG_DEBUG",
+        "APP_LOGI", "APP_LOGE", "APP_LOGW", "APP_LOGD",
+    }
+)
+
+
+def enrich_interprocedural_callgraph(nodes: list[SurfaceNode]) -> dict[str, Any]:
+    """Build a fast 1-hop symbol call graph over extracted nodes.
+
+    Propagates risk from high-risk callees to their callers (especially entry points)
+    and computes fan-in / fan-out centrality metrics.
+    """
+    if len(nodes) < 2:
+        return {"edges": 0, "propagated_callers": 0}
+
+    # Index method_name -> list of nodes (ignore very short / ambiguous names)
+    name_to_nodes: dict[str, list[SurfaceNode]] = {}
+    for n in nodes:
+        bare = n.method_name.rsplit("::", 1)[-1]
+        if len(bare) >= 4 and bare not in _CALL_IGNORE and not bare.startswith("<"):
+            name_to_nodes.setdefault(bare, []).append(n)
+
+    caller_counts: Counter[str] = Counter()
+    callee_links: dict[str, list[SurfaceNode]] = {}
+    total_edges = 0
+
+    for caller in nodes:
+        raw_calls = set(_CALL_INVOCATION_RE.findall(caller.snippet))
+        bare_self = caller.method_name.rsplit("::", 1)[-1]
+        raw_calls.discard(bare_self)
+        linked: list[SurfaceNode] = []
+        for sym in raw_calls:
+            targets = name_to_nodes.get(sym)
+            if not targets or len(targets) > 4:
+                continue
+            for tgt in targets:
+                if tgt.node_id == caller.node_id:
+                    continue
+                linked.append(tgt)
+                caller_counts[tgt.node_id] += 1
+                total_edges += 1
+        if linked:
+            callee_links[caller.node_id] = linked
+
+    propagated = 0
+    for n in nodes:
+        fan_in = caller_counts.get(n.node_id, 0)
+        callees = callee_links.get(n.node_id, [])
+        risky_callees = sorted(
+            callees,
+            key=lambda c: -c.priority_score,
+        )[:4]
+        cg_info: dict[str, Any] = {
+            "fan_in": fan_in,
+            "fan_out": len(callees),
+            "risky_callees": [
+                {"symbol": c.symbol, "file_path": c.file_path, "score": c.priority_score}
+                for c in risky_callees
+            ],
+        }
+        n.context["call_graph"] = cg_info
+
+        # Inter-procedural boost: calling a high-risk sink function elevates the caller's triage score
+        if risky_callees:
+            max_callee_score = risky_callees[0].priority_score
+            boost = round(min(10.0, max_callee_score * 0.12), 2)
+            if boost > 0.0:
+                n.priority_score = round(n.priority_score + boost, 2)
+                n.context["call_graph"]["propagated_boost"] = boost
+                propagated += 1
+
+    return {"edges": total_edges, "propagated_callers": propagated}
+
+
+# ---------------------------------------------------------------------------
+# 5. Nagappan & Ball (2005) / Shin et al. (2011) Git Churn & Bugfix Prior
+# ---------------------------------------------------------------------------
+
+_FIX_SUBJECT_RE = re.compile(
+    r"\b(?:fix|bug|cve|crash|overflow|oob|uaf|null|nullptr|leak|race|deadlock|dos|security|vuln|sanitiz|check)\b",
+    re.IGNORECASE,
+)
+
+
+def compute_git_churn_prior(
+    source_root: Path,
+    *,
+    max_commits: int = 800,
+    timeout_sec: float = 2.5,
+) -> dict[str, dict[str, Any]]:
+    """Compute per-file Nagappan-Ball relative churn & bugfix-commit density (optional, bounded time).
+
+    Silently returns `{}` if `source_root` is not inside a Git repository or if git times out.
+    """
+    git_dir = source_root if source_root.is_dir() else source_root.parent
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(git_dir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if top.returncode != 0:
+            return {}
+        repo_top = Path(top.stdout.strip()).resolve()
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_top),
+                "log",
+                f"-n{max_commits}",
+                "--no-renames",
+                "--format=@@@%s",
+                "--name-only",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return {}
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+    resolved_src = (source_root if source_root.is_dir() else source_root.parent).resolve()
+    try:
+        prefix = resolved_src.relative_to(repo_top).as_posix()
+        if prefix == ".":
+            prefix = ""
+    except ValueError:
+        prefix = ""
+
+    touch_counts: Counter[str] = Counter()
+    fix_counts: Counter[str] = Counter()
+    cur_is_fix = False
+
+    for line in proc.stdout.splitlines():
+        if line.startswith("@@@"):
+            cur_is_fix = bool(_FIX_SUBJECT_RE.search(line[3:]))
+            continue
+        fp = line.strip().replace("\\", "/")
+        if not fp:
+            continue
+        if prefix:
+            if not fp.startswith(prefix + "/"):
+                continue
+            rel = fp[len(prefix) + 1 :]
+        else:
+            rel = fp
+        touch_counts[rel] += 1
+        if cur_is_fix:
+            fix_counts[rel] += 1
+
+    if not touch_counts:
+        return {}
+
+    max_touches = max(touch_counts.values())
+    out: dict[str, dict[str, Any]] = {}
+    for rel, touches in touch_counts.items():
+        fixes = fix_counts.get(rel, 0)
+        rel_churn = touches / float(max(1, max_touches))
+        fix_density = fixes / float(touches)
+        # Smooth log-scaled churn bonus in [0, 8.0]
+        bonus = round(min(8.0, 2.5 * math.log1p(touches) * (0.5 + 0.5 * fix_density)), 2)
+        out[rel] = {
+            "commits": touches,
+            "fix_commits": fixes,
+            "relative_churn": round(rel_churn, 4),
+            "fix_density": round(fix_density, 3),
+            "churn_bonus": bonus,
+        }
+    return out

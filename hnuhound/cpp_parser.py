@@ -17,8 +17,8 @@ NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w:]*)\s*\{", re.MULTILIN
 
 # Matches K&R and Allman multi-line C/C++ function/method definitions (including template qualifiers).
 CPP_FUNC_DEF_RE = re.compile(
-    r"^[ \t]*(?:(?:static|inline|virtual|constexpr|extern|explicit|friend|JNIEXPORT)\s+)*"
-    r"(?:[\w:<>&*,\s]+?[ \t]+)"
+    r"^[ \t]*(?:(?:static|inline|virtual|constexpr|extern|explicit|friend|JNIEXPORT)[ \t]+)*"
+    r"(?:[\w:<>&*,][ \t\w:<>&*,]{0,120}?[ \t]+)"
     r"(?:JNICALL[ \t]+)?"
     r"((?:[A-Za-z_]\w*(?:<[^<>;{}\r\n]{1,80}>)?::)*~?[A-Za-z_]\w*)[ \t]*"
     r"\(([^;{}]{0,600})\)[ \t]*(?:const[ \t]*)?(?:override[ \t]*)?(?:final[ \t]*)?"
@@ -118,6 +118,22 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(
             r"\bcJSON_GetObjectItem\s*\(|"
             r"(?:\.at\s*\(\s*\"[^\"\n]{1,64}\"\s*\)|\.get\s*<\s*(?:std::)?(?:string|int\w*|uint\w*|bool)\s*>\s*\(\s*\))"
+        ),
+    ),
+    (
+        "stream_archive_decode",
+        20.0,
+        re.compile(
+            r"\b(?:inflate|inflateInit\w*|unzReadCurrentFile|ZipEntry|UnzipWithInflated|"
+            r"Unmarshalling|avcodec_\w+|png_read_\w+|jpeg_read_\w+|avifDecoder\w*|Decompress\w*)\s*\("
+        ),
+    ),
+    (
+        "integer_arith_alloc",
+        20.0,
+        re.compile(
+            r"\b(?:malloc|calloc|realloc|alloca|memcpy|memmove|resize|reserve|new\s+[A-Za-z_]\w*\s*\[)\s*"
+            r"\(?[^;\n]{0,80}(?:\*|<<|\+)"
         ),
     ),
     (

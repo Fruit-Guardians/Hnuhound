@@ -10,6 +10,7 @@ Hnuhound 的静态代码预处理排序与切片引擎（`hnuhound/math_theory.p
 | **因果论** | Pearl (2009) *Causality*；Halpern & Pearl (2005) *Actual Causality* | 仅凭“命中危险函数名”导致常量参数/已消毒路径误报过高 | `analyze_intra_procedural_causality`（SCM + 反事实 ACE） |
 | **博弈论** | Shapley (1953) *A Value for n-Person Games*；Tambe (2011) *Security and Game Theory*（Strong Stackelberg Equilibrium） | 节点排序分不可解释、多模块审计配额缺乏最优攻防资源分配依据 | `exact_noisy_or_shapley`（$O(|S|^2)$ 精确解）、`solve_stackelberg_allocation` |
 | **逻辑学** | Hoare (1969) *An Axiomatic Basis for Computer Programming*；Kleene (1952) 三值逻辑 $K_3$；Engler et al. (2001) *Bugs as Deviant Behavior* | 缺乏显式安全前置条件规约，无法区分“已证违背 / 未知待审 / 已有防护” | `evaluate_hoare_k3_logic`（$K_3$ + Horn 子句推理） |
+| **计算机科学与软件安全** | McCabe (1976) *A Complexity Measure*；Halstead (1977) *Elements of Software Science*；Yamaguchi et al. (2014) *Code Property Graphs* (IEEE S&P)；Reps et al. (1995) *IFDS*；Nagappan & Ball (2005) / Shin et al. (2011) *Code Churn* | 单靠正则漏掉循环无上限增长、整数溢出分配、跨函数调用传播与高频修复热点 | `compute_mccabe_complexity`、`compute_halstead_metrics`、`analyze_cpg_structural_patterns`、`enrich_interprocedural_callgraph`、`compute_git_churn_prior` |
 
 ---
 
@@ -90,3 +91,19 @@ $$\min_{x} \max_{t \in \mathcal{T}} \bigl[(1 - x_t) R_a(t) - x_t C_a(t)\bigr]$$
 
 ### 6.1 Hoare 安全前置条件与 Kleene 三值逻辑 $K_3$（Hoare, 1969; Kleene, 1952）
 为每类高风险信号绑定显式 Hoare 前置条件义务 $\{P_{\text{safe}}\}\;\text{sink}\;\{Q\}$（如路径操作要求规范化与前缀约束、SQL 要求参数化绑定、IPC 要求调用者鉴权），在 Kleene 三值逻辑 $K_3 = \{\text{VIOLATED}, \text{UNPROVEN}, \text{SATISFIED}\}$ 下求合取真值（`VIOLATED` 支配 `UNPROVEN` 支配 `SATISFIED`），并触发 Horn 子句推导规则输出可审计的逻辑判定结论。
+
+---
+
+## 7. 计算机科学与软件安全（CS & Software Security）
+
+### 7.1 McCabe 圈复杂度与 Halstead 软件科学（McCabe, 1976; Halstead, 1977）
+- **圈复杂度**：$V(G) = 1 + \#\text{决策谓词}$，联合最大花括号嵌套深度度量控制流复杂性。
+- **Halstead 指标**：统计运算符与操作数的词表 $(n_1, n_2)$ 与长度 $(N_1, N_2)$，计算程序体积 $V = N\log_2(n_1+n_2)$、难度 $D$ 与经典估算缺陷先验 $B = V / 3000$。
+
+### 7.2 类 CPG 结构模式与一跳过程间调用图传播（Yamaguchi et al., 2014; Reps et al., 1995）
+- **循环无上限资源增长（CWE-400/770）**：检出 `while/for` 循环体内包含 `inflate`/`write`/`push_back`/`realloc`/`read` 且缺乏输出上限守卫的结构模式。
+- **分配/拷贝前整数算术（CWE-190）**：检出乘法/位移/加法表达式直接进入 `malloc`/`calloc`/`memcpy`/`resize`/`new[]` 的模式。
+- **一跳过程间调用图**：统计各节点扇入/扇出（`fan_in`/`fan_out`），并将高危被调函数（callee）的风险分按比例反向传播到其入口调用者（caller）。
+
+### 7.3 相对代码变动与缺陷修复密度（Nagappan & Ball, 2005; Shin et al., 2011）
+当目标路径位于 Git 仓库中时，在严格限时（默认 2.5s、`git log -n800`）内统计每个文件的历史提交次数与修复提交密度，赋予平滑对数先验加成（可通过 `--no-git-churn` 关闭）。

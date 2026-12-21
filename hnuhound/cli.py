@@ -36,6 +36,7 @@ def run_preprocess(
     compress_snippets: bool = True,
     max_snippet_lines: int = 80,
     use_submodular_selection: bool = True,
+    use_git_churn: bool = True,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline."""
     t0 = time.perf_counter()
@@ -87,6 +88,7 @@ def run_preprocess(
         compress_snippets=compress_snippets,
         max_snippet_lines=max_snippet_lines,
         use_submodular_selection=use_submodular_selection,
+        use_git_churn=use_git_churn,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -99,7 +101,8 @@ def run_preprocess(
 
     return {
         "stats": {
-            "source_root": str(repo_index.source_root),
+            "source_root": str(repo_index.single_file_path if repo_index.is_single_file else repo_index.source_root),
+            "input_mode": "single_file" if repo_index.is_single_file else "directory",
             "languages_mode": languages,
             "manifest_path": str(repo_index.manifest_path) if repo_index.manifest_path else None,
             "java_files_scanned": len(repo_index.java_files),
@@ -143,7 +146,7 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         "# Hnuhound Static Preprocessing Report",
         "",
         "## Overview",
-        f"- **Source root**: `{st['source_root']}`",
+        f"- **Source target**: `{st['source_root']}` (mode: `{st.get('input_mode', 'directory')}`)",
         f"- **Languages mode**: `{st['languages_mode']}`",
         (
             f"- **Files scanned**: Java `{st['java_files_scanned']}` | "
@@ -155,6 +158,7 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         ),
         f"- **Manifest**: `{st['manifest_path'] or 'None'}`",
         f"- **Shards**: `{st['shards_count']}` (2D structural-entropy coupled pairs: `{th.get('coupled_shard_pairs', 0)}`)",
+        f"- **Call graph & Git churn**: `{th.get('call_graph', {})}` | git-churn enriched nodes: `{th.get('git_churn_nodes_enriched', 0)}`",
         f"- **Total tagged functions/methods**: `{st['total_nodes']}` (exported top-K: `{st['exported_nodes']}`, selection: `{th.get('selection_algorithm', 'celf')}`)",
         f"- **Nodes by language**: `{st['nodes_by_language']}`",
         f"- **Kleene K3 logic distribution**: `{th.get('logic_k3_distribution', {})}`",
@@ -197,18 +201,19 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         lines.append("")
 
     lines.append(f"## Top Ranked Nodes (showing up to {max_preview_nodes})")
-    lines.append("| # | Lang | Score | P(prior) | K3 Logic | Causal ACE | File:Lines | Symbol | Top Shapley Driver |")
-    lines.append("| ---: | :---: | ---: | ---: | :---: | ---: | --- | --- | --- |")
+    lines.append("| # | Lang | Score | P(prior) | K3 Logic | ACE | V(G) | File:Lines | Symbol | Top Shapley Driver |")
+    lines.append("| ---: | :---: | ---: | ---: | :---: | ---: | ---: | --- | --- | --- |")
     for idx, n in enumerate(nodes[:max_preview_nodes], start=1):
         k3 = n.logic_verdict.get("status", "UNPROVEN")
         ace = n.causal_analysis.get("ace", 0.0)
+        vg = n.cs_metrics.get("cyclomatic_complexity", 1)
         top_driver = "-"
         if n.shapley_attribution:
             k_best, v_best = max(n.shapley_attribution.items(), key=lambda kv: kv[1])
             top_driver = f"`{k_best}` ({v_best:.2f})"
         lines.append(
             f"| {idx} | `{n.language}` | {n.priority_score:.1f} | {n.prior_probability:.2f} | "
-            f"`{k3}` | {ace:+.2f} | `{n.file_path}:{n.start_line}-{n.end_line}` | `{n.symbol}` | {top_driver} |"
+            f"`{k3}` | {ace:+.2f} | {vg} | `{n.file_path}:{n.start_line}-{n.end_line}` | `{n.symbol}` | {top_driver} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -248,7 +253,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="hnuhound",
         description="Hnuhound: Six-pillar mathematically grounded Java/Android, C/C++, JS/TS & PHP static preprocessor.",
     )
-    p.add_argument("--sources", required=True, type=Path, help="Path to source root directory")
+    p.add_argument("--sources", required=True, type=Path, help="Path to a source directory OR a single source file")
     p.add_argument(
         "--languages",
         default="all",
@@ -280,6 +285,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use plain score sorting instead of CELF monotone submodular top-K selection",
     )
+    p.add_argument(
+        "--no-git-churn",
+        action="store_true",
+        help="Disable optional Nagappan-Ball Git churn & bugfix-density prior",
+    )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
@@ -290,7 +300,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if not args.sources.exists():
-        print(f"[ERROR] Source directory not found: {args.sources}", file=sys.stderr)
+        print(f"[ERROR] Source path not found: {args.sources}", file=sys.stderr)
         return 2
 
     res = run_preprocess(
@@ -308,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         compress_snippets=not args.no_compress,
         max_snippet_lines=args.max_snippet_lines,
         use_submodular_selection=not args.no_submodular,
+        use_git_churn=not args.no_git_churn,
     )
     write_outputs(res, args.out_dir, include_snippets=not args.no_snippets)
 

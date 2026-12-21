@@ -280,6 +280,9 @@ SIGNAL_PROBS: dict[str, float] = {
     "kernel_driver_io": 0.54,
     "ipc_deserialization": 0.52,
     "unsafe_mem_copy": 0.50,
+    "integer_arith_alloc": 0.52,
+    "unbounded_loop_growth": 0.50,
+    "stream_archive_decode": 0.44,
     # Medium-high primitives
     "tls_crypto_config": 0.46,
     "sql_query": 0.48,
@@ -592,6 +595,8 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "sql_query": ("PREPARED_STATEMENT_BINDING", re.compile(r"\b(?:prepare\s*\(|bindParam|bindValue|bind_param)\b", re.I)),
     "sql_nosql_query": ("PARAMETERIZED_QUERY_BINDING", re.compile(r"\b(?:replacements|bind|params|prepared)\b", re.I)),
     "unsafe_mem_copy": ("BOUNDS_AND_NULL_PRECONDITION", re.compile(r"(?:nullptr|NULL|sizeof\s*\(|<=?\s*sizeof|memcpy_s|strncpy_s)", re.I)),
+    "integer_arith_alloc": ("INTEGER_OVERFLOW_PRECONDITION", re.compile(r"(?:INT_MAX|UINT32_MAX|SIZE_MAX|__builtin_mul_overflow|SafeMul|CheckOverflow)", re.I)),
+    "unbounded_loop_growth": ("LOOP_CUMULATIVE_OUTPUT_CAP", re.compile(r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|outputLimit|totalWritten|maxBytes|maxSize)\b")),
     "ipc_deserialization": ("CALLER_AUTH_PRECONDITION", re.compile(r"\b(?:VerifyPermission|CheckPermission|CheckCallingPermission|GetCallingUid|GetCallingTokenId|IsSystemApp)\b")),
     "exported_entry_lifecycle": ("CALLER_PERMISSION_OR_INTENT_CHECK", re.compile(r"\b(?:checkCallingPermission|getCallingPackage|verifySignature|isValid|equalsIgnoreCase)\b", re.I)),
     "deserialization": ("CLASS_ALLOWLIST_PRECONDITION", re.compile(r"\ballowed_classes\b|\bObjectInputFilter\b", re.I)),
