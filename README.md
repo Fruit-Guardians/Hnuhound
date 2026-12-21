@@ -10,7 +10,7 @@
 
 1. **信息论（Information Theory）**：
    - **Li & Pan (2016) 二维结构熵（$\Delta H^{2D}$）**：构建跨 Java/C++/JS/PHP 的 import/include 依赖图，自动识别 $\Delta H^{2D} < 0$ 的强耦合分片对。
-   - **Tishby 信息瓶颈（IB）切片压缩**：保留精确行号与汇点变量的 **1-hop 反向数据依赖赋值行**，折叠低信息量日志与注释。
+   - **Tishby 信息瓶颈（IB）切片压缩（2-hop 数据流依赖）**：保留精确行号与汇点变量的 **2-hop 反向数据依赖赋值链**（如 `raw -> mid -> sink`），默认窗口扩展至 100 行，折叠低信息量日志与注释。
    - **Shannon Surprisal & Token 结构熵**：对全仓罕见风险原语自动提权。
 2. **概率论（Probability Theory）**：
    - **Pearl (1988) Noisy-OR + 贝叶斯对数几率（Log-Odds）统一校准**：消除多维度重复计分，输出严格有界在 `(0, 100)` 的跨语言统一后验风险分与 `llr_breakdown`。
@@ -47,9 +47,10 @@
     - **离散时间卡尔曼 / 贝叶斯对数几率状态机（`--runtime-trace` + `--state`）**：为每个节点维护潜状态 $(\hat{\theta}_i(t), \sigma_i^2(t))$，兼容通用 `JSON/JSONL` 事件（崩溃/Sanitizer、Hook 实参熵/污点、覆盖命中/冷分支、运行时校验触发）、标准 `LCOV .info` 覆盖率文件及 C/C++/Java 崩溃堆栈文本，按卡尔曼增益 $K_i = \sigma_i^2 / (\sigma_i^2 + R_k)$ 动态修正评分并收缩不确定度。
     - **李雅普诺夫稳定阻尼图扩散**：将观测误差 $\Delta\theta_i$ 按度归一化阻尼系数沿调用图与根因簇平滑扩散（谱半径 $< 1$，不振荡发散），并自动撤销已被运行时证伪的静态反证。
     - **期望信息增益主动探测控制器（`next_probes.json`）**：按 $\text{EIG}(i) = \sigma_i \cdot (\text{Impact}_i / 100) \cdot (0.35 + 0.65 \cdot 4 P_i (1 - P_i))$ 推荐下一轮最值得动态 Hook / Fuzz / 覆盖验证的高价值边界目标，形成“静态先验 → 主动探测 → 运行时观测 → 卡尔曼重排”完整闭环。
-12. **按需深层精化（Mini-CEGAR）与非代码安全元数据注入（`hnuhound/cegar_refiner.py`，`v1.7.0`）**：
+12. **精度与信息量优先架构：全仓跨文件 Mini-CEGAR、非代码元数据与增强调用链包（`hnuhound/cegar_refiner.py`，`v1.8.0`）**：
     - **非代码信任边界元数据注入（默认开启，`--no-metadata` 可关）**：自动解析 OpenHarmony `*.idl` 远程 IPC 方法、`sa_profile/*.json`（`foundation`/`distributed`）与 `*.cfg`（`uid`/`caps`/特权权限）、Android `*file_paths*.xml`（宽泛 FileProvider 路径暴露）与 `network_security_config.xml`，以及 Web 全局鉴权中间件，向卡尔曼闭环注入源码之外的新安全上下文。
-    - **按需 Mini-CEGAR 跨过程深层精化（默认 `--cegar-rounds 2 --cegar-probes 40`）**：每轮只对 Top-40 最高 EIG 且未探测过的 `UNPROVEN` 节点做按需深钻（不重叠、零重复计分），补充 4 类 Pass-0 未提取的新证据：调用点精确前序支配守卫（`pre_call_dominator_guard`）、2 跳调用方实参污点/常量溯源（`caller_tainted_arg` / `caller_const_origin`）、被调自定义校验函数体钻取（`callee_validated_guard`）及头文件/类常量成员不变量（`const_member_invariant`）。
+    - **全仓跨文件按需 Mini-CEGAR 深层精化（默认 `--cegar-rounds 3 --cegar-probes 60`，`--deep` 模式一键提升至 `6 轮 × 80 探针`）**：单遍全仓索引跨文件调用点（含通用短方法名防撞名、类作用域校验与客户端代理排除）和跨文件 `Check*`/`Verify*`/`Validate*`/`Safe*`/`Canonical*` 自定义校验函数体，向卡尔曼闭环注入 4 类精确跨过程证据（`pre_call_dominator_guard`、`caller_tainted_arg`、`caller_const_origin`、`callee_validated_guard`、`const_member_invariant`），并将具体调用点 `file:line` 与实参来源写入 `cegar_call_sites`。
+    - **全上下文自包含调用链包（`chains.json`，默认 Top-50，`--deep` 模式 Top-80）**：除上下游调用图与耦合文件外，自动附带每个节点的 `deep_context`（CEGAR 精确调用点、反证/防护详情、元数据命中、控制论修正轨迹）及 Top-2 上游调用者/下游被调者的 16 行紧凑代码片段（`snippet_excerpt`），让人工或下游模型无需反复跳转文件即可直接核验漏洞。
 
 ## 单文件、多文件与多源根模式
 
@@ -108,8 +109,11 @@ python -m hnuhound --sources /path/to/cpp_src --feedback ./feedback.json --exclu
 # 控制论多轮闭环：接入运行时观测（JSONL / LCOV .info / ASan 堆栈），持久化信念状态并动态重排
 python -m hnuhound --sources /path/to/cpp_src --runtime-trace ./trace_r1.jsonl ./coverage.info --state ./audit_state.json --out-dir ./round2_out
 
-# 按需调整 Mini-CEGAR 精化轮次与每轮探针数（默认 2 轮 × 40 探针，设为 0 可关闭）
-python -m hnuhound --sources /path/to/cpp_src --cegar-rounds 2 --cegar-probes 40 --out-dir ./preprocess_out
+# 按需调整 Mini-CEGAR 精化轮次与每轮探针数（默认 3 轮 × 60 探针，设为 0 可关闭）
+python -m hnuhound --sources /path/to/cpp_src --cegar-rounds 3 --cegar-probes 60 --out-dir ./preprocess_out
+
+# 精度与信息量优先深度预设（自动提升至 >=6 轮 × 80 探针、Top-80 增强 chains.json、140 行 2-hop IB 切片、Top-300 节点）
+python -m hnuhound --sources /path/to/cpp_src --deep --out-dir ./deep_out
 ```
 
 也可本地可编辑安装后直接使用 `hnuhound` 命令：
@@ -123,8 +127,8 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 
 运行后在 `--out-dir` 生成：
 - `summary.json`：扫描统计、经验贝叶斯先验、$K_3$ 分布、IRIS 挖掘私有校验词表、Forman-Ricci/$H_1$ 几何拓扑摘要、三阶张量 CP-ALS 异常单元、文件级风险排名与 Stackelberg 均衡预算分配。
-- `nodes.json`：经 Stackelberg→CELF 闭环次模优选后的节点列表，每个节点均含严格 `[0, 100]` 后验风险分、`llr_breakdown`、`causal_analysis`、`logic_verdict`、`shapley_attribution`、`geometry` 与带 1-hop 反向数据依赖的压缩代码切片。
-- `chains.json`：Top-30 高危节点的自底向上调用链上下文包（含 1-hop 上游调用者、下游高危被调者、耦合伴侣文件与几何信息），便于直接喂给人工或下游大模型深审。
+- `nodes.json`：经 Stackelberg→CELF 闭环次模优选后的节点列表，每个节点均含严格 `[0, 100]` 后验风险分、`llr_breakdown`、`causal_analysis`、`logic_verdict`、`shapley_attribution`、`geometry` 与带 2-hop 反向数据依赖的压缩代码切片。
+- `chains.json`：Top-50（`--deep` 模式 Top-80）高危节点的全上下文自底向上调用链包（含上游调用者与下游高危被调者的 `snippet_excerpt`、CEGAR 跨文件调用点 `deep_context`、耦合伴侣文件与几何信息），便于直接喂给人工或下游大模型深审。
 - `clusters.json`：基于代码结构骨架 3-gram Shingle 去重后的根因聚类列表（含簇大小、最高分代表节点与成员相似度），显著压缩重复 Stub/Proxy 噪音。
 - `paired_dataset.jsonl`（启用 `--build-paired-dataset` 时生成）：PrimeVul 风格按时间排序、已去重的洁净 `(Pre-Fix, Post-Fix)` 反事实配对样本集。
 - `learned_priors.json`（启用 `--mine-git-features` 时生成）：反事实 Git 修复特征挖掘结果与经验 LLR 先验表。

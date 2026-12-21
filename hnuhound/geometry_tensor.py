@@ -502,14 +502,21 @@ def _node_compact_summary(node: SurfaceNode) -> dict[str, Any]:
     }
 
 
+def _compact_excerpt(snippet: str, max_lines: int = 16) -> str:
+    lines = snippet.splitlines()
+    if len(lines) <= max_lines:
+        return snippet
+    return "\n".join(lines[:max_lines] + [f"      // ... ({len(lines) - max_lines} lines omitted) ..."])
+
+
 def build_call_chain_bundles(
     top_nodes: list[SurfaceNode],
     all_nodes: list[SurfaceNode],
     directed_edges: list[tuple[str, str]],
     *,
-    max_bundles: int = 30,
+    max_bundles: int = 50,
 ) -> list[dict[str, Any]]:
-    """Package Top-K nodes with 1-hop upstream callers, downstream callees & geometry context."""
+    """Package Top-K nodes with 1-hop upstream callers, downstream callees, snippets & CEGAR/metadata context."""
     by_id = {n.node_id: n for n in all_nodes}
     callers_of: dict[str, list[str]] = {}
     callees_of: dict[str, list[str]] = {}
@@ -540,15 +547,40 @@ def build_call_chain_bundles(
                 "note": "isolated_node_no_callgraph_edges",
             }
         )
+        ctx = node.context or {}
+        deep_context = {
+            "cegar_refinement": ctx.get("cegar_refinement", []),
+            "cegar_call_sites": ctx.get("cegar_call_sites", []),
+            "caller_guarded": ctx.get("caller_guarded"),
+            "all_callers_constant_args": ctx.get("all_callers_constant_args"),
+            "metadata_idl_exposed": bool(ctx.get("metadata_idl_exposed")),
+            "metadata_high_priv_service": ctx.get("metadata_high_priv_service"),
+            "metadata_fileprovider_broad": ctx.get("metadata_fileprovider_broad"),
+            "cybernetics": ctx.get("cybernetics"),
+        }
+        up_summaries = []
+        for idx_u, u in enumerate(up_nodes):
+            sm = _node_compact_summary(u)
+            if idx_u < 2:
+                sm["snippet_excerpt"] = _compact_excerpt(u.snippet, max_lines=16)
+            up_summaries.append(sm)
+        down_summaries = []
+        for idx_d, d in enumerate(down_nodes):
+            sm = _node_compact_summary(d)
+            if idx_d < 2:
+                sm["snippet_excerpt"] = _compact_excerpt(d.snippet, max_lines=16)
+            down_summaries.append(sm)
+
         bundles.append(
             {
                 "rank": rank_idx,
-                "celf_rank": node.context.get("celf_rank", rank_idx),
+                "celf_rank": ctx.get("celf_rank", rank_idx),
                 "target": _node_compact_summary(node),
                 "geometry": geom,
-                "coupled_partner_files": node.context.get("coupled_partner_files", []),
-                "upstream_callers": [_node_compact_summary(u) for u in up_nodes],
-                "downstream_callees": [_node_compact_summary(d) for d in down_nodes],
+                "deep_context": deep_context,
+                "coupled_partner_files": ctx.get("coupled_partner_files", []),
+                "upstream_callers": up_summaries,
+                "downstream_callees": down_summaries,
                 "snippet": node.snippet,
             }
         )

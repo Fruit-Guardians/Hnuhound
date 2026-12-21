@@ -273,14 +273,14 @@ def compute_infeasibility_disproofs(
         if has_sql_viol or bool(set(n.signals) & _ARG_DRIVEN_SINK_SIGNALS):
             const_targets.append(n)
 
-    # Cap target set for large repos to the highest-priority candidates so scanning stays sub-second
+    # Scan up to 500 highest-priority candidates in one single regex pass for high-precision disproofs
     const_targets.sort(key=lambda x: -x.priority_score)
     const_hits = (
-        detect_constant_only_callers(source_root, rel_files, const_targets[:180])
+        detect_constant_only_callers(source_root, rel_files, const_targets[:500])
         if const_targets
         else {}
     )
-    for n in const_targets[:180]:
+    for n in const_targets[:500]:
         cinfo = const_hits.get(n.node_id)
         if not cinfo:
             continue

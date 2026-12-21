@@ -173,6 +173,133 @@ int32_t Worker::OpenValidated(const std::string &path) {
                 nodes["Worker::OpenValidated"]["priority_score"] + 15.0,
             )
 
+    def test_v180_cross_file_cegar_enriched_chains_2hop_ib_and_deep_preset(self) -> None:
+        from hnuhound.ranking import compress_code_slice
+
+        # 1. Verify 2-hop IB backward variable dependency slicing retains root source -> mid -> sink
+        filler = "\n".join(f'    LOGI("noise line {i}");' for i in range(60))
+        long_fn = (
+            "int32_t Svc::Handle(MessageParcel &data) {\n"
+            "    std::string rawInput = data.ReadString();\n"
+            f"{filler}\n"
+            "    std::string normalized = rawInput;\n"
+            f"{filler}\n"
+            "    return open(normalized.c_str(), O_RDWR);\n"
+            "}\n"
+        )
+        sliced = compress_code_slice(long_fn, 1, language="cpp", max_lines=30)
+        self.assertIn("rawInput = data.ReadString()", sliced)
+        self.assertIn("normalized = rawInput", sliced)
+        self.assertIn("open(normalized.c_str()", sliced)
+
+        # 2. Verify cross-file untagged caller + cross-file validator body + enriched chains.json + --deep
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            # Separate validator utility file (not a high-risk SurfaceNode itself)
+            (src / "util_validator.cpp").write_text(
+                """
+bool CheckSafeRemotePath(const std::string &p) {
+    std::string real;
+    if (!PathToRealPath(p, real)) {
+        return false;
+    }
+    return true;
+}
+""",
+                encoding="utf-8",
+            )
+            # Separate caller file with untagged benign init caller + IPC tainted caller
+            (src / "caller_entry.cpp").write_text(
+                """
+int32_t Entry::OnRemoteRequest(uint32_t code, MessageParcel &data) {
+    std::string remotePath = data.ReadString();
+    return Target::OpenCrossTainted(remotePath);
+}
+void Boot::InitStaticConfig() {
+    const std::string fixed = "/system/etc/app.cfg";
+    Target::OpenCrossConst(fixed);
+}
+""",
+                encoding="utf-8",
+            )
+            # Target file defining the 3 sinks + a client proxy that must NOT be promoted by CEGAR
+            (src / "target_worker.cpp").write_text(
+                """
+int32_t Target::OpenCrossTainted(const std::string &path) {
+    return open(path.c_str(), O_RDWR);
+}
+int32_t Target::OpenCrossConst(const std::string &path) {
+    return open(path.c_str(), O_RDWR);
+}
+int32_t Target::OpenCrossValidated(const std::string &path) {
+    if (!CheckSafeRemotePath(path)) {
+        return -1;
+    }
+    return open(path.c_str(), O_RDWR);
+}
+int32_t DemoServiceProxy::OpenCrossTainted(const std::string &path) {
+    MessageParcel data;
+    data.WriteString(path);
+    return Remote()->SendRequest(1, data, reply, option);
+}
+""",
+                encoding="utf-8",
+            )
+            out_dir = root / "out"
+            rc = cli_main(
+                [
+                    "--sources", str(src),
+                    "--languages", "cpp",
+                    "--no-git-churn",
+                    "--deep",
+                    "--out-dir", str(out_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            nodes = {n["symbol"]: n for n in json.loads((out_dir / "nodes.json").read_text(encoding="utf-8"))}
+            chains = json.loads((out_dir / "chains.json").read_text(encoding="utf-8"))
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+
+            self.assertGreaterEqual(summary["theory"]["mini_cegar"]["rounds_executed"], 1)
+            # Cross-file tainted caller promoted
+            tainted_ctx = nodes["Target::OpenCrossTainted"]["context"]
+            self.assertIn("caller_tainted_arg", tainted_ctx.get("cegar_refinement", []))
+            self.assertTrue(tainted_ctx.get("cegar_call_sites"))
+            # Cross-file untagged constant caller attenuated
+            const_ctx = nodes["Target::OpenCrossConst"]["context"]
+            self.assertIn("caller_const_origin", const_ctx.get("cegar_refinement", []))
+            # Cross-file validator body discovered
+            val_ctx = nodes["Target::OpenCrossValidated"]["context"]
+            self.assertTrue(
+                any(s.startswith("callee_validator:CheckSafeRemotePath") for s in val_ctx.get("cegar_refinement", []))
+            )
+            self.assertGreater(
+                nodes["Target::OpenCrossTainted"]["priority_score"],
+                nodes["Target::OpenCrossConst"]["priority_score"] + 25.0,
+            )
+            self.assertGreater(
+                nodes["Target::OpenCrossTainted"]["priority_score"],
+                nodes["Target::OpenCrossValidated"]["priority_score"] + 15.0,
+            )
+            # Client proxy must NOT be falsely promoted by cross-file caller_tainted_arg
+            if "DemoServiceProxy::OpenCrossTainted" in nodes:
+                self.assertNotIn(
+                    "caller_tainted_arg",
+                    nodes["DemoServiceProxy::OpenCrossTainted"]["context"].get("cegar_refinement", []),
+                )
+
+            # Enriched chains.json carries deep_context & upstream snippet_excerpt
+            tainted_chain = next(
+                (c for c in chains if c["target"]["symbol"] == "Target::OpenCrossTainted"), None
+            )
+            self.assertIsNotNone(tainted_chain)
+            assert tainted_chain is not None
+            self.assertIn("cegar_call_sites", tainted_chain.get("deep_context", {}))
+            self.assertTrue(tainted_chain.get("upstream_callers"))
+            self.assertIn("snippet_excerpt", tainted_chain["upstream_callers"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

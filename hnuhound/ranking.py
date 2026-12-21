@@ -336,8 +336,10 @@ def compress_code_slice(
             if i + 1 < len(raw_lines):
                 keep[i + 1] = True
 
-    # Tishby IB 1-hop backward data-dependency preservation: keep assignments feeding sink variables
-    for dep_idx in extract_backward_dependency_lines(raw_lines, high_mi_indices):
+    # Tishby IB 2-hop backward data-dependency preservation: keep multi-step assignments feeding sink variables
+    hop1_deps = extract_backward_dependency_lines(raw_lines, high_mi_indices)
+    hop2_deps = extract_backward_dependency_lines(raw_lines, high_mi_indices | hop1_deps)
+    for dep_idx in hop1_deps | hop2_deps:
         if not _LOW_MI_LOG_RE.match(raw_lines[dep_idx]):
             keep[dep_idx] = True
 
@@ -418,7 +420,8 @@ def rank_and_enrich_nodes(
     *,
     top_k: int = 200,
     compress_snippets: bool = True,
-    max_snippet_lines: int = 80,
+    max_snippet_lines: int = 100,
+    max_chains: int = 50,
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
     mine_git_features: bool = False,
@@ -427,8 +430,8 @@ def rank_and_enrich_nodes(
     exclude_feedback: bool = False,
     runtime_observations: list[RuntimeObservation] | None = None,
     prior_belief_state: dict[str, dict[str, Any]] | None = None,
-    cegar_rounds: int = 2,
-    cegar_max_probes: int = 40,
+    cegar_rounds: int = 3,
+    cegar_max_probes: int = 60,
     use_metadata: bool = True,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
@@ -756,19 +759,22 @@ def rank_and_enrich_nodes(
         prior_state=prior_belief_state,
     )
 
-    # 3b-ic. Demand-Driven Mini-CEGAR Deep Refiner (Lazy New-Information Injection on Top-M EIG Probes)
+    # 3b-ic. Demand-Driven Mini-CEGAR Deep Refiner (Cross-File Call-Site + Validator Indexing)
     cegar_round_reports: list[dict[str, Any]] = []
     cegar_probed_ids: set[str] = set()
     cegar_total_obs = 0
     cegar_channel_totals: Counter[str] = Counter()
+    shared_validator_index: dict[str, str] = {}
     if cegar_rounds > 0 and cegar_max_probes > 0:
         for r_idx in range(1, cegar_rounds + 1):
             c_obs, c_meta = run_demand_driven_cegar(
                 source_root,
                 all_nodes_for_chains,
                 directed_edges,
+                rel_files=rel_files,
                 max_probes=cegar_max_probes,
                 already_probed=cegar_probed_ids,
+                shared_validator_index=shared_validator_index,
             )
             cegar_probed_ids.update(c_meta.get("probed_ids") or [])
             cegar_total_obs += len(c_obs)
@@ -954,7 +960,9 @@ def rank_and_enrich_nodes(
 
     # 7. Bottom-Up Call-Chain Bundles (LLMDFA 2024 / RepoAudit 2025) & FP Root-Cause Diagnosis
     # Keep full pre-exclusion node lookup so upstream/downstream call context remains intact
-    call_chain_bundles = build_call_chain_bundles(ordered, all_nodes_for_chains, directed_edges, max_bundles=30)
+    call_chain_bundles = build_call_chain_bundles(
+        ordered, all_nodes_for_chains, directed_edges, max_bundles=max_chains
+    )
     fp_diagnosis = diagnose_false_positives(ordered, all_nodes_for_chains, root_cause_clusters, feedback=feedback)
 
     k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)

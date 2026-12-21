@@ -313,6 +313,20 @@ _VALIDATOR_BODY_EVIDENCE_RE = re.compile(
 _CONST_DECL_RE = re.compile(
     r"\b(?:static\s+final|constexpr|const\s+(?:std::string|char\s*\*|int|uint\w+|size_t))\s+([A-Za-z_]\w*)\b"
 )
+# Generic/polymorphic method names that collide across unrelated classes in cross-file text search
+_GENERIC_CROSS_FILE_METHODS: frozenset[str] = frozenset(
+    {
+        "ReadInt32", "ReadUint32", "ReadInt64", "ReadUint64", "ReadString", "ReadBool",
+        "ReadBuffer", "ReadRawData", "ReadParcelable", "ReadFileDescriptor", "ReadCString",
+        "ReadFloat", "ReadDouble", "ReadAt", "Read", "Write", "WriteInt32", "WriteUint32",
+        "WriteString", "WriteBool", "Unmarshalling", "Marshalling", "OnRemoteRequest",
+        "Init", "Create", "Destroy", "Release", "Reset", "Start", "Stop", "Pause", "Resume",
+        "Close", "Open", "Clear", "Flush", "Update", "Delete", "Remove", "Process",
+        "Execute", "Handle", "Parse", "Build", "Check", "Verify", "Validate", "ToString",
+        "Equals", "HashCode", "GetData", "SetData", "SendRequest", "OnReceive", "Run",
+    }
+)
+_QUALIFIER_BEFORE_CALL_RE = re.compile(r"([A-Za-z_]\w*)\s*::\s*$")
 
 
 def _split_top_args(arg_str: str) -> list[str]:
@@ -396,17 +410,115 @@ def _analyze_call_site_window(
     return is_pre_guarded, any_tainted, (all_args_const and not any_tainted)
 
 
+def _build_repo_symbol_and_callsite_index(
+    source_root: Path,
+    rel_files: list[str],
+    target_method_names: set[str],
+    *,
+    index_validators: bool = True,
+    max_files_scan: int = 12000,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    """Single-pass repo-wide index of cross-file call sites AND custom validator bodies.
+
+    Eliminates Pass-0's same-file blind spot: discovers untagged callers across ALL
+    files (capturing the exact call line, preceding 15 lines, and call expression) AND
+    indexes definitions of `Check*`/`Verify*`/`Validate*`/`Safe*`/`Canonical*` helpers.
+    """
+    call_sites_by_method: dict[str, list[dict[str, Any]]] = {}
+    validator_bodies: dict[str, str] = {}
+    if not rel_files:
+        return call_sites_by_method, validator_bodies
+
+    filtered_names = sorted(
+        m for m in target_method_names if len(m) >= 6 and m not in _GENERIC_CROSS_FILE_METHODS
+    )
+    if not filtered_names and not index_validators:
+        return call_sites_by_method, validator_bodies
+    call_pat = (
+        re.compile(r"\b(" + "|".join(re.escape(m) for m in filtered_names) + r")\s*\(([^)\n]{0,220})\)")
+        if filtered_names
+        else None
+    )
+    validator_def_pat = re.compile(
+        r"^[ \t]*(?:(?:public|protected|private|static|inline|virtual|const)\s+)*"
+        r"(?:[\w:<>&*,$.\[\]]+[ \t]+)?"
+        r"(?:[A-Za-z_]\w*::)?"
+        r"((?:Check|Verify|Validate|Safe|Canonical|IsValid|Sanitize|Filter|Ensure|Guard)[A-Za-z0-9_]{2,})"
+        r"[ \t]*\([^;{}]{0,260}\)[^{;]{0,60}\{",
+        re.MULTILINE,
+    )
+    def_prefix_re = re.compile(
+        r"(?:public|protected|private|static|final|inline|virtual|void|bool|boolean|int|int32_t|uint32_t|long|size_t|String|ErrCode)\s+$"
+    )
+
+    root = source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()
+    for rel in rel_files[:max_files_scan]:
+        fpath = root / rel
+        try:
+            if not fpath.is_file() or fpath.stat().st_size > 512_000:
+                continue
+            text = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        # 1. Index cross-file validator function bodies (first 900 chars of each definition)
+        if index_validators:
+            for vm in validator_def_pat.finditer(text):
+                vname = vm.group(1)
+                if vname not in validator_bodies:
+                    body_win = text[vm.start() : min(len(text), vm.start() + 900)]
+                    if _VALIDATOR_BODY_EVIDENCE_RE.search(body_win):
+                        validator_bodies[vname] = body_win
+
+        # 2. Index cross-file call sites for CEGAR probe target methods
+        if call_pat is None or not call_pat.search(text):
+            continue
+        lines = text.splitlines()
+        for idx, line in enumerate(lines, start=1):
+            for cm in call_pat.finditer(line):
+                mname = cm.group(1)
+                after = line[cm.end() :].lstrip()
+                if after.startswith("{") or after.startswith("throws ") or after.startswith("const {"):
+                    continue
+                before = line[: cm.start()]
+                if def_prefix_re.search(before):
+                    continue
+                bucket = call_sites_by_method.setdefault(mname, [])
+                if len(bucket) >= 12:
+                    continue
+                win_start = max(0, idx - 16)
+                prefix = "\n".join(lines[win_start : idx - 1]) + "\n" + before
+                last_brace = prefix.rfind("\n}")
+                if last_brace != -1:
+                    prefix = prefix[last_brace + 2 :]
+                qm = _QUALIFIER_BEFORE_CALL_RE.search(before)
+                scope_qual = qm.group(1) if qm else ""
+                bucket.append(
+                    {
+                        "file_path": rel,
+                        "line": idx,
+                        "call_expr": cm.group(0)[:140],
+                        "arg_str": cm.group(2),
+                        "prefix": prefix,
+                        "scope_qual": scope_qual,
+                    }
+                )
+
+    return call_sites_by_method, validator_bodies
+
+
 def _trace_caller_call_sites(
     target: SurfaceNode,
     callers: list[SurfaceNode],
     same_file_text: str = "",
-) -> tuple[bool, bool, bool]:
-    """Inspect exact call lines inside graph callers (with same-file fallback for untagged callers).
+    repo_call_sites: list[dict[str, Any]] | None = None,
+) -> tuple[bool, bool, bool, list[dict[str, str]]]:
+    """Inspect exact call lines across graph callers + repo-wide untagged call sites.
 
-    Returns `(all_pre_call_guarded, any_caller_tainted_arg, all_callers_const_origin)`.
+    Returns `(all_pre_call_guarded, any_caller_tainted_arg, all_callers_const_origin, evidence_sites)`.
     """
     if len(target.method_name) < 4:
-        return False, False, False
+        return False, False, False, []
 
     call_re = re.compile(rf"\b{re.escape(target.method_name)}\s*\(([^)\n]{{0,220}})\)")
     needed_cats: set[str] = set()
@@ -417,12 +529,16 @@ def _trace_caller_call_sites(
     pre_call_guarded_cnt = 0
     any_tainted = False
     const_origin_cnt = 0
+    evidence_sites: list[dict[str, str]] = []
+    seen_locs: set[tuple[str, int]] = set()
 
     for caller in callers:
         code = caller.snippet
         m = call_re.search(code)
         if m is None:
             continue
+        call_line = caller.start_line + code.count("\n", 0, m.start())
+        seen_locs.add((caller.file_path, call_line))
         callers_with_site += 1
         pg, tnt, cst = _analyze_call_site_window(code[: m.start()], m.group(1), needed_cats)
         if pg:
@@ -431,8 +547,49 @@ def _trace_caller_call_sites(
             any_tainted = True
         if cst:
             const_origin_cnt += 1
+        if len(evidence_sites) < 5:
+            evidence_sites.append(
+                {
+                    "caller": caller.symbol,
+                    "location": f"{caller.file_path}:{call_line}",
+                    "call_expr": m.group(0)[:120],
+                    "arg_origin": "tainted" if tnt else ("const" if cst else "unknown"),
+                    "pre_guarded": str(pg).lower(),
+                }
+            )
 
-    # Fallback: inspect untagged callers in the same file (e.g. `InitDefault()` passing const args)
+    # Cross-file repo-wide untagged call sites (e.g. benign wrappers/initializers in other files)
+    for site in repo_call_sites or ():
+        s_fp = site["file_path"]
+        s_ln = int(site["line"])
+        if s_fp == target.file_path and target.start_line <= s_ln <= target.end_line:
+            continue
+        scope_qual = str(site.get("scope_qual") or "")
+        if scope_qual and target.class_name and scope_qual != target.class_name:
+            continue
+        if (s_fp, s_ln) in seen_locs:
+            continue
+        seen_locs.add((s_fp, s_ln))
+        callers_with_site += 1
+        pg, tnt, cst = _analyze_call_site_window(site["prefix"], site["arg_str"], needed_cats)
+        if pg:
+            pre_call_guarded_cnt += 1
+        if tnt:
+            any_tainted = True
+        if cst:
+            const_origin_cnt += 1
+        if len(evidence_sites) < 5:
+            evidence_sites.append(
+                {
+                    "caller": "<cross-file-caller>",
+                    "location": f"{s_fp}:{s_ln}",
+                    "call_expr": site["call_expr"][:120],
+                    "arg_origin": "tainted" if tnt else ("const" if cst else "unknown"),
+                    "pre_guarded": str(pg).lower(),
+                }
+            )
+
+    # Fallback: inspect untagged callers in the same file if repo index wasn't supplied
     if callers_with_site == 0 and same_file_text:
         lines = same_file_text.splitlines()
         for idx, line in enumerate(lines, start=1):
@@ -444,10 +601,8 @@ def _trace_caller_call_sites(
             after = line[m.end() :].lstrip()
             if after.startswith("{") or after.startswith("throws "):
                 continue
-            # Look back up to 15 lines within the enclosing caller function
             win_start = max(0, idx - 16)
             prefix = "\n".join(lines[win_start : idx - 1]) + "\n" + line[: m.start()]
-            # Truncate at previous function closing brace so we don't bleed into unrelated functions
             last_brace = prefix.rfind("\n}")
             if last_brace != -1:
                 prefix = prefix[last_brace + 2 :]
@@ -459,13 +614,24 @@ def _trace_caller_call_sites(
                 any_tainted = True
             if cst:
                 const_origin_cnt += 1
+            if len(evidence_sites) < 5:
+                evidence_sites.append(
+                    {
+                        "caller": "<same-file-caller>",
+                        "location": f"{target.file_path}:{idx}",
+                        "call_expr": m.group(0)[:120],
+                        "arg_origin": "tainted" if tnt else ("const" if cst else "unknown"),
+                        "pre_guarded": str(pg).lower(),
+                    }
+                )
 
     if callers_with_site == 0:
-        return False, False, False
+        return False, False, False, []
     return (
         pre_call_guarded_cnt == callers_with_site,
         any_tainted,
         (const_origin_cnt == callers_with_site and not any_tainted),
+        evidence_sites,
     )
 
 
@@ -474,14 +640,19 @@ def _find_callee_validator_in_repo(
     nodes_by_method: dict[str, list[SurfaceNode]],
     source_root: Path,
     header_cache: dict[str, str],
+    repo_validators: dict[str, str] | None = None,
 ) -> list[str]:
-    """Drill into custom `Check*`/`Verify*`/`Safe*` helpers invoked inside `target`."""
+    """Drill into custom `Check*`/`Verify*`/`Safe*` helpers invoked inside `target` (same-file & cross-file)."""
     helpers = sorted(set(_HELPER_CALL_RE.findall(target.snippet)))
     if not helpers:
         return []
     confirmed: list[str] = []
-    for hname in helpers[:6]:
+    rv = repo_validators or {}
+    for hname in helpers[:8]:
         if hname == target.method_name:
+            continue
+        if hname in rv:
+            confirmed.append(hname)
             continue
         # Fast lookup among already-parsed nodes
         cands = nodes_by_method.get(hname) or []
@@ -552,18 +723,25 @@ def run_demand_driven_cegar(
     nodes: list[SurfaceNode],
     directed_edges: list[tuple[str, str]],
     *,
-    max_probes: int = 40,
+    rel_files: list[str] | None = None,
+    max_probes: int = 60,
     already_probed: set[str] | None = None,
+    shared_validator_index: dict[str, str] | None = None,
 ) -> tuple[list[RuntimeObservation], dict[str, Any]]:
     """Run demand-driven Mini-CEGAR inter-procedural refinement on Top-M highest-EIG UNPROVEN probes.
 
-    Each probe emits ONLY genuinely NEW inter-procedural/header observations that Pass 0
-    did not compute, ready to be assimilated ONCE by the Kalman Belief Controller.
+    When `rel_files` is provided, performs a single-pass repo-wide index of cross-file call sites
+    for this round's probe methods AND cross-file custom validator bodies, recording exact
+    call-site evidence into `node.context["cegar_call_sites"]` for downstream auditing.
     """
     probed_set = set(already_probed or ())
     eligible = [
         n for n in nodes
-        if n.logic_verdict.get("status") == "UNPROVEN" and n.node_id not in probed_set
+        if n.logic_verdict.get("status") == "UNPROVEN"
+        and n.node_id not in probed_set
+        and not n.context.get("is_client_proxy")
+        and "client_proxy_stub" not in (n.context.get("disproofs") or {})
+        and not (n.class_name and n.class_name.endswith("Proxy"))
     ]
     if not eligible:
         return [], {"enabled": True, "probed_count": 0, "new_observations": 0, "by_channel": {}}
@@ -580,6 +758,26 @@ def run_demand_driven_cegar(
             callers_of.setdefault(v, []).append(by_id[u])
 
     root = source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()
+    probe_method_names = {
+        by_id[pd["node_id"]].method_name
+        for pd in probe_dicts
+        if pd["node_id"] in by_id
+    }
+    repo_call_sites: dict[str, list[dict[str, Any]]] = {}
+    repo_validators: dict[str, str] = shared_validator_index if shared_validator_index is not None else {}
+    if rel_files:
+        cs_map, val_map = _build_repo_symbol_and_callsite_index(
+            root,
+            rel_files,
+            probe_method_names,
+            index_validators=not bool(repo_validators),
+        )
+        repo_call_sites = cs_map
+        if shared_validator_index is not None:
+            shared_validator_index.update(val_map)
+        else:
+            repo_validators = val_map
+
     file_cache: dict[str, str] = {}
 
     observations: list[RuntimeObservation] = []
@@ -593,7 +791,7 @@ def run_demand_driven_cegar(
         probed_ids.append(n.node_id)
         node_cegar_notes: list[str] = []
 
-        # Channel A & B: Exact pre-call dominator check + 2-hop caller argument origin tracing
+        # Channel A & B: Exact pre-call dominator check + 2-hop cross-file caller argument tracing
         callers = callers_of.get(n.node_id, [])
         fpath = root / n.file_path
         fkey = str(fpath)
@@ -602,9 +800,14 @@ def run_demand_driven_cegar(
                 file_cache[fkey] = fpath.read_text(encoding="utf-8", errors="ignore") if fpath.is_file() and fpath.stat().st_size <= 512_000 else ""
             except OSError:
                 file_cache[fkey] = ""
-        pre_guarded, any_tainted, all_const = _trace_caller_call_sites(
-            n, callers, same_file_text=file_cache[fkey]
+        pre_guarded, any_tainted, all_const, ev_sites = _trace_caller_call_sites(
+            n,
+            callers,
+            same_file_text=file_cache[fkey],
+            repo_call_sites=repo_call_sites.get(n.method_name),
         )
+        if ev_sites:
+            n.context["cegar_call_sites"] = ev_sites
         if any_tainted:
             observations.append(
                 RuntimeObservation(
@@ -626,7 +829,7 @@ def run_demand_driven_cegar(
                     event_type="const_arg",
                     target_node_id=n.node_id,
                     target_symbol=n.symbol,
-                    count=max(1, len(callers)),
+                    count=max(1, len(ev_sites)),
                     unique_args=1,
                     detail="cegar_caller_const_origin",
                     z_obs=-2.50,
@@ -642,7 +845,7 @@ def run_demand_driven_cegar(
                     event_type="guard_triggered",
                     target_node_id=n.node_id,
                     target_symbol=n.symbol,
-                    count=max(1, len(callers)),
+                    count=max(1, len(ev_sites)),
                     detail="cegar_pre_call_dominator_guard",
                     z_obs=-2.30,
                     obs_variance=0.60,
@@ -651,8 +854,10 @@ def run_demand_driven_cegar(
             channel_counts["pre_call_dominator_guard"] += 1
             node_cegar_notes.append("pre_call_dominator_guard")
 
-        # Channel C: Callee body validator drill-down
-        validated_helpers = _find_callee_validator_in_repo(n, by_method, root, file_cache)
+        # Channel C: Cross-file & same-file callee body validator drill-down
+        validated_helpers = _find_callee_validator_in_repo(
+            n, by_method, root, file_cache, repo_validators=repo_validators
+        )
         if validated_helpers:
             observations.append(
                 RuntimeObservation(

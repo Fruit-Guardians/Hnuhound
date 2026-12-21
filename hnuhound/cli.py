@@ -54,7 +54,8 @@ def run_preprocess(
     max_files: int | None = None,
     top_k: int = 200,
     compress_snippets: bool = True,
-    max_snippet_lines: int = 80,
+    max_snippet_lines: int = 100,
+    max_chains: int = 50,
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
     mine_git_features: bool = False,
@@ -64,8 +65,8 @@ def run_preprocess(
     exclude_feedback: bool = False,
     runtime_traces: list[Path] | None = None,
     state_path: Path | None = None,
-    cegar_rounds: int = 2,
-    cegar_max_probes: int = 40,
+    cegar_rounds: int = 3,
+    cegar_max_probes: int = 60,
     use_metadata: bool = True,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
@@ -183,6 +184,7 @@ def run_preprocess(
         top_k=top_k,
         compress_snippets=compress_snippets,
         max_snippet_lines=max_snippet_lines,
+        max_chains=max_chains,
         use_submodular_selection=use_submodular_selection,
         use_git_churn=use_git_churn,
         mine_git_features=mine_git_features,
@@ -744,14 +746,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--cegar-rounds",
         type=int,
-        default=2,
-        help="Number of demand-driven Mini-CEGAR inter-procedural refinement rounds on highest-EIG probes (default: 2, 0 = disable)",
+        default=3,
+        help="Number of demand-driven Mini-CEGAR inter-procedural refinement rounds on highest-EIG probes (default: 3, 0 = disable)",
     )
     p.add_argument(
         "--cegar-probes",
         type=int,
-        default=40,
-        help="Max UNPROVEN nodes deeply inspected per Mini-CEGAR round (default: 40)",
+        default=60,
+        help="Max UNPROVEN nodes deeply inspected per Mini-CEGAR round (default: 60)",
+    )
+    p.add_argument(
+        "--deep",
+        action="store_true",
+        help="Precision & information-first preset: raises budgets to >=6 CEGAR rounds x 80 probes, >=80 enriched chains, >=140 snippet lines, >=300 top-K",
+    )
+    p.add_argument(
+        "--max-chains",
+        type=int,
+        default=50,
+        help="Max enriched call-chain context bundles exported to chains.json (default: 50)",
     )
     p.add_argument(
         "--no-metadata",
@@ -771,7 +784,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
-    p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
+    p.add_argument("--max-snippet-lines", type=int, default=100, help="Max lines per compressed snippet (default: 100)")
     p.add_argument("--out-dir", type=Path, default=Path("./preprocess_out"), help="Output directory")
     return p
 
@@ -805,6 +818,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[ERROR] Runtime trace file not found: {tp}", file=sys.stderr)
                 return 2
 
+    eff_top_k = args.top_k
+    eff_cegar_rounds = max(0, args.cegar_rounds)
+    eff_cegar_probes = max(0, args.cegar_probes)
+    eff_max_chains = max(1, args.max_chains)
+    eff_max_snippet_lines = max(20, args.max_snippet_lines)
+    if args.deep:
+        if eff_top_k > 0:
+            eff_top_k = max(eff_top_k, 300)
+        eff_cegar_rounds = max(eff_cegar_rounds, 6)
+        eff_cegar_probes = max(eff_cegar_probes, 80)
+        eff_max_chains = max(eff_max_chains, 80)
+        eff_max_snippet_lines = max(eff_max_snippet_lines, 140)
+
     res = run_preprocess(
         source_paths[0] if len(source_paths) == 1 else source_paths,
         languages=args.languages,
@@ -816,9 +842,10 @@ def main(argv: list[str] | None = None) -> int:
         include_headers=not args.no_headers,
         include_minified=args.include_minified,
         max_files=args.max_files,
-        top_k=args.top_k,
+        top_k=eff_top_k,
         compress_snippets=not args.no_compress,
-        max_snippet_lines=args.max_snippet_lines,
+        max_snippet_lines=eff_max_snippet_lines,
+        max_chains=eff_max_chains,
         use_submodular_selection=not args.no_submodular,
         use_git_churn=not args.no_git_churn,
         mine_git_features=args.mine_git_features,
@@ -828,8 +855,8 @@ def main(argv: list[str] | None = None) -> int:
         exclude_feedback=args.exclude_feedback,
         runtime_traces=args.runtime_trace,
         state_path=args.state,
-        cegar_rounds=max(0, args.cegar_rounds),
-        cegar_max_probes=max(0, args.cegar_probes),
+        cegar_rounds=eff_cegar_rounds,
+        cegar_max_probes=eff_cegar_probes,
         use_metadata=not args.no_metadata,
         build_paired_dataset=args.build_paired_dataset,
         sort_by=args.sort_by,
