@@ -311,6 +311,7 @@ SIGNAL_PROBS: dict[str, float] = {
     "http_route_entry": 0.28,
     "superglobal_input": 0.28,
     "exported_entry_lifecycle": 0.30,
+    "access_control_gate": 0.42,
     "raw_pointer_cast": 0.24,
     "storage_logging": 0.18,
 }
@@ -373,53 +374,79 @@ def empirical_bayes_guard_inconsistency(
 
 
 # ===========================================================================
-# 3. CAUSAL INFERENCE: Intra-Procedural SCM & Counterfactual ACE (Pearl 2009)
+# 3. CAUSAL INFERENCE: Field-Sensitive SCM & Counterfactual ACE
+#    (Pearl 2009; Halpern & Pearl 2005; Arzt et al. PLDI 2014 FlowDroid)
 # ===========================================================================
 
 _SOURCE_ASSIGN_RE = re.compile(
     r"(?:(?:final\s+)?(?:const|let|var|auto|[\w:<>*&\s\[\]]+?)\s+)?"
-    r"(\$?[A-Za-z_]\w*)\s*=\s*([^\n;]+)"
+    r"(\$?[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)?)\s*=\s*([^\n;]+)"
 )
 _UNTRUSTED_SOURCE_RHS_RE = re.compile(
     r"(?:\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|php://input|"
     r"\b(?:req|ctx)\.(?:query|body|params|headers|cookies)\b|"
     r"\b(?:getIntent|getData|getDataString|getStringExtra|getParcelableExtra|"
     r"getSerializableExtra|getBundleExtra|getQueryParameter|Intent\.parseUri|"
-    r"ReadString|ReadBuffer|ReadRawData|ReadUint32|ReadInt32|ReadParcelable|"
-    r"copy_from_user|GetStringUTFChars|GetByteArrayElements|HdfSbufRead\w*)\s*\()"
+    r"ReadString|ReadBuffer|ReadRawData|ReadUnpadBuffer|ReadUint32|ReadInt32|"
+    r"ReadInt64|ReadUint64|ReadBool|ReadParcelable|ReadFileDescriptor|ReadCString|"
+    r"copy_from_user|GetStringUTFChars|GetByteArrayElements|HdfSbufRead\w*|"
+    r"fread|read|recv|recvfrom|getenv|getEntry|GetEntry)\s*\()"
 )
 _SINK_CALL_RE = re.compile(
     r"\b(?:loadUrl|loadDataWithBaseURL|evaluateJavascript|exec|execSync|spawn|spawnSync|"
-    r"system|shell_exec|passthru|popen|proc_open|eval|assert|unserialize|rawQuery|execSQL|"
+    r"system|shell_exec|passthru|popen|proc_open|dlopen|eval|assert|unserialize|rawQuery|execSQL|"
     r"mysqli?_query|query|include|include_once|require|require_once|readFile|readFileSync|"
-    r"file_get_contents|openFile|memcpy|memmove|strcpy|strncpy|sprintf|vsprintf|fetch|axios\.get|curl_exec)\s*"
-    r"\(([^)\n]{1,180})\)"
+    r"file_get_contents|file_put_contents|openFile|memcpy|memmove|strcpy|strncpy|sprintf|vsprintf|"
+    r"malloc|calloc|realloc|ioctl|mmap|inflate|write|fwrite|fread|open|fopen|unlink|"
+    r"Unmarshalling|ReadFromParcel|fetch|axios\.get|curl_exec)\s*"
+    r"\(([^)\n]{1,220})\)"
 )
-_CONSTANT_ARG_RE = re.compile(r"""^\s*(?:['"`][^'"`$+{}]*['"`]|\d+|true|false|null|nullptr|NULL)\s*$""")
+_CONSTANT_ARG_RE = re.compile(r"""^\s*(?:['"`][^'"`$+{}]*['"`]|\d+(?:[uUlL]+)?|0x[0-9a-fA-F]+|true|false|null|nullptr|NULL|sizeof\s*\([^)]+\))\s*$""")
 _SANITIZER_LINE_RE = re.compile(
-    r"\b(?:getCanonicalPath|startsWith|equalsIgnoreCase|getHost|getScheme|"
+    r"(?:\b(?:getCanonicalPath|startsWith|equalsIgnoreCase|getHost|getScheme|"
     r"DOMPurify|sanitize|escapeHtml|htmlspecialchars|htmlentities|intval|basename|realpath|"
     r"filter_var|filter_input|prepare|bindParam|bindValue|escapeshellarg|allowed_classes|"
-    r"checkCallingPermission|VerifyPermission|CheckPermission|GetCallingUid|"
-    r"event\.origin|allowedOrigins|jwt\.verify|lock_guard|unique_lock)\b",
+    r"checkCallingPermission|VerifyPermission|VerifyCallingPermission\w*|CheckPermission|"
+    r"VerifySystemApp|IsSystemApp|GetCallingUid|GetCallingTokenId|"
+    r"event\.origin|allowedOrigins|jwt\.verify|lock_guard|unique_lock|shared_lock|"
+    r"CHECK_AND_RETURN|CHECK_NULL|SafeMul|CheckOverflow|__builtin_mul_overflow)\b|"
+    r"(?:==|!=)\s*(?:nullptr|NULL)\b|(?:>=?|<=?)\s*(?:MAX_[A-Z0-9_]+|INT_MAX|UINT32_MAX|SIZE_MAX|sizeof\s*\())",
     re.IGNORECASE,
 )
-_PARAM_LIST_RE = re.compile(r"\(([^)]{1,400})\)")
+_PARAM_LIST_RE = re.compile(r"\(([^)]{1,450})\)")
 _IDENT_TOKEN_RE = re.compile(r"\$?[A-Za-z_]\w*")
+_FIELD_ACCESS_RE = re.compile(r"\$?[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)+")
 _IDENT_STOPWORDS = frozenset(
     {
         "int", "void", "char", "bool", "long", "double", "float", "const", "static", "final",
         "public", "private", "protected", "String", "Object", "Bundle", "Intent", "Uri",
         "Request", "Response", "JNIEnv", "jobject", "jstring", "size_t", "uint32_t", "int32_t",
-        "var", "let", "true", "false", "null", "nullptr", "NULL", "this", "self", "return",
-        "if", "else", "for", "while", "new", "typeof", "async", "await",
+        "uint16_t", "uint64_t", "int64_t", "uint8_t", "std", "string", "vector", "ostream",
+        "FILE", "var", "let", "true", "false", "null", "nullptr", "NULL", "this", "self",
+        "return", "if", "else", "for", "while", "new", "typeof", "async", "await", "reinterpret_cast",
+        "static_cast", "const_cast", "sizeof",
     }
 )
 
 
+def _extract_vars_and_fields(expr: str) -> set[str]:
+    """Extract both base identifiers and field-sensitive access paths (`obj.field`, `ptr->field`)."""
+    out: set[str] = set()
+    for tok in _IDENT_TOKEN_RE.findall(expr):
+        if tok not in _IDENT_STOPWORDS and len(tok) >= 2:
+            out.add(tok)
+    for fpath in _FIELD_ACCESS_RE.findall(expr):
+        norm = fpath.replace("->", ".")
+        out.add(norm)
+        root = norm.split(".", 1)[0]
+        if root not in _IDENT_STOPWORDS and len(root) >= 2:
+            out.add(root)
+    return out
+
+
 @dataclass(slots=True)
 class CausalReport:
-    """Intra-procedural SCM attribution (Source X -> Mediator G -> Sink Y)."""
+    """Field-sensitive intra-procedural SCM attribution (Source X -> Mediator G -> Sink Y)."""
 
     source_vars: list[str]
     sink_vars: list[str]
@@ -440,13 +467,13 @@ class CausalReport:
 
 
 def analyze_intra_procedural_causality(code: str, has_external_entry: bool = False) -> CausalReport:
-    """Trace lightweight 2-hop Source -> Mediator -> Sink causality and compute counterfactual ACE."""
+    """Field-sensitive 2-hop Source -> Mediator -> Sink causality & counterfactual ACE."""
     lines = code.splitlines()
     tainted_vars: set[str] = set()
     param_vars: set[str] = set()
 
     # Extract formal parameters from method/function header (potential upstream sources)
-    header_text = " ".join(lines[:3])
+    header_text = " ".join(lines[:4])
     pm = _PARAM_LIST_RE.search(header_text)
     if pm:
         for seg in pm.group(1).split(","):
@@ -461,45 +488,44 @@ def analyze_intra_procedural_causality(code: str, has_external_entry: bool = Fal
     sanitized_vars: set[str] = set()
     first_guard_line: int | None = None
     sink_lines: list[tuple[int, str]] = []
-
-    # Pass 1: direct source assignments, guard/sanitizer lines, and sink invocations
     assignments: list[tuple[int, str, str]] = []
+
     for idx, line in enumerate(lines):
         if _SANITIZER_LINE_RE.search(line):
             if first_guard_line is None:
                 first_guard_line = idx
-            for tok in _IDENT_TOKEN_RE.findall(line):
-                if tok not in _IDENT_STOPWORDS:
-                    sanitized_vars.add(tok)
+            sanitized_vars.update(_extract_vars_and_fields(line))
 
         am = _SOURCE_ASSIGN_RE.search(line)
         if am:
-            lhs = am.group(1)
+            lhs = am.group(1).replace("->", ".")
             rhs = am.group(2)
-            if lhs not in _IDENT_STOPWORDS:
+            lhs_root = lhs.split(".", 1)[0]
+            if lhs_root not in _IDENT_STOPWORDS:
                 assignments.append((idx, lhs, rhs))
                 if _UNTRUSTED_SOURCE_RHS_RE.search(rhs):
                     tainted_vars.add(lhs)
+                    tainted_vars.add(lhs_root)
 
         for sm in _SINK_CALL_RE.finditer(line):
             sink_lines.append((idx, sm.group(1)))
 
-    # Pass 2: 2-hop forward propagation through local assignments
+    # 2-hop field-sensitive forward propagation through local & member assignments
     for _ in range(2):
         for _, lhs, rhs in assignments:
-            rhs_ids = set(_IDENT_TOKEN_RE.findall(rhs))
-            if rhs_ids & tainted_vars:
+            rhs_ids = _extract_vars_and_fields(rhs)
+            if rhs_ids & (tainted_vars | param_vars):
                 if _SANITIZER_LINE_RE.search(rhs):
                     sanitized_vars.add(lhs)
                 else:
                     tainted_vars.add(lhs)
+                    tainted_vars.add(lhs.split(".", 1)[0])
 
     if not sink_lines:
-        # No recognized call-argument sink; fall back to direct source presence
         direct_src = bool(tainted_vars - param_vars)
-        ace = 0.12 if direct_src else 0.0
+        ace = 0.14 if direct_src else 0.0
         return CausalReport(
-            source_vars=sorted(tainted_vars)[:8],
+            source_vars=sorted(tainted_vars | param_vars)[:8],
             sink_vars=[],
             causal_path_linked=direct_src,
             mediator_blocked=first_guard_line is not None,
@@ -511,6 +537,7 @@ def analyze_intra_procedural_causality(code: str, has_external_entry: bool = Fal
     all_constant = True
     linked = False
     blocked = False
+    unblocked_sink_exists = False
 
     for sline_idx, arg_str in sink_lines:
         args = [a.strip() for a in arg_str.split(",") if a.strip()]
@@ -518,25 +545,33 @@ def analyze_intra_procedural_causality(code: str, has_external_entry: bool = Fal
             continue
         if not all(_CONSTANT_ARG_RE.match(a) for a in args):
             all_constant = False
-        arg_ids = {t for t in _IDENT_TOKEN_RE.findall(arg_str) if t not in _IDENT_STOPWORDS}
+        arg_ids = _extract_vars_and_fields(arg_str)
         sink_vars.update(arg_ids)
 
         direct_untrusted_in_arg = bool(_UNTRUSTED_SOURCE_RHS_RE.search(arg_str))
         shared_taint = arg_ids & (tainted_vars | param_vars)
         if direct_untrusted_in_arg or shared_taint:
             linked = True
-            if (arg_ids & sanitized_vars) or (first_guard_line is not None and first_guard_line <= sline_idx):
+            this_blocked = bool(arg_ids & sanitized_vars) or (
+                first_guard_line is not None and first_guard_line <= sline_idx and not direct_untrusted_in_arg
+            )
+            if this_blocked:
                 blocked = True
+            else:
+                unblocked_sink_exists = True
 
-    # Counterfactual ACE = P(Y=1 | do(X=untrusted), G) - P(Y=1 | do(X=const), G)
+    # If at least one linked sink is unblocked, causal threat remains active
+    if unblocked_sink_exists:
+        blocked = False
+
     if all_constant:
         ace = -0.30
     elif linked and not blocked:
-        ace = 0.35 if (tainted_vars - param_vars or has_external_entry) else 0.22
+        ace = 0.35 if (tainted_vars - param_vars or has_external_entry) else 0.24
     elif linked and blocked:
         ace = -0.10
     else:
-        ace = 0.05 if not blocked else -0.05
+        ace = 0.06 if not blocked else -0.06
 
     return CausalReport(
         source_vars=sorted(tainted_vars | param_vars)[:8],
@@ -549,10 +584,10 @@ def analyze_intra_procedural_causality(code: str, has_external_entry: bool = Fal
 
 
 # ===========================================================================
-# 4. FORMAL LOGIC: Hoare Preconditions & Kleene Three-Valued Logic (K3)
+# 4. FORMAL LOGIC: Hoare Preconditions, Kleene K3 & Quantifier/Fail-Open Rules
+#    (Hoare 1969; Kleene 1952; Son et al. OOPSLA 2011; Pradel & Sen OOPSLA 2018)
 # ===========================================================================
 
-# Explicit anti-pattern witnesses -> K3 FALSE (VIOLATED)
 _EXPLICIT_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "webview_universal_file_access",
@@ -584,21 +619,54 @@ _EXPLICIT_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Signal -> (Hoare safety obligation name, predicate regex proving SATISFIED)
+_QUANTIFIER_ALL_NAME_RE = re.compile(
+    r"(?:Verify|Check|Has|Require|Validate|Enforce)\w*(?:ForAll|AllPermissions|AllRoles|AllChecks|All)\b",
+    re.IGNORECASE,
+)
+_LOOP_EARLY_TRUE_RE = re.compile(
+    r"\b(?:for|while|foreach)\s*\([^)]+\)\s*\{[^}]{0,600}\breturn\s+true\s*;",
+    re.DOTALL,
+)
+_FAIL_OPEN_AUTH_RE = re.compile(
+    r"\bif\s*\([^\n{]{0,80}!(?:IsSystemApp|VerifySystemApp|IsAdmin|VerifyPermission|VerifyCallingPermission\w*|"
+    r"CheckPermission|checkCallingPermission|requireAuth|isAuthenticated)[^\n{]{0,160}\{\s*[^}]{0,260}\breturn\s+true\s*;",
+    re.DOTALL,
+)
+_DISJUNCTIVE_VERSION_GATE_RE = re.compile(
+    r"\bif\s*\([^\n{]{0,140}(?:IsSystemApp|VerifySystemApp|VerifyPermission|IsAdmin)[^\n{]{0,120}"
+    r"(?:&&\s*!\s*Verify\w*SdkVersion|\|\|\s*\w*(?:Version|Api|Legacy)\w*\s*<=?)",
+    re.IGNORECASE,
+)
+_UNCHECKED_MALLOC_COPY_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*=\s*(?:\([^)]+\)\s*)?(?:malloc|calloc|new\s*\(\s*(?:std::)?nothrow\s*\))[^;]{0,120};"
+    r"(?:(?!\b\1\s*(?:==|!=)\s*(?:nullptr|NULL|0)|\bif\s*\(\s*!?\s*\1\b)[\s\S]){0,220}"
+    r"\b(?:memcpy|memmove|memset|strcpy|strncpy)\s*\(\s*\1\b"
+)
+
+# Full Hoare safety obligation table covering ALL 4-language signal families
 _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "webview_js_bridge": ("ORIGIN_AND_BRIDGE_ALLOWLIST", re.compile(r"\b(?:getHost|equalsIgnoreCase|whitelist|allowlist|isValidUrl|checkUrl)\b", re.I)),
     "webview_config": ("URL_SCHEME_AND_HOST_CHECK", re.compile(r"\b(?:getScheme|getHost|equalsIgnoreCase|whitelist|allowlist|startsWith)\b", re.I)),
     "path_file_zip": ("CANONICAL_PATH_CONFINEMENT", re.compile(r"\b(?:getCanonicalPath|realpath|basename)\b.*\bstartsWith\b|\bgetCanonicalPath\b", re.I | re.S)),
     "path_file_upload": ("CANONICAL_PATH_AND_EXT_CHECK", re.compile(r"\b(?:realpath|basename|pathinfo|in_array|mime_content_type)\b", re.I)),
     "path_fs_io": ("PATH_RESOLVE_CONFINEMENT", re.compile(r"\b(?:path\.resolve|path\.normalize|realpath)\b", re.I)),
+    "file_path_toctou": ("CANONICAL_OR_FD_BOUND_IO", re.compile(r"\b(?:realpath|openat|fstat|O_NOFOLLOW|CheckPath|CanonicalPath)\b", re.I)),
     "sql_provider": ("PARAMETERIZED_SQL_BINDING", re.compile(r"\b(?:selectionArgs|bindString|bindLong|SQLiteStatement|compileStatement)\b", re.I)),
     "sql_query": ("PREPARED_STATEMENT_BINDING", re.compile(r"\b(?:prepare\s*\(|bindParam|bindValue|bind_param)\b", re.I)),
     "sql_nosql_query": ("PARAMETERIZED_QUERY_BINDING", re.compile(r"\b(?:replacements|bind|params|prepared)\b", re.I)),
     "unsafe_mem_copy": ("BOUNDS_AND_NULL_PRECONDITION", re.compile(r"(?:nullptr|NULL|sizeof\s*\(|<=?\s*sizeof|memcpy_s|strncpy_s)", re.I)),
-    "integer_arith_alloc": ("INTEGER_OVERFLOW_PRECONDITION", re.compile(r"(?:INT_MAX|UINT32_MAX|SIZE_MAX|__builtin_mul_overflow|SafeMul|CheckOverflow)", re.I)),
+    "alloc_lifecycle": ("NULL_CHECK_AND_RAII_LIFECYCLE", re.compile(r"(?:(?:==|!=)\s*(?:nullptr|NULL)|std::(?:unique_ptr|shared_ptr|make_unique|make_shared)|if\s*\(\s*![A-Za-z_])")),
+    "concurrency_sync": ("RAII_SCOPED_LOCK_DISCIPLINE", re.compile(r"\b(?:lock_guard|unique_lock|shared_lock|scoped_lock)\b")),
+    "raw_pointer_cast": ("TYPE_AND_BOUNDS_CHECKED_CAST", re.compile(r"(?:dynamic_cast|sizeof\s*\(|(?:==|!=)\s*(?:nullptr|NULL)|>=?\s*sizeof)")),
+    "integer_arith_alloc": ("INTEGER_OVERFLOW_PRECONDITION", re.compile(r"(?:INT_MAX|UINT32_MAX|SIZE_MAX|__builtin_mul_overflow|SafeMul|CheckOverflow|MAX_[A-Z0-9_]+)", re.I)),
     "unbounded_loop_growth": ("LOOP_CUMULATIVE_OUTPUT_CAP", re.compile(r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|outputLimit|totalWritten|maxBytes|maxSize)\b")),
-    "ipc_deserialization": ("CALLER_AUTH_PRECONDITION", re.compile(r"\b(?:VerifyPermission|CheckPermission|CheckCallingPermission|GetCallingUid|GetCallingTokenId|IsSystemApp)\b")),
+    "stream_archive_decode": ("STREAM_OUTPUT_AND_HEADER_BOUNDS", re.compile(r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|outputLimit|CheckSize|VerifySize)\b")),
+    "kernel_driver_io": ("IOCTL_AND_MMAP_BOUNDS_CHECK", re.compile(r"(?:MAP_FAILED|ioctl.*<\s*0|len\s*<=?\s*MAX_|size\s*==\s*0|size\s*<=\s*0)")),
+    "command_process": ("ALLOWLIST_OR_STATIC_EXEC_TARGET", re.compile(r"\b(?:allowlist|whitelist|VerifySignature|CheckPath|dlopen\s*\(\s*\")")),
+    "command_exec": ("ALLOWLIST_OR_ESCAPED_CMD", re.compile(r"\b(?:escapeshellarg|escapeshellcmd|allowlist|whitelist|execFile)\b", re.I)),
+    "ipc_deserialization": ("CALLER_AUTH_PRECONDITION", re.compile(r"\b(?:VerifyPermission|VerifyCallingPermission\w*|CheckPermission|CheckCallingPermission|GetCallingUid|GetCallingTokenId|IsSystemApp)\b")),
     "exported_entry_lifecycle": ("CALLER_PERMISSION_OR_INTENT_CHECK", re.compile(r"\b(?:checkCallingPermission|getCallingPackage|verifySignature|isValid|equalsIgnoreCase)\b", re.I)),
+    "access_control_gate": ("STRICT_AUTH_DENY_ON_FAILURE", re.compile(r"\breturn\s+(?:false|ERR_[A-Z0-9_]+|-1|403|401)\b")),
     "deserialization": ("CLASS_ALLOWLIST_PRECONDITION", re.compile(r"\ballowed_classes\b|\bObjectInputFilter\b", re.I)),
     "deserialization_reflect": ("CLASS_ALLOWLIST_PRECONDITION", re.compile(r"\b(?:ObjectInputFilter|resolveClass|allowlist|whitelist)\b", re.I)),
     "postmessage_webview": ("MESSAGE_ORIGIN_VERIFICATION", re.compile(r"\b(?:event\.origin|allowedOrigins?|origin\s*===)\b", re.I)),
@@ -629,12 +697,33 @@ def evaluate_hoare_k3_logic(
     signals: list[str],
     causal: CausalReport,
     *,
+    method_name: str = "",
     is_exposed_entry: bool = False,
 ) -> LogicVerdict:
-    """Evaluate Hoare safety obligations in Kleene's 3-valued logic K3 + Horn rules."""
+    """Evaluate Hoare safety obligations in Kleene's 3-valued logic K3 + RoleCast/Quantifier rules."""
     explicit_violations: list[str] = [
         name for name, pat in _EXPLICIT_VIOLATION_PATTERNS if pat.search(code)
     ]
+
+    # Formal logic: universal-quantifier name (`*ForAll*`) vs existential loop (`return true` on first hit)
+    if method_name and _QUANTIFIER_ALL_NAME_RE.search(method_name) and _LOOP_EARLY_TRUE_RE.search(code):
+        explicit_violations.append("quantifier_mismatch_forall_implements_exists")
+
+    # RoleCast: fail-open auth branch (`if (!IsSystemApp/VerifyPermission...) { return true; }`)
+    if _FAIL_OPEN_AUTH_RE.search(code):
+        explicit_violations.append("fail_open_auth_return_true")
+
+    # RoleCast: disjunctive version/legacy escape hatch on privileged API gate
+    if _DISJUNCTIVE_VERSION_GATE_RE.search(code):
+        explicit_violations.append("relaxed_version_escape_auth_gate")
+
+    # CPG / Memory safety: unchecked malloc/new(nothrow) directly copied into
+    if _UNCHECKED_MALLOC_COPY_RE.search(code):
+        explicit_violations.append("unchecked_alloc_before_copy")
+
+    # CPG / Resource exhaustion: unbounded stream/loop growth without cumulative output cap
+    if "unbounded_loop_growth" in signals and "stream_archive_decode" in signals:
+        explicit_violations.append("unbounded_archive_inflate_loop")
 
     obligations: list[dict[str, str]] = []
     k3_values: list[str] = []
@@ -652,10 +741,9 @@ def evaluate_hoare_k3_logic(
         obligations.append({"signal": sig, "obligation": ob_name, "k3": val})
         k3_values.append(val)
 
-    # Horn-clause derivation rules
     horn_rules: list[str] = []
     if explicit_violations:
-        horn_rules.append("ExplicitAntiPattern(m) |- SafetyViolated(m)")
+        horn_rules.append("ExplicitSafetyViolation(m) |- SafetyViolated(m)")
     if is_exposed_entry and causal.causal_path_linked and not causal.mediator_blocked:
         horn_rules.append("ExposedEntry(m) ^ UntrustedFlow(m) ^ ~Guard(m) |- HighPriorityObligation(m)")
     elif causal.causal_path_linked and not causal.mediator_blocked:
@@ -663,7 +751,6 @@ def evaluate_hoare_k3_logic(
     if causal.constant_sink_only:
         horn_rules.append("ConstantSinkArgs(m) |- AttenuateRisk(m)")
 
-    # Kleene K3 conjunction across all obligations: FALSE dominates UNKNOWN dominates TRUE
     if explicit_violations or "VIOLATED" in k3_values:
         status = "VIOLATED"
     elif causal.constant_sink_only:
@@ -679,6 +766,73 @@ def evaluate_hoare_k3_logic(
         horn_rules_fired=horn_rules,
         explicit_violations=explicit_violations,
     )
+
+
+# ===========================================================================
+# 4b. ROLECAST ACCESS-CONTROL CONSISTENCY (Son, McKinley & Shmatikov, OOPSLA 2011)
+# ===========================================================================
+
+_AUTH_CHECK_BODY_RE = re.compile(
+    r"\b(?:VerifyPermission|VerifyCallingPermission\w*|CheckPermission|CheckCallingPermission|"
+    r"VerifySystemApp|IsSystemApp|VerifyCallingBundleSdkVersion|GetCallingUid|GetCallingTokenId|"
+    r"checkCallingPermission|enforceCallingPermission|requireAuth|isAuthenticated|isAdmin|"
+    r"checkRole|hasPermission|authorize|jwt\.verify)\b"
+)
+_ROLE_CLASS_HINT_RE = re.compile(
+    r"(?:Host|Service|Impl|Stub|Controller|Manager|Handler|Router|Api|Endpoint|Provider)",
+    re.IGNORECASE,
+)
+
+
+def analyze_rolecast_consistency(
+    nodes: list[SurfaceNode],
+    *,
+    alpha0: float = 1.5,
+    beta0: float = 1.5,
+    max_bonus: float = 15.0,
+) -> dict[str, Any]:
+    """RoleCast (OOPSLA 2011) role-context access-control consistency analysis.
+
+    Partitions methods by `(file_path, class_name)` service/controller roles; when
+    peer methods in a role consistently enforce authorization checks (posterior
+    >= 0.55), flags sibling methods that omit or weaken authorization.
+    """
+    role_groups: dict[tuple[str, str], list[SurfaceNode]] = {}
+    for n in nodes:
+        if _ROLE_CLASS_HINT_RE.search(n.class_name) or _ROLE_CLASS_HINT_RE.search(n.file_path):
+            role_groups.setdefault((n.file_path, n.class_name), []).append(n)
+
+    flagged = 0
+    roles_analyzed = 0
+    for (fp, cls), grp in role_groups.items():
+        if len(grp) < 3:
+            continue
+        roles_analyzed += 1
+        auth_checked = [n for n in grp if _AUTH_CHECK_BODY_RE.search(n.snippet)]
+        if len(auth_checked) < 2:
+            continue
+        bonus, bits, p_post = empirical_bayes_guard_inconsistency(
+            guarded_siblings=len(auth_checked),
+            total_siblings=len(grp),
+            alpha0=alpha0,
+            beta0=beta0,
+            max_bonus=max_bonus,
+        )
+        if bonus <= 0.0:
+            continue
+        checked_ids = {n.node_id for n in auth_checked}
+        for n in grp:
+            if n.node_id not in checked_ids:
+                n.priority_score = round(n.priority_score + bonus, 2)
+                n.context["rolecast_missing_auth"] = {
+                    "role": cls or fp,
+                    "role_auth_posterior": p_post,
+                    "surprisal_bits": bits,
+                    "bonus": bonus,
+                }
+                flagged += 1
+
+    return {"roles_analyzed": roles_analyzed, "missing_auth_anomalies": flagged}
 
 
 # ===========================================================================
@@ -841,9 +995,9 @@ def celf_submodular_select(
     nodes: list[SurfaceNode],
     *,
     k: int,
-    lambda_shard: float = 14.0,
-    lambda_signal: float = 10.0,
-    lambda_file: float = 12.0,
+    lambda_shard: float = 5.5,
+    lambda_signal: float = 4.0,
+    lambda_file: float = 4.5,
 ) -> list[SurfaceNode]:
     """Select top-K nodes via CELF (Leskovec et al. 2007) monotone submodular maximization.
 
@@ -860,7 +1014,10 @@ def celf_submodular_select(
         return list(nodes)
     target_k = n if k <= 0 or k >= n else k
 
-    weights = [max(0.1, float(node.priority_score)) for node in nodes]
+    weights = [
+        max(0.1, float(node.priority_score) + (30.0 if node.logic_verdict.get("status") == "VIOLATED" else 0.0))
+        for node in nodes
+    ]
     shard_mass: dict[str, float] = {}
     signal_mass: dict[str, float] = {}
     file_mass: dict[str, float] = {}

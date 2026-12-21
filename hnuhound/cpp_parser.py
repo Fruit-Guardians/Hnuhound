@@ -137,6 +137,15 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "access_control_gate",
+        15.0,
+        re.compile(
+            r"\b(?:VerifyPermission|VerifyCallingPermission\w*|VerifySystemApp|IsSystemApp|"
+            r"VerifyCallingBundleSdkVersion|CheckCallingPermission|CheckPermission|"
+            r"VerifyAccessToken|CheckAccessToken)\s*\("
+        ),
+    ),
+    (
         "raw_pointer_cast",
         12.0,
         re.compile(r"\b(?:reinterpret_cast|const_cast)\s*<"),
@@ -228,6 +237,11 @@ def parse_cpp_file(
             if pat.search(body):
                 signals.append(sig_name)
                 base_score += weight
+
+        # Also capture quantifier-all verification methods (`Verify*ForAll`, `CheckAll*`) for logic inspection
+        if not signals and re.search(r"(?:Verify|Check|Has|Require|Validate)\w*(?:ForAll|AllPermissions|AllRoles|All)\b", raw_sym, re.I):
+            signals.append("access_control_gate")
+            base_score += 15.0
 
         if not signals:
             continue

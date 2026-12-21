@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .ast_backend import get_available_ast_languages
 from .cs_security import (
     analyze_cpg_structural_patterns,
     compute_git_churn_prior,
@@ -23,6 +24,7 @@ from .cs_security import (
 from .math_theory import (
     SIGNAL_PROBS,
     analyze_intra_procedural_causality,
+    analyze_rolecast_consistency,
     celf_submodular_select,
     code_structural_entropy,
     compute_radon_nikodym_density,
@@ -384,7 +386,13 @@ def rank_and_enrich_nodes(
         causal = analyze_intra_procedural_causality(raw_code, has_external_entry=exposed)
         n.causal_analysis = causal.to_dict()
 
-        logic = evaluate_hoare_k3_logic(raw_code, n.signals, causal, is_exposed_entry=exposed)
+        logic = evaluate_hoare_k3_logic(
+            raw_code,
+            n.signals,
+            causal,
+            method_name=n.method_name,
+            is_exposed_entry=exposed,
+        )
         n.logic_verdict = logic.to_dict()
 
         # Construct Noisy-OR coalition features for calibrated prior & exact Shapley attribution
@@ -399,26 +407,30 @@ def rank_and_enrich_nodes(
             feat_probs["http_route_handler"] = 0.30
         if causal.causal_path_linked and not causal.mediator_blocked:
             feat_probs["causal_unblocked_flow"] = 0.38
-        if logic.status == "VIOLATED":
-            feat_probs["hoare_k3_violated"] = 0.55
+        for ev in logic.explicit_violations:
+            feat_probs[f"violation:{ev}"] = 0.62
 
         p_prior = noisy_or_probability(feat_probs)
-        # Apply counterfactual causal attenuation when mediator blocks or sink uses constants only
-        if causal.constant_sink_only:
+        # Apply counterfactual causal & Hoare K3 attenuation when proven safe or constant-only
+        if causal.constant_sink_only and logic.status != "VIOLATED":
             p_prior = round(max(0.05, p_prior * 0.45), 6)
-        elif causal.mediator_blocked and logic.status == "SATISFIED":
-            p_prior = round(max(0.08, p_prior * 0.65), 6)
+        elif logic.status == "SATISFIED":
+            p_prior = round(max(0.06, p_prior * 0.60), 6)
 
         n.prior_probability = p_prior
         n.shapley_attribution = exact_noisy_or_shapley(feat_probs)
 
-        # Combine calibrated probabilistic score + causal ACE + Hoare K3 + McCabe/Halstead complexity prior
-        k3_delta = 14.0 if logic.status == "VIOLATED" else (-8.0 if logic.status == "SATISFIED" else 0.0)
-        causal_delta = round(causal.ace * 25.0, 2)
-        entropy_bonus = round(min(4.0, n.structural_entropy * 1.5), 2)
-        complexity_bonus = round(min(6.0, 1.4 * math.log1p(max(0, v_g - 1)) + min(2.5, hal.estimated_bugs * 3.0)), 2)
+        # Calibrated combination: Noisy-OR prior + Hoare K3 verdict + Causal ACE + Complexity
+        k3_delta = (
+            20.0 + min(12.0, max(0, len(logic.explicit_violations) - 1) * 6.0)
+            if logic.status == "VIOLATED"
+            else (-14.0 if logic.status == "SATISFIED" else 0.0)
+        )
+        causal_delta = round(causal.ace * 24.0, 2)
+        entropy_bonus = round(min(4.0, n.structural_entropy * 1.4), 2)
+        complexity_bonus = round(min(6.0, 1.3 * math.log1p(max(0, v_g - 1)) + min(2.5, hal.estimated_bugs * 3.0)), 2)
         n.priority_score = round(
-            max(1.0, p_prior * 70.0 + 0.30 * n.priority_score + k3_delta + causal_delta + entropy_bonus + complexity_bonus),
+            max(1.0, p_prior * 68.0 + 0.25 * n.priority_score + k3_delta + causal_delta + entropy_bonus + complexity_bonus),
             2,
         )
 
@@ -459,7 +471,10 @@ def rank_and_enrich_nodes(
                 n.guard_inconsistency_bits = bits
                 n.context["eb_sibling_guard_posterior"] = p_post
 
-    # 4b. CS & Security: 1-hop Inter-Procedural Call-Graph Risk Propagation & Nagappan-Ball Git Churn Prior
+    # 4b. RoleCast (OOPSLA 2011) Role-Context Access-Control Consistency
+    rolecast_stats = analyze_rolecast_consistency(nodes, alpha0=alpha0, beta0=beta0)
+
+    # 4c. CS & Security: 1-hop Inter-Procedural Call-Graph Risk Propagation & Nagappan-Ball Git Churn Prior
     cg_stats = enrich_interprocedural_callgraph(nodes)
     churn_files_hit = 0
     if use_git_churn and nodes:
@@ -524,12 +539,17 @@ def rank_and_enrich_nodes(
         ordered = nodes[:top_k] if top_k > 0 else nodes
 
     k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)
+    nonzero_ace = sum(1 for n in nodes if abs(float(n.causal_analysis.get("ace", 0.0))) > 1e-6)
+    ast_langs = get_available_ast_languages()
     theory_meta = {
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
         "logic_k3_distribution": dict(k3_counts),
+        "causal_nonzero_ace_nodes": nonzero_ace,
+        "rolecast": rolecast_stats,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
+        "parser_backend": f"tree_sitter({','.join(ast_langs)})" if ast_langs else "regex_brace_zero_dep",
         "selection_algorithm": "celf_monotone_submodular" if use_submodular_selection else "linear_sort",
         "stackelberg_total_budget": round(stackelberg_budget, 3),
     }

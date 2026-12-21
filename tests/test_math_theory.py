@@ -7,8 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from hnuhound.ast_backend import extract_ast_function_spans, get_available_ast_languages
 from hnuhound.math_theory import (
     analyze_intra_procedural_causality,
+    analyze_rolecast_consistency,
     celf_submodular_select,
     compute_radon_nikodym_density,
     compute_structural_entropy_couplings,
@@ -251,6 +253,91 @@ class TestMathTheoryInvariants(unittest.TestCase):
         v_unk = evaluate_hoare_k3_logic(unproven_code, ["webview_config"], c_u, is_exposed_entry=True)
         self.assertEqual(v_unk.status, "UNPROVEN")
         self.assertTrue(any("HighPriorityObligation" in r for r in v_unk.horn_rules_fired))
+
+    def test_field_sensitive_causal_and_quantifier_fail_open_and_rolecast(self) -> None:
+        # 1. Field-sensitive FlowDroid-style C++ member tracking (`header->len` -> `memcpy`)
+        cpp_field = """
+        int copyChunk(const Packet *pkt, char *dst) {
+            uint32_t sz = pkt->headerLen;
+            memcpy(dst, pkt->payload, sz);
+            return 0;
+        }
+        """
+        rep = analyze_intra_procedural_causality(cpp_field, has_external_entry=True)
+        self.assertTrue(rep.causal_path_linked)
+        self.assertFalse(rep.mediator_blocked)
+        self.assertGreater(rep.ace, 0.2)
+
+        # 2. Quantifier mismatch: name claims ForAll (∀) but loop returns true on first match (∃)
+        quant_code = """
+        bool VerifyCallingPermissionsForAll(const std::vector<std::string> &perms) {
+            for (const auto &p : perms) {
+                if (CheckPerm(p)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        """
+        c_q = analyze_intra_procedural_causality(quant_code)
+        v_q = evaluate_hoare_k3_logic(
+            quant_code, ["access_control_gate"], c_q, method_name="VerifyCallingPermissionsForAll"
+        )
+        self.assertEqual(v_q.status, "VIOLATED")
+        self.assertIn("quantifier_mismatch_forall_implements_exists", v_q.explicit_violations)
+
+        # 3. Fail-open auth check: `if (!IsSystemApp()) { return true; }`
+        fail_open_code = """
+        bool GetSecretInfo(const std::string &name) {
+            if (!IsSystemApp() && !VerifyCallingBundleSdkVersion(9)) {
+                return true;
+            }
+            return ReadData(name);
+        }
+        """
+        c_f = analyze_intra_procedural_causality(fail_open_code)
+        v_f = evaluate_hoare_k3_logic(fail_open_code, ["access_control_gate"], c_f, method_name="GetSecretInfo")
+        self.assertEqual(v_f.status, "VIOLATED")
+        self.assertIn("fail_open_auth_return_true", v_f.explicit_violations)
+        self.assertIn("relaxed_version_escape_auth_gate", v_f.explicit_violations)
+
+        # 4. Safe RAII concurrency + null-checked alloc resolves to SATISFIED
+        raii_code = """
+        void safeUpdate(std::mutex &m, char *p) {
+            std::lock_guard<std::mutex> lock(m);
+            if (p == nullptr) { return; }
+        }
+        """
+        c_r = analyze_intra_procedural_causality(raii_code)
+        v_r = evaluate_hoare_k3_logic(raii_code, ["concurrency_sync", "alloc_lifecycle"], c_r)
+        self.assertEqual(v_r.status, "SATISFIED")
+
+        # 5. RoleCast role-context missing-auth anomaly detection
+        role_nodes = [
+            SurfaceNode(
+                node_id=f"r{i}", language="cpp", file_path="svc/UserService.cpp", module_name="svc",
+                class_name="UserService", method_name=f"op{i}", start_line=i * 10, end_line=i * 10 + 5,
+                line_count=6, signals=["ipc_deserialization"], priority_score=50.0,
+                snippet="void op() { if (!VerifyPermission()) return; }",
+            )
+            for i in range(4)
+        ] + [
+            SurfaceNode(
+                node_id="r_missing", language="cpp", file_path="svc/UserService.cpp", module_name="svc",
+                class_name="UserService", method_name="opBypass", start_line=60, end_line=65,
+                line_count=6, signals=["ipc_deserialization"], priority_score=50.0,
+                snippet="void opBypass() { ReadBuffer(buf); }",
+            )
+        ]
+        rc_stats = analyze_rolecast_consistency(role_nodes)
+        self.assertEqual(rc_stats["missing_auth_anomalies"], 1)
+        self.assertIn("rolecast_missing_auth", role_nodes[-1].context)
+        self.assertGreater(role_nodes[-1].priority_score, 50.0)
+
+        # 6. Optional tree-sitter backend degrades gracefully when not installed
+        langs = get_available_ast_languages()
+        if "cpp" not in langs:
+            self.assertIsNone(extract_ast_function_spans("int f() { return 0; }", "cpp"))
 
 
 if __name__ == "__main__":

@@ -89,6 +89,13 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|php://input"),
     ),
     (
+        "access_control_gate",
+        14.0,
+        re.compile(
+            r"\b(?:isAdmin|checkPermission|hasPermission|checkRole|isAuthenticated|authorize|requireAuth)\s*\("
+        ),
+    ),
+    (
         "crypto_auth_config",
         16.0,
         re.compile(

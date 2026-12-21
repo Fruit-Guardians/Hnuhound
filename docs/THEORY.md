@@ -7,9 +7,9 @@ Hnuhound 的静态代码预处理排序与切片引擎（`hnuhound/math_theory.p
 | **信息论** | Li & Pan (2016) *Structural Information and Dynamical Complexity of Networks*；Shannon (1948)；Tishby, Pereira & Bialek (1999) *The Information Bottleneck Method* | 跨模块隐式耦合发现、罕见风险原语提权、超长函数压缩时避免丢失上游变量定义 | `delta_2d_structural_entropy`、`compute_structural_entropy_couplings`、`extract_backward_dependency_lines` |
 | **概率论** | Pearl (1988) *Probabilistic Reasoning in Intelligent Systems*；Robbins (1956) / Efron & Morris (1975) *Empirical Bayes* | 简单线性加权导致分数失真、小样本文件（如 3 个函数）兄弟校验比例方差过大 | `noisy_or_probability`、`estimate_empirical_bayes_guard_prior`、`empirical_bayes_guard_inconsistency` |
 | **测度论** | Nemhauser, Wolsey & Fisher (1978) *Monotone Submodular Maximization*；Leskovec et al. (2007) *CELF*；Radon-Nikodym 导数 | Top-K 结果被单个大文件或单一信号淹没、难以量化不同分片单位代码质量的风险集中度 | `celf_submodular_select`、`compute_radon_nikodym_density` |
-| **因果论** | Pearl (2009) *Causality*；Halpern & Pearl (2005) *Actual Causality* | 仅凭“命中危险函数名”导致常量参数/已消毒路径误报过高 | `analyze_intra_procedural_causality`（SCM + 反事实 ACE） |
+| **因果论** | Pearl (2009) *Causality*；Halpern & Pearl (2005) *Actual Causality*；Arzt et al. (PLDI 2014) *FlowDroid*（字段敏感污点流） | 仅凭“命中危险函数名”导致常量参数/已消毒路径误报过高；C++ 结构体字段流丢失 | `analyze_intra_procedural_causality`（字段敏感 SCM + 反事实 ACE） |
 | **博弈论** | Shapley (1953) *A Value for n-Person Games*；Tambe (2011) *Security and Game Theory*（Strong Stackelberg Equilibrium） | 节点排序分不可解释、多模块审计配额缺乏最优攻防资源分配依据 | `exact_noisy_or_shapley`（$O(|S|^2)$ 精确解）、`solve_stackelberg_allocation` |
-| **逻辑学** | Hoare (1969) *An Axiomatic Basis for Computer Programming*；Kleene (1952) 三值逻辑 $K_3$；Engler et al. (2001) *Bugs as Deviant Behavior* | 缺乏显式安全前置条件规约，无法区分“已证违背 / 未知待审 / 已有防护” | `evaluate_hoare_k3_logic`（$K_3$ + Horn 子句推理） |
+| **逻辑学** | Hoare (1969) *An Axiomatic Basis for Computer Programming*；Kleene (1952) 三值逻辑 $K_3$；Engler et al. (2001) *Bugs as Deviant Behavior*；Son, McKinley & Shmatikov (OOPSLA 2011) *RoleCast*；Pradel & Sen (OOPSLA 2018) *DeepBugs* | 缺乏显式安全前置条件、难以捕捉“权限缺失 / Fail-Open / 量词名实不符”等访问控制与逻辑缺陷 | `evaluate_hoare_k3_logic`（全信号 $K_3$ + 量词/Fail-Open 规则）、`analyze_rolecast_consistency` |
 | **计算机科学与软件安全** | McCabe (1976) *A Complexity Measure*；Halstead (1977) *Elements of Software Science*；Yamaguchi et al. (2014) *Code Property Graphs* (IEEE S&P)；Reps et al. (1995) *IFDS*；Nagappan & Ball (2005) / Shin et al. (2011) *Code Churn* | 单靠正则漏掉循环无上限增长、整数溢出分配、跨函数调用传播与高频修复热点 | `compute_mccabe_complexity`、`compute_halstead_metrics`、`analyze_cpg_structural_patterns`、`enrich_interprocedural_callgraph`、`compute_git_churn_prior` |
 
 ---
@@ -89,8 +89,15 @@ $$\min_{x} \max_{t \in \mathcal{T}} \bigl[(1 - x_t) R_a(t) - x_t C_a(t)\bigr]$$
 
 ## 6. 逻辑学（Formal Logic）
 
-### 6.1 Hoare 安全前置条件与 Kleene 三值逻辑 $K_3$（Hoare, 1969; Kleene, 1952）
-为每类高风险信号绑定显式 Hoare 前置条件义务 $\{P_{\text{safe}}\}\;\text{sink}\;\{Q\}$（如路径操作要求规范化与前缀约束、SQL 要求参数化绑定、IPC 要求调用者鉴权），在 Kleene 三值逻辑 $K_3 = \{\text{VIOLATED}, \text{UNPROVEN}, \text{SATISFIED}\}$ 下求合取真值（`VIOLATED` 支配 `UNPROVEN` 支配 `SATISFIED`），并触发 Horn 子句推导规则输出可审计的逻辑判定结论。
+### 6.1 Hoare 安全前置条件、Kleene 三值逻辑 $K_3$ 与量词/访问控制推理（Hoare 1969; Kleene 1952; Son et al. OOPSLA 2011; Pradel & Sen OOPSLA 2018）
+- **全信号 Hoare 前置条件表**：覆盖全部 26 类信号（含 RAII 锁、内存判空、边界检查、路径规范化、参数化 SQL、Origin 校验等），将安全样板精准折叠为 `SATISFIED`，大幅削减人工待审面。
+- **全称 vs 存在量词名实不符检测（$\forall$ vs $\exists$）**：当函数名声明全称语义（如 `*ForAll*`/`*AllPermissions*`），但循环体内命中首个元素即 `return true`（实际实现存在量词 $\exists$）时，直接判定为 `VIOLATED`。
+- **RoleCast 角色上下文一致性与 Fail-Open 检测（Son, McKinley & Shmatikov, OOPSLA 2011）**：
+  - 检出权限失败分支却 `return true` 的 Fail-Open 模式，以及版本号/兼容垫片放宽特权闸门的反模式；
+  - 按服务/控制器角色分组，结合经验贝叶斯收缩发现“同角色多数方法校验权限、个别方法遗漏校验”的访问控制异常。
+
+### 6.2 可选 `tree-sitter` AST 后端（`hnuhound/ast_backend.py`）
+运行时自动探测是否安装了 `tree_sitter` 与对应语言语法包；若已安装则优先采用精确 AST 函数边界，否则零开销透明回退至零依赖括号匹配切窗器。
 
 ---
 

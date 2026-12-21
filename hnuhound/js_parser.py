@@ -150,6 +150,14 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "access_control_gate",
+        14.0,
+        re.compile(
+            r"\b(?:requireAuth|isAuthenticated|isAdmin|checkPermission|hasPermission|"
+            r"checkRole|authorize|verifyRole)\s*\("
+        ),
+    ),
+    (
         "http_route_entry",
         12.0,
         re.compile(

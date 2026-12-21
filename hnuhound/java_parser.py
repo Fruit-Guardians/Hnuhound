@@ -125,6 +125,14 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "access_control_gate",
+        14.0,
+        re.compile(
+            r"\b(?:checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|"
+            r"enforceCallingOrSelfPermission|hasPermission|isAdmin|checkRole|authorize)\s*\("
+        ),
+    ),
+    (
         "storage_logging",
         8.0,
         re.compile(

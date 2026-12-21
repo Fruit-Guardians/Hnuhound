@@ -19,16 +19,17 @@
    - **Nemhauser-Wolsey-Fisher (1978) 单调次模最大化 + CELF (Leskovec et al., 2007)**：以 $(1-1/e)$ 近似保证选取兼顾高风险密度、跨分片与多信号覆盖的 Top-K 节点。
    - **Radon-Nikodym 风险密度比（$d\nu/d\mu$）**：识别单位代码体量风险浓度最高的热点分片。
 4. **因果论（Causal Inference）**：
-   - **Pearl SCM & Halpern-Pearl 反事实 ACE**：轻量级过程内两跳数据流追踪（Source → Sanitizer/Guard → Sink），自动衰减常量汇点与已被中介阻断路径的误报。
+   - **Pearl SCM + Arzt et al. (PLDI 2014, FlowDroid) 字段敏感过程内追踪**：追踪局部变量及成员字段路径（`obj.field`/`ptr->field`）从外部输入 → 校验中介 → 汇点的两跳流，自动衰减常量汇点与已消毒路径。
 5. **博弈论（Game Theory）**：
    - **Shapley (1953) $O(|S|^2)$ 精确闭式归因**：基于初等对称多项式 DP 精确计算每个节点各风险特征的 Shapley 贡献值（严格满足 $\sum \phi_i = v(S)$）。
    - **Tambe (2011) Strong Stackelberg Security Game**：通过精确注水二分求解各分片的最优攻防均衡覆盖率 $x_t^*$ 与推荐审查配额。
-6. **逻辑学（Formal Logic）**：
-   - **Hoare 前置条件 + Kleene 三值逻辑 $K_3$（`VIOLATED` / `UNPROVEN` / `SATISFIED`）+ Horn 子句推理**：显式检出违背安全前置条件的反模式，并区分已防护与待核验节点。
+6. **逻辑学与访问控制（Formal Logic & Access Control）**：
+   - **Hoare 前置条件 + Kleene 三值逻辑 $K_3$（`VIOLATED` / `UNPROVEN` / `SATISFIED`）**：覆盖全 26 类信号，过滤 55%~68% 安全 RAII/已防护样板。
+   - **Son et al. (OOPSLA 2011, RoleCast) & Pradel & Sen (OOPSLA 2018)**：自动检出同角色缺失权限校验、Fail-Open 权限分支、版本放宽闸门以及“函数名声明 $\forall$（ForAll）但循环实现 $\exists$（首个命中即 `return true`）”的量词不匹配缺陷。
 7. **计算机科学与软件安全（CS & Software Security）**：
    - **McCabe (1976) 圈复杂度 $V(G)$ & Halstead (1977) 软件科学指标（体积 $V$、难度 $D$、估算缺陷 $B=V/3000$）**。
    - **Yamaguchi et al. (2014) 类 CPG 结构模式**：检出循环无上限输出/增长（CWE-400/770）与分配/拷贝前整数算术（CWE-190）。
-   - **一跳过程间调用图传播** + **Nagappan & Ball (2005) Git 变动/修复密度先验**（自动检测 Git 仓库，可用 `--no-git-churn` 关闭）。
+   - **一跳过程间调用图传播** + **Nagappan & Ball (2005) Git 变动/修复密度先验** + **可选 `tree-sitter` AST 后端自动探测**。
 
 ## 单文件 & 多文件模式
 

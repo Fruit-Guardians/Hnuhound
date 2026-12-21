@@ -161,8 +161,8 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         f"- **Call graph & Git churn**: `{th.get('call_graph', {})}` | git-churn enriched nodes: `{th.get('git_churn_nodes_enriched', 0)}`",
         f"- **Total tagged functions/methods**: `{st['total_nodes']}` (exported top-K: `{st['exported_nodes']}`, selection: `{th.get('selection_algorithm', 'celf')}`)",
         f"- **Nodes by language**: `{st['nodes_by_language']}`",
-        f"- **Kleene K3 logic distribution**: `{th.get('logic_k3_distribution', {})}`",
-        f"- **Empirical Bayes guard prior**: `{th.get('empirical_bayes_guard_prior', {})}`",
+        f"- **Kleene K3 logic distribution**: `{th.get('logic_k3_distribution', {})}` | non-zero Causal ACE nodes: `{th.get('causal_nonzero_ace_nodes', 0)}`",
+        f"- **RoleCast & Empirical Bayes**: rolecast=`{th.get('rolecast', {})}` | prior=`{th.get('empirical_bayes_guard_prior', {})}` | parser=`{th.get('parser_backend', 'regex_brace_zero_dep')}`",
         f"- **Elapsed**: `{st['elapsed_ms']} ms`",
         "",
     ]
