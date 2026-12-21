@@ -17,6 +17,8 @@ import unittest
 from pathlib import Path
 
 from hnuhound.cli import main as cli_main
+from hnuhound.cybernetics import run_internal_fixed_point_refinement
+from hnuhound.models import SurfaceNode
 
 
 class TestCyberneticController(unittest.TestCase):
@@ -184,6 +186,91 @@ void Cold::OpenCold(const char *p) {
                 nodes["Hot::OpenHot"]["priority_score"],
                 nodes["Cold::OpenCold"]["priority_score"] + 15.0,
             )
+
+    def test_internal_static_fixed_point_refinement_converges_and_refines(self) -> None:
+        def _node(
+            nid: str,
+            sym: str,
+            score: float,
+            k3: str,
+            signals: list[str],
+            ctx: dict | None = None,
+        ) -> SurfaceNode:
+            cls, meth = sym.split("::", 1)
+            return SurfaceNode(
+                node_id=nid,
+                language="cpp",
+                file_path=f"src/{cls.lower()}.cpp",
+                module_name="src",
+                class_name=cls,
+                method_name=meth,
+                start_line=1,
+                end_line=20,
+                line_count=20,
+                priority_score=score,
+                posterior_probability=score / 100.0,
+                signals=signals,
+                logic_verdict={"status": k3},
+                context=dict(ctx or {}),
+            )
+
+        n_entry = _node("e1", "Host::Entry", 55.0, "UNPROVEN", ["ipc_deserialization"])
+        n_mid = _node("m1", "Helper::Mid", 55.0, "UNPROVEN", ["stream_archive_decode"])
+        n_viol = _node("v1", "Zip::InflateBug", 97.0, "VIOLATED", ["unbounded_loop_growth"])
+        n_spec = _node(
+            "g1",
+            "Host::GuardedIpc",
+            72.0,
+            "UNPROVEN",
+            ["ipc_deserialization"],
+            {"iris_mined_guards": ["CheckCustomAuth"]},
+        )
+        n_stale_caller = _node(
+            "sc1",
+            "Diag::RunDiag",
+            68.0,
+            "UNPROVEN",
+            ["sql_provider"],
+            {"call_graph": {"call_graph_llr": 0.50, "entry_reachable": False}},
+        )
+        n_disproved_callee = _node(
+            "dc1",
+            "Diag::GetCookie",
+            22.0,
+            "SATISFIED",
+            ["sql_provider"],
+            {"all_callers_constant_args": {"call_sites": 1}},
+        )
+        n_cl_safe = _node("cl1", "Stub::Safe", 20.0, "SATISFIED", ["ipc_deserialization"], {"cluster_id": "C099"})
+        n_cl_sib = _node("cl2", "Stub::Sib", 70.0, "UNPROVEN", ["ipc_deserialization"], {"cluster_id": "C099"})
+
+        nodes = [n_entry, n_mid, n_viol, n_spec, n_stale_caller, n_disproved_callee, n_cl_safe, n_cl_sib]
+        edges = [("e1", "m1"), ("m1", "v1"), ("sc1", "dc1")]
+
+        meta = run_internal_fixed_point_refinement(
+            nodes,
+            edges,
+            mined_guards={"CheckCustomAuth": 8},
+            max_iters=8,
+            tol=0.01,
+        )
+        self.assertTrue(meta["enabled"])
+        self.assertGreaterEqual(meta["iterations"], 1)
+        self.assertGreaterEqual(meta["spec_guard_refined"], 1)
+        self.assertEqual(meta["stale_risk_withdrawn"], 1)
+        # Multi-hop upward pull from VIOLATED leaf lifted Mid (and Violated leaf stayed intact)
+        self.assertGreater(n_mid.priority_score, 55.0)
+        self.assertEqual(n_viol.priority_score, 97.0)
+        # Spec-guard refinement lowered GuardedIpc
+        self.assertLess(n_spec.priority_score, 72.0)
+        # Stale callee risk withdrawal lowered RunDiag
+        self.assertLess(n_stale_caller.priority_score, 68.0)
+        # Cluster co-belief gently lowered Sib toward Safe peer
+        self.assertLess(n_cl_sib.priority_score, 70.0)
+        # Contraction trace shrinks monotonically
+        trace = meta["max_delta_trace"]
+        if len(trace) >= 2:
+            self.assertLessEqual(trace[-1], trace[0])
 
 
 if __name__ == "__main__":

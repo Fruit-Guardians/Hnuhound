@@ -380,6 +380,10 @@ def attach_evidence_balance(nodes: list[SurfaceNode]) -> dict[str, Any]:
             disproofs.append("client_proxy_stub")
         if n.context.get("iris_mined_guards"):
             disproofs.append("iris_private_guard")
+        if n.context.get("pass2_mined_guard_spec_refined"):
+            disproofs.append("pass2_mined_guard_spec")
+        if n.context.get("stale_callee_risk_withdrawn"):
+            disproofs.append("stale_callee_risk_withdrawn")
 
         n.context["disproofs"] = disproofs
         n.context["evidence_balance"] = {

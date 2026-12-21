@@ -300,6 +300,14 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             f"coverage=`{((th.get('disproof_engine') or {}).get('evidence_balance') or {}).get('disproof_coverage_ratio', 0.0):.1%}`"
         ),
         (
+            f"- **Internal Fixed-Point Refinement**: iters=`{(th.get('internal_fixed_point') or {}).get('iterations', 0)}` "
+            f"(converged=`{(th.get('internal_fixed_point') or {}).get('converged', True)}`) | "
+            f"refined=`{(th.get('internal_fixed_point') or {}).get('nodes_refined', 0)}` "
+            f"(+`{(th.get('internal_fixed_point') or {}).get('nodes_promoted', 0)}` / -`{(th.get('internal_fixed_point') or {}).get('nodes_attenuated', 0)}`) | "
+            f"spec_guards=`{(th.get('internal_fixed_point') or {}).get('spec_guard_refined', 0)}` | "
+            f"stale_withdrawn=`{(th.get('internal_fixed_point') or {}).get('stale_risk_withdrawn', 0)}`"
+        ),
+        (
             f"- **Root-Cause Clustering**: `{(th.get('root_cause_clustering') or {}).get('total_nodes', 0)}` nodes -> "
             f"`{(th.get('root_cause_clustering') or {}).get('clusters_count', 0)}` clusters "
             f"(collapsed `{(th.get('root_cause_clustering') or {}).get('redundant_nodes_collapsed', 0)}`, "

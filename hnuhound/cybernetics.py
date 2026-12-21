@@ -37,6 +37,240 @@ from .math_theory import log_odds_to_prob, prob_to_log_odds
 from .models import SurfaceNode
 
 # ===========================================================================
+# 0. INTERNAL STATIC CLOSED-LOOP FIXED-POINT REFINEMENT (Pass 0 -> Pass T)
+#    (Cousot & Cousot 1977; Murphy et al. UAI 1999; Kremenek et al. OSDI 2006)
+# ===========================================================================
+
+
+def _classify_iris_guard_category(guard_name: str) -> str:
+    low = guard_name.lower()
+    if any(tok in low for tok in ("perm", "auth", "system", "caller", "uid", "token", "shell", "user", "role")):
+        return "auth"
+    if any(tok in low for tok in ("path", "dir", "file", "canon", "real")):
+        return "path"
+    if any(tok in low for tok in ("size", "len", "bound", "limit", "max", "cap")):
+        return "bounds"
+    return "generic"
+
+
+_SIGNAL_GUARD_FAMILY: dict[str, str] = {
+    "ipc_deserialization": "auth",
+    "access_control_gate": "auth",
+    "dynamic_ipc_receiver": "auth",
+    "exported_entry_lifecycle": "auth",
+    "file_path_toctou": "path",
+    "path_file_zip": "path",
+    "path_fs_io": "path",
+    "path_file_upload": "path",
+    "integer_arith_alloc": "bounds",
+    "unsafe_mem_copy": "bounds",
+    "unbounded_loop_growth": "bounds",
+    "stream_archive_decode": "bounds",
+    "kernel_driver_io": "bounds",
+}
+
+
+def run_internal_fixed_point_refinement(
+    nodes: list[SurfaceNode],
+    directed_edges: list[tuple[str, str]],
+    mined_guards: dict[str, int] | None = None,
+    *,
+    max_iters: int = 5,
+    tol: float = 0.01,
+    damping: float = 0.45,
+) -> dict[str, Any]:
+    """Use cross-chunk Pass-0 discoveries to iteratively refine Pass-0 static scores.
+
+    Treats chunk-by-chunk static analysis as an internal closed-loop feedback system
+    converging to a Banach fixed point (spectral radius < 1):
+      1. Spec-Refinement Feedback: High-support repo-specific guards mined across all
+         chunks (count >= 5) refine UNPROVEN nodes whose signal family matches that guard.
+      2. Disproof-Withdrawal & Multi-Hop Violation Propagation: Callees disproved in Pass 0
+         (`SATISFIED` / constant-caller / client-proxy) withdraw stale risk from callers,
+         while high-confidence `VIOLATED` callees propagate multi-hop risk upward.
+      3. Cluster Co-Belief Feedback: Within multi-member structural clusters, high-certainty
+         `VIOLATED`/`SATISFIED` peers exert a conservative damped pull on `UNPROVEN` siblings.
+
+    Never overrides a node's own explicit `K3 = VIOLATED` verdict.
+    """
+    if len(nodes) < 2:
+        return {
+            "enabled": True,
+            "iterations": 0,
+            "converged": True,
+            "max_delta_trace": [],
+            "nodes_refined": 0,
+            "spec_guard_refined": 0,
+            "stale_risk_withdrawn": 0,
+        }
+
+    by_id = {n.node_id: n for n in nodes}
+    callees_of: dict[str, set[str]] = {}
+    for u, v in directed_edges:
+        if u != v and u in by_id and v in by_id:
+            callees_of.setdefault(u, set()).add(v)
+
+    cluster_members: dict[str, list[str]] = {}
+    for n in nodes:
+        cid = str(n.context.get("cluster_id") or "")
+        if cid:
+            cluster_members.setdefault(cid, []).append(n.node_id)
+
+    # Channel 1: Pass-0 mined project guard specification feedback (Kremenek et al. OSDI 2006)
+    strong_guards = {g: c for g, c in (mined_guards or {}).items() if c >= 5}
+    spec_guard_refined = 0
+    spec_delta: dict[str, float] = {}
+    if strong_guards:
+        for n in nodes:
+            if n.logic_verdict.get("status") != "UNPROVEN":
+                continue
+            hits = [g for g in (n.context.get("iris_mined_guards") or ()) if g in strong_guards]
+            if not hits:
+                continue
+            hit_cats = {_classify_iris_guard_category(g) for g in hits}
+            node_cats = {_SIGNAL_GUARD_FAMILY[s] for s in n.signals if s in _SIGNAL_GUARD_FAMILY}
+            if hit_cats & node_cats:
+                # Additional negative LLR on top of Pass-0's timid -0.22
+                spec_delta[n.node_id] = -0.52
+                n.context["pass2_mined_guard_spec_refined"] = sorted(hits)[:4]
+                spec_guard_refined += 1
+
+    # Channel 2a: Withdraw stale Pass-0 call-graph boost if ALL risky callees were later disproved
+    stale_risk_withdrawn = 0
+    withdrawal_delta: dict[str, float] = {}
+    for n in nodes:
+        if n.logic_verdict.get("status") == "VIOLATED":
+            continue
+        cg = n.context.get("call_graph") or {}
+        cg_llr = float(cg.get("call_graph_llr", 0.0))
+        if cg_llr <= 0.05:
+            continue
+        c_ids = callees_of.get(n.node_id)
+        if not c_ids:
+            continue
+        all_disproved = all(
+            by_id[cid].logic_verdict.get("status") == "SATISFIED"
+            or bool(by_id[cid].context.get("all_callers_constant_args"))
+            or bool(by_id[cid].context.get("is_client_proxy"))
+            for cid in c_ids
+        )
+        if all_disproved and not cg.get("entry_reachable"):
+            withdrawal_delta[n.node_id] = -min(0.45, cg_llr * 0.70)
+            n.context["stale_callee_risk_withdrawn"] = True
+            stale_risk_withdrawn += 1
+
+    # Initial Pass-0 log-odds state θ^(0)
+    theta0: dict[str, float] = {
+        n.node_id: prob_to_log_odds(max(0.01, min(0.99, n.priority_score / 100.0)))
+        for n in nodes
+    }
+    theta: dict[str, float] = {
+        nid: max(-6.0, min(6.0, t0 + spec_delta.get(nid, 0.0) + withdrawal_delta.get(nid, 0.0)))
+        for nid, t0 in theta0.items()
+    }
+
+    # Fixed-point damped belief propagation (Banach contraction: damping * msg_weight < 1)
+    max_delta_trace: list[float] = []
+    converged = False
+    iters_run = 0
+
+    for it in range(1, max_iters + 1):
+        iters_run = it
+        next_theta: dict[str, float] = {}
+        max_diff = 0.0
+
+        for n in nodes:
+            nid = n.node_id
+            k3 = n.logic_verdict.get("status", "UNPROVEN")
+            # Anchor at Pass-0 + spec/withdrawal base so beliefs stay grounded (no runaway drift)
+            base_t = theta0[nid] + spec_delta.get(nid, 0.0) + withdrawal_delta.get(nid, 0.0)
+
+            # Never pull a proven VIOLATED node downward via neighbor smoothing
+            if k3 == "VIOLATED":
+                next_theta[nid] = theta[nid]
+                continue
+
+            msg = 0.0
+            # Multi-hop upward propagation from high-confidence VIOLATED / very-high-risk callees
+            c_ids = callees_of.get(nid)
+            if c_ids:
+                viol_excess = [
+                    max(0.0, theta[cid] - 1.4)
+                    for cid in c_ids
+                    if by_id[cid].logic_verdict.get("status") == "VIOLATED" or theta[cid] >= 2.2
+                ]
+                if viol_excess:
+                    # Bounded upward pull proportional to strongest risky callee
+                    msg += min(0.55, 0.24 * max(viol_excess))
+
+            # Structural cluster co-belief from high-certainty VIOLATED/SATISFIED peers
+            cid_str = str(n.context.get("cluster_id") or "")
+            if cid_str and k3 == "UNPROVEN":
+                peers = [p for p in cluster_members.get(cid_str, ()) if p != nid]
+                if peers:
+                    certain_vals = [
+                        theta[p]
+                        for p in peers
+                        if by_id[p].logic_verdict.get("status") in {"VIOLATED", "SATISFIED"}
+                    ]
+                    if certain_vals:
+                        peer_mean = sum(certain_vals) / float(len(certain_vals))
+                        msg += max(-0.45, min(0.45, 0.22 * (peer_mean - base_t)))
+
+            target_t = max(-6.0, min(6.0, base_t + msg))
+            updated_t = (1.0 - damping) * theta[nid] + damping * target_t
+            diff = abs(updated_t - theta[nid])
+            if diff > max_diff:
+                max_diff = diff
+            next_theta[nid] = updated_t
+
+        theta = next_theta
+        max_delta_trace.append(round(max_diff, 5))
+        if max_diff < tol:
+            converged = True
+            break
+
+    # Apply converged beliefs back to nodes & record Pass-0 -> Fixed-Point delta
+    nodes_refined = 0
+    promoted = 0
+    attenuated = 0
+    for n in nodes:
+        nid = n.node_id
+        s_pass0 = n.priority_score
+        p_fp = log_odds_to_prob(theta[nid])
+        s_fp = round(p_fp * 100.0, 2)
+        d_sc = round(s_fp - s_pass0, 2)
+        if abs(d_sc) >= 0.5:
+            n.posterior_probability = p_fp
+            n.priority_score = s_fp
+            nodes_refined += 1
+            if d_sc > 0:
+                promoted += 1
+            else:
+                attenuated += 1
+            llrs = dict(n.context.get("llr_breakdown") or {})
+            llrs["internal_fixed_point"] = round(theta[nid] - theta0[nid], 4)
+            n.context["llr_breakdown"] = llrs
+            n.context["internal_refinement"] = {
+                "pass0_score": s_pass0,
+                "refined_score": s_fp,
+                "delta": d_sc,
+            }
+
+    return {
+        "enabled": True,
+        "iterations": iters_run,
+        "converged": converged,
+        "max_delta_trace": max_delta_trace,
+        "nodes_refined": nodes_refined,
+        "nodes_promoted": promoted,
+        "nodes_attenuated": attenuated,
+        "spec_guard_refined": spec_guard_refined,
+        "stale_risk_withdrawn": stale_risk_withdrawn,
+    }
+
+
+# ===========================================================================
 # 1. RUNTIME TELEMETRY DATA MODEL & MULTI-FORMAT PARSERS
 # ===========================================================================
 

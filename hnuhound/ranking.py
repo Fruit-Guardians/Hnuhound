@@ -26,6 +26,7 @@ from .cybernetics import (
     RuntimeObservation,
     apply_cybernetic_control,
     recommend_next_probes,
+    run_internal_fixed_point_refinement,
 )
 from .data_pipeline import (
     apply_feedback_rerank,
@@ -708,6 +709,16 @@ def rank_and_enrich_nodes(
     nodes, vendored_dups_collapsed = _deduplicate_vendored_nodes(nodes)
     all_nodes_for_chains = list(nodes)
     root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
+
+    # 3b-0. Internal Static Closed-Loop Fixed-Point Refinement (Pass 0 -> Pass T)
+    internal_fp_meta = run_internal_fixed_point_refinement(
+        all_nodes_for_chains,
+        directed_edges,
+        mined_guards=mined_guards,
+    )
+    if internal_fp_meta.get("nodes_refined", 0) > 0:
+        root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
+
     feedback_meta: dict[str, Any] = {"enabled": False}
     if feedback:
         nodes, feedback_meta = apply_feedback_rerank(
@@ -891,6 +902,7 @@ def rank_and_enrich_nodes(
         "fp_diagnosis": {k: v for k, v in fp_diagnosis.items() if k != "fp_cases"},
         "fp_diagnosis_full": fp_diagnosis,
         "cybernetics": cyber_meta,
+        "internal_fixed_point": internal_fp_meta,
         "next_probes": next_probes,
         "cybernetic_state": next_belief_state,
         "sort_by": sort_by,

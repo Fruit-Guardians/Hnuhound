@@ -42,7 +42,8 @@
     - **调用方防护向下传播（Cousot & Cousot 交集不动点）**：当非入口被调函数的**全部**调用方均已执行鉴权、边界、路径规范化或锁/判空校验时，安全向下传递 `caller_guarded` 负向 LLR（只要存在任一未防护调用方或节点本身 `K3 = VIOLATED` 即绝不误衰减）。
     - **多汇点不可行性反证**：跨 SQL / WebView / 路径 / 命令 / 内存拷贝的全局常量调用方衰减（`all_callers_constant_args`）、客户端代理信任边界反转反证（`client_proxy_stub`）、不可达无源内部辅助函数反证（`internal_unreachable_no_source`）以及只读/出向序列化安全模式反证。
     - **双向证据账本与误报根因诊断器（`--diagnose-fp` → `fp_diagnosis.json`）**：每个节点同时输出 `disproofs` 与 `evidence_balance`（正向/负向/净 LLR），在报告中自动做 Top-40 误报风险健康体检，并对 `--feedback` 中的 `FP` 标注给出可落地的降误报归因建议。
-11. **控制论运行时动态闭环重评与主动探测（`hnuhound/cybernetics.py`，`v1.5.0`）**：
+11. **控制论双闭环：静态内部不动点自校正 + 运行时动态重评（`hnuhound/cybernetics.py`，`v1.6.0`）**：
+    - **静态内部不动点自校正（零配置默认开启，`run_internal_fixed_point_refinement`）**：将逐块静态扫描视为内部闭环反馈——把第 0 轮全仓扫描新发现的强支撑项目私有 Guard 规范（IRIS 计数 $\ge 5$）、被反证推翻的过期调用方风险撤回、多跳 `VIOLATED` 调用链上推及结构簇内协同置信度，通过 Banach 压缩映射阻尼迭代回写到各块评分，自动收敛至不动点。
     - **离散时间卡尔曼 / 贝叶斯对数几率状态机（`--runtime-trace` + `--state`）**：为每个节点维护潜状态 $(\hat{\theta}_i(t), \sigma_i^2(t))$，兼容通用 `JSON/JSONL` 事件（崩溃/Sanitizer、Hook 实参熵/污点、覆盖命中/冷分支、运行时校验触发）、标准 `LCOV .info` 覆盖率文件及 C/C++/Java 崩溃堆栈文本，按卡尔曼增益 $K_i = \sigma_i^2 / (\sigma_i^2 + R_k)$ 动态修正评分并收缩不确定度。
     - **李雅普诺夫稳定阻尼图扩散**：将观测误差 $\Delta\theta_i$ 按度归一化阻尼系数沿调用图与根因簇平滑扩散（谱半径 $< 1$，不振荡发散），并自动撤销已被运行时证伪的静态反证。
     - **期望信息增益主动探测控制器（`next_probes.json`）**：按 $\text{EIG}(i) = \sigma_i \cdot (\text{Impact}_i / 100) \cdot (0.35 + 0.65 \cdot 4 P_i (1 - P_i))$ 推荐下一轮最值得动态 Hook / Fuzz / 覆盖验证的高价值边界目标，形成“静态先验 → 主动探测 → 运行时观测 → 卡尔曼重排”完整闭环。
