@@ -54,6 +54,18 @@ class TestCsSecurityAndSingleFile(unittest.TestCase):
         pat = analyze_cpg_structural_patterns(loop_code)
         self.assertTrue(pat["unbounded_loop_growth"])
 
+        bounded_loop_code = """
+        bool ExtractBounded(unzFile zf, uint64_t remainingCapacity) {
+            while (remainingCapacity > 0) {
+                int n = unzReadCurrentFile(zf, buf, sizeof(buf));
+                remainingCapacity -= n;
+            }
+            return true;
+        }
+        """
+        pat_bounded = analyze_cpg_structural_patterns(bounded_loop_code)
+        self.assertFalse(pat_bounded["unbounded_loop_growth"])
+
         arith_code = """
         void *allocImage(uint32_t w, uint32_t h) {
             return malloc(w * h * 4);

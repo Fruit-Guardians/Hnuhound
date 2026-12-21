@@ -164,7 +164,8 @@ _LOOP_GROWTH_OP_RE = re.compile(
     r"realloc|malloc|calloc|memcpy|memmove|read|fread|ReadBuffer|ReadRawData|insert)\s*\("
 )
 _LOOP_OUTPUT_CAP_RE = re.compile(
-    r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|limit|totalWritten|totalOut|outputLimit|maxBytes|maxSize)\b"
+    r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|limit|totalWritten|totalOut|outputLimit|"
+    r"maxBytes|maxSize|remainingCapacity|remainCapacity|remainingBytes|bytesRemaining)\b"
 )
 
 _INT_ARITH_ALLOC_RE = re.compile(

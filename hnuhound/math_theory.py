@@ -403,7 +403,7 @@ _SINK_CALL_RE = re.compile(
 )
 _CONSTANT_ARG_RE = re.compile(r"""^\s*(?:['"`][^'"`$+{}]*['"`]|\d+(?:[uUlL]+)?|0x[0-9a-fA-F]+|true|false|null|nullptr|NULL|sizeof\s*\([^)]+\))\s*$""")
 _SANITIZER_LINE_RE = re.compile(
-    r"(?:\b(?:getCanonicalPath|startsWith|equalsIgnoreCase|getHost|getScheme|"
+    r"(?:\b(?:getCanonicalPath|PathToRealPath|CanonicalizePath|RealPath|startsWith|equalsIgnoreCase|getHost|getScheme|"
     r"DOMPurify|sanitize|escapeHtml|htmlspecialchars|htmlentities|intval|basename|realpath|"
     r"filter_var|filter_input|prepare|bindParam|bindValue|escapeshellarg|allowed_classes|"
     r"checkCallingPermission|VerifyPermission|VerifyCallingPermission\w*|CheckPermission|"
@@ -650,7 +650,7 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "path_file_zip": ("CANONICAL_PATH_CONFINEMENT", re.compile(r"\b(?:getCanonicalPath|realpath|basename)\b.*\bstartsWith\b|\bgetCanonicalPath\b", re.I | re.S)),
     "path_file_upload": ("CANONICAL_PATH_AND_EXT_CHECK", re.compile(r"\b(?:realpath|basename|pathinfo|in_array|mime_content_type)\b", re.I)),
     "path_fs_io": ("PATH_RESOLVE_CONFINEMENT", re.compile(r"\b(?:path\.resolve|path\.normalize|realpath)\b", re.I)),
-    "file_path_toctou": ("CANONICAL_OR_FD_BOUND_IO", re.compile(r"\b(?:realpath|openat|fstat|O_NOFOLLOW|CheckPath|CanonicalPath)\b", re.I)),
+    "file_path_toctou": ("CANONICAL_OR_FD_BOUND_IO", re.compile(r"\b(?:realpath|PathToRealPath|CanonicalizePath|RealPath|openat|fstat|O_NOFOLLOW|CheckPath|CanonicalPath)\b", re.I)),
     "sql_provider": ("PARAMETERIZED_SQL_BINDING", re.compile(r"\b(?:selectionArgs|bindString|bindLong|SQLiteStatement|compileStatement)\b", re.I)),
     "sql_query": ("PREPARED_STATEMENT_BINDING", re.compile(r"\b(?:prepare\s*\(|bindParam|bindValue|bind_param)\b", re.I)),
     "sql_nosql_query": ("PARAMETERIZED_QUERY_BINDING", re.compile(r"\b(?:replacements|bind|params|prepared)\b", re.I)),
@@ -659,7 +659,7 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "concurrency_sync": ("RAII_SCOPED_LOCK_DISCIPLINE", re.compile(r"\b(?:lock_guard|unique_lock|shared_lock|scoped_lock)\b")),
     "raw_pointer_cast": ("TYPE_AND_BOUNDS_CHECKED_CAST", re.compile(r"(?:dynamic_cast|sizeof\s*\(|(?:==|!=)\s*(?:nullptr|NULL)|>=?\s*sizeof)")),
     "integer_arith_alloc": ("INTEGER_OVERFLOW_PRECONDITION", re.compile(r"(?:INT_MAX|UINT32_MAX|SIZE_MAX|__builtin_mul_overflow|SafeMul|CheckOverflow|MAX_[A-Z0-9_]+)", re.I)),
-    "unbounded_loop_growth": ("LOOP_CUMULATIVE_OUTPUT_CAP", re.compile(r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|outputLimit|totalWritten|maxBytes|maxSize)\b")),
+    "unbounded_loop_growth": ("LOOP_CUMULATIVE_OUTPUT_CAP", re.compile(r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|outputLimit|totalWritten|maxBytes|maxSize|remainingCapacity|remainCapacity|remainingBytes|bytesRemaining)\b")),
     "stream_archive_decode": ("STREAM_OUTPUT_AND_HEADER_BOUNDS", re.compile(r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|outputLimit|CheckSize|VerifySize)\b")),
     "kernel_driver_io": ("IOCTL_AND_MMAP_BOUNDS_CHECK", re.compile(r"(?:MAP_FAILED|ioctl.*<\s*0|len\s*<=?\s*MAX_|size\s*==\s*0|size\s*<=\s*0)")),
     "command_process": ("ALLOWLIST_OR_STATIC_EXEC_TARGET", re.compile(r"\b(?:allowlist|whitelist|VerifySignature|CheckPath|dlopen\s*\(\s*\")")),
