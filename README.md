@@ -42,6 +42,10 @@
     - **调用方防护向下传播（Cousot & Cousot 交集不动点）**：当非入口被调函数的**全部**调用方均已执行鉴权、边界、路径规范化或锁/判空校验时，安全向下传递 `caller_guarded` 负向 LLR（只要存在任一未防护调用方或节点本身 `K3 = VIOLATED` 即绝不误衰减）。
     - **多汇点不可行性反证**：跨 SQL / WebView / 路径 / 命令 / 内存拷贝的全局常量调用方衰减（`all_callers_constant_args`）、客户端代理信任边界反转反证（`client_proxy_stub`）、不可达无源内部辅助函数反证（`internal_unreachable_no_source`）以及只读/出向序列化安全模式反证。
     - **双向证据账本与误报根因诊断器（`--diagnose-fp` → `fp_diagnosis.json`）**：每个节点同时输出 `disproofs` 与 `evidence_balance`（正向/负向/净 LLR），在报告中自动做 Top-40 误报风险健康体检，并对 `--feedback` 中的 `FP` 标注给出可落地的降误报归因建议。
+11. **控制论运行时动态闭环重评与主动探测（`hnuhound/cybernetics.py`，`v1.5.0`）**：
+    - **离散时间卡尔曼 / 贝叶斯对数几率状态机（`--runtime-trace` + `--state`）**：为每个节点维护潜状态 $(\hat{\theta}_i(t), \sigma_i^2(t))$，兼容通用 `JSON/JSONL` 事件（崩溃/Sanitizer、Hook 实参熵/污点、覆盖命中/冷分支、运行时校验触发）、标准 `LCOV .info` 覆盖率文件及 C/C++/Java 崩溃堆栈文本，按卡尔曼增益 $K_i = \sigma_i^2 / (\sigma_i^2 + R_k)$ 动态修正评分并收缩不确定度。
+    - **李雅普诺夫稳定阻尼图扩散**：将观测误差 $\Delta\theta_i$ 按度归一化阻尼系数沿调用图与根因簇平滑扩散（谱半径 $< 1$，不振荡发散），并自动撤销已被运行时证伪的静态反证。
+    - **期望信息增益主动探测控制器（`next_probes.json`）**：按 $\text{EIG}(i) = \sigma_i \cdot (\text{Impact}_i / 100) \cdot (0.35 + 0.65 \cdot 4 P_i (1 - P_i))$ 推荐下一轮最值得动态 Hook / Fuzz / 覆盖验证的高价值边界目标，形成“静态先验 → 主动探测 → 运行时观测 → 卡尔曼重排”完整闭环。
 
 ## 单文件、多文件与多源根模式
 
@@ -96,6 +100,9 @@ python -m hnuhound --sources /path/to/cpp_src --exclude-file ./audited.txt --out
 
 # 强组合：用已挖出的 TP 驱动全仓同源变体提权，并自动把已确认的 TP/FP 从新榜单隐藏，让新变体直接登顶
 python -m hnuhound --sources /path/to/cpp_src --feedback ./feedback.json --exclude-feedback --out-dir ./round2_out
+
+# 控制论多轮闭环：接入运行时观测（JSONL / LCOV .info / ASan 堆栈），持久化信念状态并动态重排
+python -m hnuhound --sources /path/to/cpp_src --runtime-trace ./trace_r1.jsonl ./coverage.info --state ./audit_state.json --out-dir ./round2_out
 ```
 
 也可本地可编辑安装后直接使用 `hnuhound` 命令：
@@ -115,7 +122,9 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 - `paired_dataset.jsonl`（启用 `--build-paired-dataset` 时生成）：PrimeVul 风格按时间排序、已去重的洁净 `(Pre-Fix, Post-Fix)` 反事实配对样本集。
 - `learned_priors.json`（启用 `--mine-git-features` 时生成）：反事实 Git 修复特征挖掘结果与经验 LLR 先验表。
 - `fp_diagnosis.json`（启用 `--diagnose-fp` 或 `--feedback` 含 `fp` 标注时生成）：Top-40 精确率/误报风险健康体检与监督式误报根因归因报告。
-- `report.md`：包含分片博弈配额表、根因聚类表、反证与误报分析段、Pairwise LTR 评估摘要、文件级风险表与 Top 节点可解释归因表（**同表并行展示 `Score(P)` 存在概率、`Impact` 潜在危害与 `Risk` 期望风险三列**）的 Markdown 汇总报告。
+- `next_probes.json`：按期望信息增益（EIG）排序的 Top-20 主动动态探测目标清单（指导下一轮 Hook / Fuzz / 覆盖验证）。
+- `cybernetic_state.json`（或 `--state` 指定路径）：跨轮次持久化的卡尔曼节点信念状态 $(\hat{\theta}_i, \sigma_i^2)$。
+- `report.md`：包含分片博弈配额表、根因聚类表、反证与误报分析段、控制论主动探测表、Pairwise LTR 评估摘要、文件级风险表与 Top 节点可解释归因表（**同表并行展示 `Score(P)` 存在概率与运行时修正 $\Delta$、`Impact` 潜在危害及 `Risk` 期望风险**）的 Markdown 汇总报告。
 
 ## 运行测试
 

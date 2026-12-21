@@ -182,3 +182,19 @@ $$F^{\#}(e) = 4 - \deg(u) - \deg(v) + 3\cdot\#\triangle(e), \qquad F^{\#}(v) = \
    - **无源不可达内部函数 & 只读/出向序列化反证**：对无外部入口可达、无外部源的内部私有函数及 `Dump`/`ToString`/`Marshalling` 只读惯用法施加温和衰减。
 3. **双向证据账本与误报根因诊断（`attach_evidence_balance` & `diagnose_false_positives`）**：
    - 为每个节点记录 `disproofs` 清单与 `evidence_balance`（`positive_llr` / `negative_llr` / `net_llr`）；对 Top-40 榜单做自动误报风险体检，并对 `--feedback` 标注的 `FP` 自动归类 7 类误报根因，导出 `fp_diagnosis.json`。
+
+---
+
+## 11. 控制论运行时动态闭环与主动探测（`hnuhound/cybernetics.py`）
+
+将静态分析从开环前馈升级为离散时间闭环控制系统（Wiener 1948；Kalman 1960；Lindley 1956）：
+
+1. **标量卡尔曼 / 贝叶斯对数几率滤波**：
+   - 每个节点维护潜状态 $\hat{\theta}_i(t) = \text{logit}\,P_i(t)$ 与认知方差 $\sigma_i^2(t)$（`VIOLATED`/`SATISFIED` 初始方差小，`UNPROVEN` 初始方差大；跨轮恢复时加过程噪声 $Q = 0.05$ 防止滤波器僵死）。
+   - 收到带观测噪声方差 $R_k$ 的运行时观测 $z_i(t)$（崩溃/Sanitizer、高熵污点入参、恒定常量入参、LCOV 覆盖命中/未命中、运行时校验拦截）后，按卡尔曼增益更新：
+     $$K_i(t) = \frac{\sigma_i^2(t-1)}{\sigma_i^2(t-1) + R_k}, \quad \hat{\theta}_i(t) = \hat{\theta}_i(t-1) + K_i(t)\big(z_i(t) - \hat{\theta}_i(t-1)\big), \quad \sigma_i^2(t) = (1 - K_i(t))\,\sigma_i^2(t-1)$$
+2. **李雅普诺夫稳定阻尼图扩散**：
+   - 对直接观测节点的创新量 $\Delta\theta_i$，按度归一化阻尼 $\gamma_{\text{cg}} / \sqrt{\deg(i)}$ 沿调用图邻接点扩散、按 $\gamma_{\text{cl}}$ 沿同根因簇扩散，确保谱半径严格小于 $1$（稳定收敛不振荡）。
+3. **期望信息增益主动探测（`recommend_next_probes` → `next_probes.json`）**：
+   $$\text{EIG}(i) = \sigma_i(t) \cdot \frac{\text{Impact}_i}{100} \cdot \Big(0.35 + 0.65 \cdot 4 P_i(t)\big(1 - P_i(t)\big)\Big)$$
+   优先把动态测试/插桩/Fuzz 预算投向“潜在危害高 × 决策边界最模糊 × 认知不确定度最大”的节点，驱动下一轮观测采集。

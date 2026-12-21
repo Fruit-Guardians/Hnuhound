@@ -22,6 +22,11 @@ from .cs_security import (
     compute_mccabe_complexity,
     enrich_interprocedural_callgraph,
 )
+from .cybernetics import (
+    RuntimeObservation,
+    apply_cybernetic_control,
+    recommend_next_probes,
+)
 from .data_pipeline import (
     apply_feedback_rerank,
     build_paired_fix_dataset,
@@ -415,6 +420,8 @@ def rank_and_enrich_nodes(
     feedback: dict[str, list[str]] | None = None,
     exclude_patterns: list[str] | None = None,
     exclude_feedback: bool = False,
+    runtime_observations: list[RuntimeObservation] | None = None,
+    prior_belief_state: dict[str, dict[str, Any]] | None = None,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
     base_rate_intercept: float = -1.65,
@@ -708,7 +715,17 @@ def rank_and_enrich_nodes(
         )
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
-    # 3b-ii. Exclude already-audited / baseline findings AFTER context & variant propagation
+    # 3b-ia. Cybernetic Closed-Loop Runtime Kalman Controller & Damped Graph Diffusion
+    cyber_meta, next_belief_state = apply_cybernetic_control(
+        all_nodes_for_chains,
+        directed_edges,
+        observations=runtime_observations,
+        prior_state=prior_belief_state,
+    )
+    if cyber_meta.get("enabled"):
+        root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
+
+    # 3b-ii. Exclude already-audited / baseline findings AFTER context, variant & runtime updates
     eff_excludes: list[str] = list(exclude_patterns or [])
     if exclude_feedback and feedback:
         for n in nodes:
@@ -726,6 +743,9 @@ def rank_and_enrich_nodes(
         n.impact_score = imp
         n.risk_score = rsk
         n.context["severity_tier"] = tier
+
+    # Active Exploration Controller: rank highest-EIG targets for next dynamic probe/fuzz round
+    next_probes = recommend_next_probes(nodes, max_probes=20)
 
     # 3c. Optional PrimeVul-style Clean Paired Dataset Builder + Chronological Pairwise LTR
     paired_samples_dicts: list[dict[str, Any]] = []
@@ -870,6 +890,9 @@ def rank_and_enrich_nodes(
         },
         "fp_diagnosis": {k: v for k, v in fp_diagnosis.items() if k != "fp_cases"},
         "fp_diagnosis_full": fp_diagnosis,
+        "cybernetics": cyber_meta,
+        "next_probes": next_probes,
+        "cybernetic_state": next_belief_state,
         "sort_by": sort_by,
         "feedback_rerank": feedback_meta,
         "excluded_findings": excluded_meta,

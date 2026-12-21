@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .cpp_parser import parse_cpp_file
+from .cybernetics import load_belief_state, load_runtime_observations, save_belief_state
 from .data_pipeline import load_exclude_patterns
 from .fs_walk import index_sources
 from .java_parser import parse_java_file
@@ -61,6 +62,8 @@ def run_preprocess(
     exclude_nodes: list[str] | None = None,
     exclude_file: Path | None = None,
     exclude_feedback: bool = False,
+    runtime_traces: list[Path] | None = None,
+    state_path: Path | None = None,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
 ) -> dict[str, Any]:
@@ -168,6 +171,8 @@ def run_preprocess(
 
     total_before_selection = len(all_nodes)
     exclude_patterns = load_exclude_patterns(exclude_file=exclude_file, inline_patterns=exclude_nodes)
+    runtime_obs = load_runtime_observations(runtime_traces)
+    prior_state = load_belief_state(state_path)
     ranked_nodes, shards, theory_meta = rank_and_enrich_nodes(
         repo_index.source_root,
         all_nodes,
@@ -181,6 +186,8 @@ def run_preprocess(
         feedback=feedback,
         exclude_patterns=exclude_patterns,
         exclude_feedback=exclude_feedback,
+        runtime_observations=runtime_obs,
+        prior_belief_state=prior_state,
         build_paired_dataset=build_paired_dataset,
         sort_by=sort_by,
     )
@@ -231,12 +238,14 @@ def run_preprocess(
         "theory": {
             k: v
             for k, v in theory_meta.items()
-            if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples", "fp_diagnosis_full"}
+            if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples", "fp_diagnosis_full", "next_probes", "cybernetic_state"}
         },
         "chains": theory_meta.get("call_chain_bundles", []),
         "clusters": theory_meta.get("root_cause_clusters", []),
         "paired_samples": theory_meta.get("paired_samples", []),
         "fp_diagnosis_full": theory_meta.get("fp_diagnosis_full", {}),
+        "next_probes": theory_meta.get("next_probes", []),
+        "cybernetic_state": theory_meta.get("cybernetic_state", {}),
         "manifest": manifest.to_dict(),
         "shards": [
             sh.to_dict()
@@ -315,6 +324,15 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             -2,
             f"- **Excluded Audited Findings**: `{ex.get('excluded_count', 0)}` hidden "
             f"(rules: `{ex.get('patterns_count', 0)}`, sample: `{sample_ex[:5]}`)",
+        )
+    cyb = th.get("cybernetics") or {}
+    if cyb.get("enabled"):
+        lines.insert(
+            -2,
+            f"- **Cybernetic Runtime Controller**: obs=`{cyb.get('observations_ingested', 0)}` | "
+            f"updated=`{cyb.get('nodes_directly_updated', 0)}` (+diffused `{cyb.get('nodes_diffused', 0)}`) | "
+            f"promoted=`{cyb.get('nodes_promoted', 0)}` / attenuated=`{cyb.get('nodes_attenuated', 0)}` | "
+            f"events=`{cyb.get('event_type_counts', {})}` | avg_σ=`{cyb.get('avg_epistemic_sigma', 0.0)}`",
         )
 
     if mf.get("package_name") or mf.get("exported_components_count"):
@@ -436,6 +454,19 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
                     lines.append(f"| `{rec['root_cause']}` | {rec['affected_fps']} | {rec['action']} |")
         lines.append("")
 
+    probes = result.get("next_probes") or []
+    if probes:
+        lines.append("## Cybernetic Active Probes (Next Highest-EIG Dynamic Targets)")
+        lines.append("| Probe# | EIG | Score(P) | Impact | σ | K3 | Symbol | File:Lines | Recommended Probe |")
+        lines.append("| ---: | ---: | ---: | ---: | ---: | :---: | --- | --- | --- |")
+        for pr in probes[:10]:
+            lines.append(
+                f"| {pr['probe_rank']} | {pr['eig_score']:.3f} | {pr['score']:.1f} | {pr['impact_score']:.1f} | "
+                f"{pr['uncertainty_sigma']:.2f} | `{pr['k3_status']}` | `{pr['symbol']}` | "
+                f"`{pr['file_path']}:{pr['lines']}` | `{pr['recommended_probe']}` |"
+            )
+        lines.append("")
+
     top_files = th.get("top_files") or []
     if top_files:
         lines.append("## Top Risky Files (Concave Weighted File Ranking)")
@@ -469,12 +500,15 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         celf_r = n.context.get("celf_rank", idx)
         dup_cnt = int(n.context.get("duplicate_count", 1))
         sym_disp = f"`{n.symbol}` (x{dup_cnt})" if dup_cnt > 1 else f"`{n.symbol}`"
+        cyb_n = n.context.get("cybernetics") or {}
+        d_sc = float(cyb_n.get("score_delta", 0.0))
+        score_disp = f"{n.priority_score:.1f} ({d_sc:+.1f})" if abs(d_sc) >= 0.5 else f"{n.priority_score:.1f}"
         top_driver = "-"
         if n.shapley_attribution:
             k_best, v_best = max(n.shapley_attribution.items(), key=lambda kv: kv[1])
             top_driver = f"`{k_best}` ({v_best:.2f})"
         lines.append(
-            f"| {idx} | {celf_r} | `{n.language}` | {n.priority_score:.1f} | {n.impact_score:.1f} | {n.risk_score:.1f} | "
+            f"| {idx} | {celf_r} | `{n.language}` | {score_disp} | {n.impact_score:.1f} | {n.risk_score:.1f} | "
             f"`{k3}` | {ace:+.2f} | {vg} | `{n.file_path}:{n.start_line}-{n.end_line}` | {sym_disp} | {top_driver} |"
         )
     lines.append("")
@@ -487,6 +521,7 @@ def write_outputs(
     *,
     include_snippets: bool = True,
     write_fp_diagnosis: bool = False,
+    state_path: Path | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_payload = {
@@ -512,6 +547,15 @@ def write_outputs(
         json.dumps(result.get("clusters", []), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    (out_dir / "next_probes.json").write_text(
+        json.dumps(result.get("next_probes", []), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    cyb_state = result.get("cybernetic_state") or {}
+    if state_path is not None:
+        save_belief_state(state_path, cyb_state)
+    elif (result.get("theory") or {}).get("cybernetics", {}).get("enabled"):
+        save_belief_state(out_dir / "cybernetic_state.json", cyb_state)
     paired = result.get("paired_samples") or []
     if paired:
         (out_dir / "paired_dataset.jsonl").write_text(
@@ -628,6 +672,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Always export fp_diagnosis.json with Top-K FP-risk audit and supervised FP root-cause attribution",
     )
     p.add_argument(
+        "--runtime-trace",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="One or more runtime telemetry files (.jsonl/.json events, LCOV .info coverage, or crash/ASan stacktraces) for Kalman dynamic re-scoring",
+    )
+    p.add_argument(
+        "--state",
+        type=Path,
+        default=None,
+        help="Persistent cybernetic belief state JSON file (loaded before run and updated after run across multiple audit rounds)",
+    )
+    p.add_argument(
         "--sort-by",
         choices=("score", "risk", "impact", "celf"),
         default="score",
@@ -663,6 +720,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] Exclude file not found: {args.exclude_file}", file=sys.stderr)
         return 2
 
+    if args.runtime_trace:
+        for tp in args.runtime_trace:
+            if not tp.is_file():
+                print(f"[ERROR] Runtime trace file not found: {tp}", file=sys.stderr)
+                return 2
+
     res = run_preprocess(
         source_paths[0] if len(source_paths) == 1 else source_paths,
         languages=args.languages,
@@ -684,6 +747,8 @@ def main(argv: list[str] | None = None) -> int:
         exclude_nodes=_split_csv(args.exclude_nodes),
         exclude_file=args.exclude_file,
         exclude_feedback=args.exclude_feedback,
+        runtime_traces=args.runtime_trace,
+        state_path=args.state,
         build_paired_dataset=args.build_paired_dataset,
         sort_by=args.sort_by,
     )
@@ -692,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out_dir,
         include_snippets=not args.no_snippets,
         write_fp_diagnosis=args.diagnose_fp,
+        state_path=args.state,
     )
 
     st = res["stats"]
@@ -703,13 +769,15 @@ def main(argv: list[str] | None = None) -> int:
         f"in {st['elapsed_ms']} ms -> {st['total_nodes']} nodes ({st['exported_nodes']} exported, "
         f"K3={th['logic_k3_distribution']}) across {st['shards_count']} shards."
     )
-    written_files = ["summary.json", "nodes.json", "chains.json", "clusters.json", "report.md"]
+    written_files = ["summary.json", "nodes.json", "chains.json", "clusters.json", "next_probes.json", "report.md"]
     if res.get("paired_samples"):
         written_files.append("paired_dataset.jsonl")
     if (th.get("git_counterfactual_mining") or {}).get("enabled"):
         written_files.append("learned_priors.json")
     if args.diagnose_fp or (res.get("fp_diagnosis_full") or {}).get("supervised_fp_count", 0) > 0:
         written_files.append("fp_diagnosis.json")
+    if (th.get("cybernetics") or {}).get("enabled") and args.state is None:
+        written_files.append("cybernetic_state.json")
     print(f"[OK] Wrote {', '.join(written_files)} to {args.out_dir.resolve()}")
     return 0
 
