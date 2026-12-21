@@ -1554,26 +1554,31 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                 \b(?:
                     getIntent|getData|getDataString|getStringExtra|getParcelableExtra|getSerializableExtra|
                     getBundleExtra|getByteArrayExtra|getExtras|getQueryParameter|getQueryParameters|
-                    Intent\.parseUri|Uri\.parse|
+                    Intent\.parseUri|Uri\.parse|FLAG_GRANT_READ_URI_PERMISSION|FLAG_GRANT_WRITE_URI_PERMISSION|
+                    startActivity|startActivityForResult|startService|startForegroundService|setResult|
                     setJavaScriptEnabled|setAllowFileAccess|setAllowUniversalAccessFromFileURLs|
                     setAllowFileAccessFromFileURLs|setMixedContentMode|onReceivedSslError|
                     loadUrl|loadDataWithBaseURL|evaluateJavascript|shouldOverrideUrlLoading|shouldInterceptRequest|
                     addJavascriptInterface|JavascriptInterface|
                     getCanonicalPath|ZipInputStream|ZipFile|ZipEntry|getNextEntry|FileProvider|
-                    openFile|openAssetFile|openFileOutput|ParcelFileDescriptor|
+                    openFile|openAssetFile|openFileOutput|ParcelFileDescriptor|Paths\.get|Path\.of|Files\.|FileUtils\.|
                     createTempFile|FileOutputStream|FileInputStream|
-                    rawQuery|execSQL|SQLiteDatabase|ContentResolver|ContentProvider|
+                    rawQuery|execSQL|executeQuery|createStatement|createNativeQuery|jdbcTemplate|
                     ObjectInputStream|readObject|Class\.forName|DexClassLoader|PathClassLoader|InMemoryDexClassLoader|
-                    Runtime\.getRuntime|ProcessBuilder|
+                    Runtime\.getRuntime|ProcessBuilder|SpelExpressionParser|parseExpression|Ognl|
+                    ScriptEngineManager|InitialContext|lookup|JSON\.parseObject|Yaml|XMLDecoder|XStream|
+                    enableDefaultTyping|activateDefaultTyping|
+                    DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|TransformerFactory|SchemaFactory|SAXBuilder|SAXReader|
+                    openConnection|HttpURLConnection|RestTemplate|WebClient|getForObject|postForObject|exchange|
                     TrustManager|X509TrustManager|checkServerTrusted|HostnameVerifier|
-                    ALLOW_ALL_HOSTNAME_VERIFIER|handler\.proceed|
-                    Cipher\.getInstance|MessageDigest\.getInstance|
+                    ALLOW_ALL_HOSTNAME_VERIFIER|handler\.proceed|Cipher\.getInstance|
                     registerReceiver|sendBroadcast|sendOrderedBroadcast|PendingIntent|
-                    onReceive|onHandleIntent|onBind|onTransact|
+                    onReceive|onHandleIntent|onBind|onTransact|readStrongBinder|readFileDescriptor|enforceInterface|
+                    RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|doGet|doPost|doPut|doDelete|
                     checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|
                     enforceCallingOrSelfPermission|hasPermission|isAdmin|checkRole|authorize|
-                    MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory|getSharedPreferences
-                )\b|new\s+File\s*\(|\bquery\s*\(
+                    MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory
+                )\b|new\s+File\s*\(|\bquery\s*\(|\bRequest\.Builder\b|@Path\b
                 "
             ).unwrap()
         })

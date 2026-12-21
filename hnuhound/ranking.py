@@ -101,10 +101,14 @@ _HIGH_MI_JAVA_RE = re.compile(
     r"\b(?:if|else|for|while|switch|case|return|throw|catch|try|"
     r"loadUrl|loadDataWithBaseURL|evaluateJavascript|addJavascriptInterface|JavascriptInterface|"
     r"getIntent|getData|getStringExtra|getParcelableExtra|getQueryParameter|parseUri|"
-    r"ZipInputStream|getNextEntry|openFile|FileProvider|rawQuery|execSQL|"
+    r"FLAG_GRANT_READ_URI_PERMISSION|FLAG_GRANT_WRITE_URI_PERMISSION|startActivity|setResult|"
+    r"ZipInputStream|getNextEntry|openFile|FileProvider|Paths\.get|Files\.readAllBytes|Files\.write|"
+    r"rawQuery|execSQL|executeQuery|createNativeQuery|DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|"
+    r"openConnection|HttpURLConnection|RestTemplate|SpelExpressionParser|parseExpression|InitialContext|lookup|"
     r"ObjectInputStream|readObject|DexClassLoader|Class\.forName|Runtime|ProcessBuilder|"
-    r"X509TrustManager|HostnameVerifier|onReceivedSslError|proceed|Cipher|MessageDigest|"
-    r"registerReceiver|sendBroadcast|PendingIntent|checkCallingPermission|getCanonicalPath)\b"
+    r"X509TrustManager|HostnameVerifier|onReceivedSslError|proceed|Cipher|onTransact|"
+    r"registerReceiver|sendBroadcast|PendingIntent|checkCallingPermission|getCanonicalPath)\b|"
+    r"@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PreAuthorize)\b"
 )
 
 _HIGH_MI_CPP_RE = re.compile(
@@ -373,7 +377,14 @@ def _is_exposed_entry(node: SurfaceNode) -> bool:
         return True
     return bool(
         set(node.signals)
-        & {"http_route_entry", "superglobal_input", "exported_entry_lifecycle", "ipc_deserialization", "jni_bridge"}
+        & {
+            "http_route_entry",
+            "superglobal_input",
+            "exported_entry_lifecycle",
+            "ipc_deserialization",
+            "binder_ipc",
+            "jni_bridge",
+        }
     )
 
 

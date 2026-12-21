@@ -276,6 +276,10 @@ SIGNAL_PROBS: dict[str, float] = {
     "deserialization": 0.58,
     "deserialization_reflect": 0.54,
     "webview_js_bridge": 0.55,
+    "intent_redirection": 0.54,
+    "xxe_xml_parser": 0.52,
+    "binder_ipc": 0.48,
+    "mutable_pending_intent": 0.42,
     "file_inclusion": 0.55,
     "kernel_driver_io": 0.54,
     "ipc_deserialization": 0.52,
@@ -329,6 +333,10 @@ SIGNAL_IMPACT: dict[str, float] = {
     "kernel_driver_io": 94.0,
     "unsafe_mem_copy": 92.0,
     "webview_js_bridge": 90.0,
+    "intent_redirection": 88.0,
+    "xxe_xml_parser": 86.0,
+    "binder_ipc": 82.0,
+    "mutable_pending_intent": 76.0,
     # High (76-89): Privilege/auth bypass, SQLi, integer overflow alloc, file write/TOCTOU, IPC/JNI
     "integer_arith_alloc": 88.0,
     "access_control_gate": 86.0,
@@ -370,7 +378,12 @@ SIGNAL_IMPACT: dict[str, float] = {
 
 VIOLATION_IMPACT: dict[str, float] = {
     "direct_superglobal_eval_or_include": 98.0,
+    "java_jndi_or_spel_injection": 96.0,
     "webview_js_and_universal_file_access": 94.0,
+    "webview_universal_file_access": 94.0,
+    "android_intent_grant_uri_redirect": 92.0,
+    "zip_slip_unvalidated_entry": 90.0,
+    "java_xxe_insecure_factory": 88.0,
     "quantifier_mismatch_forall_implements_exists": 92.0,
     "fail_open_auth_return_true": 92.0,
     "unchecked_alloc_before_copy": 92.0,
@@ -378,6 +391,7 @@ VIOLATION_IMPACT: dict[str, float] = {
     "sql_string_concat": 86.0,
     "unchecked_find_iterator_deref": 74.0,
     "tls_trust_all_or_proceed": 74.0,
+    "tls_verification_disabled": 78.0,
     "unbounded_archive_inflate_loop": 72.0,
 }
 
@@ -538,8 +552,10 @@ _SOURCE_ASSIGN_RE = re.compile(
 _UNTRUSTED_SOURCE_RHS_RE = re.compile(
     r"(?:\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|php://input|"
     r"\b(?:req|ctx)\.(?:query|body|params|headers|cookies)\b|"
+    r"@(?:RequestParam|PathVariable|RequestBody|RequestHeader)\b|"
     r"\b(?:getIntent|getData|getDataString|getStringExtra|getParcelableExtra|"
-    r"getSerializableExtra|getBundleExtra|getQueryParameter|Intent\.parseUri|"
+    r"getSerializableExtra|getBundleExtra|getQueryParameter|getQueryParameters|Intent\.parseUri|"
+    r"getParameter|getHeader|getCookies|getInputStream|getNextEntry|readString|readStrongBinder|"
     r"ReadString|ReadBuffer|ReadRawData|ReadUnpadBuffer|ReadUint32|ReadInt32|"
     r"ReadInt64|ReadUint64|ReadBool|ReadParcelable|ReadFileDescriptor|ReadCString|"
     r"copy_from_user|GetStringUTFChars|GetByteArrayElements|HdfSbufRead\w*|"
@@ -548,6 +564,8 @@ _UNTRUSTED_SOURCE_RHS_RE = re.compile(
 _SINK_CALL_RE = re.compile(
     r"\b(?:loadUrl|loadDataWithBaseURL|evaluateJavascript|exec|execSync|spawn|spawnSync|"
     r"system|shell_exec|passthru|popen|proc_open|dlopen|eval|assert|unserialize|rawQuery|execSQL|"
+    r"executeQuery|createNativeQuery|readObject|parseExpression|lookup|openConnection|"
+    r"startActivity|startActivityForResult|startService|setResult|FileOutputStream|"
     r"mysqli?_query|query|include|include_once|require|require_once|readFile|readFileSync|"
     r"file_get_contents|file_put_contents|openFile|memcpy|memmove|strcpy|strncpy|sprintf|vsprintf|"
     r"malloc|calloc|realloc|ioctl|mmap|inflate|write|fwrite|fread|open|fopen|unlink|"
@@ -556,7 +574,9 @@ _SINK_CALL_RE = re.compile(
 )
 _CONSTANT_ARG_RE = re.compile(r"""^\s*(?:['"`][^'"`$+{}]*['"`]|\d+(?:[uUlL]+)?|0x[0-9a-fA-F]+|true|false|null|nullptr|NULL|sizeof\s*\([^)]+\))\s*$""")
 _SANITIZER_LINE_RE = re.compile(
-    r"(?:\b(?:getCanonicalPath|PathToRealPath|CanonicalizePath|RealPath|startsWith|equalsIgnoreCase|getHost|getScheme|"
+    r"(?:@(?:PreAuthorize|Secured|RolesAllowed)\b|"
+    r"\b(?:getCanonicalPath|PathToRealPath|CanonicalizePath|RealPath|startsWith|equalsIgnoreCase|getHost|getScheme|"
+    r"disallow-doctype-decl|FEATURE_SECURE_PROCESSING|ObjectInputFilter|SimpleEvaluationContext|FLAG_IMMUTABLE|"
     r"DOMPurify|sanitize|escapeHtml|htmlspecialchars|htmlentities|intval|basename|realpath|"
     r"filter_var|filter_input|prepare|bindParam|bindValue|escapeshellarg|allowed_classes|"
     r"checkCallingPermission|VerifyPermission|VerifyCallingPermission\w*|CheckPermission|"
@@ -774,10 +794,26 @@ _EXPLICIT_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "sql_string_concat",
         re.compile(
             # Match dynamic lowercase/camelCase variable concat (skip ALL_CAPS schema constants like TABLE_NAME)
-            r"\b(?:rawQuery|execSQL|mysqli?_query|->query)\s*\([^;\n]*(?:\+\s*(?![A-Z][A-Z0-9_]{2,}\b)[a-z_$][A-Za-z0-9_$]*|\.\s*\$|\$\{)"
+            r"\b(?:rawQuery|execSQL|executeQuery|createNativeQuery|mysqli?_query|->query)\s*\([^;\n]*(?:\+\s*(?![A-Z][A-Z0-9_]{2,}\b)[a-z_$][A-Za-z0-9_$]*|\.\s*\$|\$\{)"
+        ),
+    ),
+    (
+        "java_jndi_or_spel_injection",
+        re.compile(
+            r"(?:\b(?:InitialContext|ctx)\s*(?:\(\s*\))?\s*\.\s*lookup\s*\(\s*(?!\"[^\"]*\"\s*\))[a-z_$][A-Za-z0-9_$.()]*|"
+            r"\bparseExpression\s*\(\s*(?!\"[^\"]*\"\s*\))[a-z_$][A-Za-z0-9_$.()]*)"
         ),
     ),
 )
+
+_ZIP_SLIP_ENTRY_RE = re.compile(r"\b(?:ZipInputStream|ZipEntry|getNextEntry\s*\()")
+_ZIP_SLIP_SINK_RE = re.compile(r"\b(?:new\s+File\s*\(|FileOutputStream\s*\(|Files\.copy\s*\()")
+_ZIP_SLIP_GUARD_RE = re.compile(r"\b(?:getCanonicalPath|toRealPath|normalize\s*\(\s*\)\s*\.startsWith)\b")
+_GRANT_URI_FLAG_RE = re.compile(r"\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b")
+_INTENT_REDIRECT_SRC_RE = re.compile(r"\b(?:getIntent|getParcelableExtra|Intent\.parseUri|setResult)\s*\(")
+_CALLER_VERIFY_RE = re.compile(r"\b(?:getCallingPackage|checkCallingPermission|enforceCallingPermission|verifySignature|checkSignature)\b")
+_XXE_FACTORY_RE = re.compile(r"\b(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\s*\.\s*newInstance\s*\(")
+_XXE_GUARD_RE = re.compile(r"(?:disallow-doctype-decl|ACCESS_EXTERNAL_DTD|FEATURE_SECURE_PROCESSING|SUPPORT_DTD)")
 
 _QUANTIFIER_ALL_NAME_RE = re.compile(
     r"(?:Verify|Check|Has|Require|Validate|Enforce)\w*(?:ForAll|AllPermissions|AllRoles|AllChecks|All)\b",
@@ -812,6 +848,12 @@ _UNCHECKED_FIND_DEREF_RE = re.compile(
 _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "webview_js_bridge": ("ORIGIN_AND_BRIDGE_ALLOWLIST", re.compile(r"\b(?:getHost|equalsIgnoreCase|whitelist|allowlist|isValidUrl|checkUrl)\b", re.I)),
     "webview_config": ("URL_SCHEME_AND_HOST_CHECK", re.compile(r"\b(?:getScheme|getHost|equalsIgnoreCase|whitelist|allowlist|startsWith)\b", re.I)),
+    "intent_redirection": ("INTENT_TARGET_AND_CALLER_CHECK", re.compile(r"\b(?:getComponent|getPackage|getCallingPackage|checkCallingPermission|verifySignature|whitelist|allowlist)\b", re.I)),
+    "mutable_pending_intent": ("PENDING_INTENT_IMMUTABLE_OR_EXPLICIT", re.compile(r"\b(?:FLAG_IMMUTABLE|setComponent|setClass)\b")),
+    "binder_ipc": ("BINDER_CALLER_AUTH_CHECK", re.compile(r"\b(?:checkCallingPermission|enforceCallingPermission|getCallingUid|getCallingPid|verifySignature)\b")),
+    "xxe_xml_parser": ("XXE_DOCTYPE_DISABLED", re.compile(r"(?:disallow-doctype-decl|ACCESS_EXTERNAL_DTD|FEATURE_SECURE_PROCESSING|SUPPORT_DTD)")),
+    "ssrf_network": ("SSRF_HOST_ALLOWLIST", re.compile(r"\b(?:getHost|equalsIgnoreCase|whitelist|allowlist|isAllowedHost|InetAddress)\b", re.I)),
+    "http_route_entry": ("ROUTE_AUTH_ANNOTATION_OR_CHECK", re.compile(r"(?:@(?:PreAuthorize|Secured|RolesAllowed)\b|\b(?:isAuthenticated|checkRole|hasPermission|jwt\.verify)\b)")),
     "path_file_zip": ("CANONICAL_PATH_CONFINEMENT", re.compile(r"\b(?:getCanonicalPath|realpath|basename)\b.*\bstartsWith\b|\bgetCanonicalPath\b", re.I | re.S)),
     "path_file_upload": ("CANONICAL_PATH_AND_EXT_CHECK", re.compile(r"\b(?:realpath|basename|pathinfo|in_array|mime_content_type)\b", re.I)),
     "path_fs_io": ("PATH_RESOLVE_CONFINEMENT", re.compile(r"\b(?:path\.resolve|path\.normalize|realpath)\b", re.I)),
@@ -894,6 +936,18 @@ def evaluate_hoare_k3_logic(
     # CPG / Resource exhaustion: unbounded stream/loop growth without cumulative output cap
     if "unbounded_loop_growth" in signals and "stream_archive_decode" in signals:
         explicit_violations.append("unbounded_archive_inflate_loop")
+
+    # Java/Android ZipSlip: ZipEntry extraction into File/FileOutputStream without canonical path check
+    if _ZIP_SLIP_ENTRY_RE.search(code) and _ZIP_SLIP_SINK_RE.search(code) and not _ZIP_SLIP_GUARD_RE.search(code):
+        explicit_violations.append("zip_slip_unvalidated_entry")
+
+    # Android Intent Redirection + FLAG_GRANT_READ/WRITE_URI_PERMISSION without caller verification
+    if _GRANT_URI_FLAG_RE.search(code) and _INTENT_REDIRECT_SRC_RE.search(code) and not _CALLER_VERIFY_RE.search(code):
+        explicit_violations.append("android_intent_grant_uri_redirect")
+
+    # Java XXE: XML parser factory without disallow-doctype-decl / FEATURE_SECURE_PROCESSING
+    if _XXE_FACTORY_RE.search(code) and not _XXE_GUARD_RE.search(code):
+        explicit_violations.append("java_xxe_insecure_factory")
 
     lines = code.splitlines()
     first_sink_line: int | None = None

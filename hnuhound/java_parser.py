@@ -12,10 +12,23 @@ from .models import SurfaceNode
 
 PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][\w.]*)\s*;", re.MULTILINE)
 CLASS_DECL_RE = re.compile(r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)\b")
+_CLASS_SPAN_RE = re.compile(
+    r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)(?:[^{;]{0,240})\{",
+    re.DOTALL,
+)
+_ANON_CLASS_SPAN_RE = re.compile(
+    r"\bnew\s+(?:[\w.]+\.)?(WebViewClient|WebChromeClient|BroadcastReceiver|X509TrustManager|"
+    r"HostnameVerifier|Handler|Runnable|OnClickListener|ContentObserver|Stub)\s*\([^;{}]{0,120}\)\s*\{",
+)
+_ANNOTATION_NAME_RE = re.compile(r"@([A-Za-z_]\w*)(?:\s*\(([^)\n]{0,160})\))?")
+_SPRING_ROUTE_ANN_RE = re.compile(
+    r"@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|Path)\b"
+)
 
 JAVA_METHOD_RE = re.compile(
     r"^[ \t]*"
     r"(?:(?:public|protected|private|static|final|abstract|synchronized|native|strictfp|default)\s+)*"
+    r"(?:@[A-Za-z_]\w*(?:\([^)\n]{0,120}\))?\s+)*"
     r"(?:<[^<>;{}\r\n]{1,120}>\s+)?"
     r"(?:(?:[\w$.]+(?:\s*<[^<>;{}\r\n]{1,120}>)?(?:\s*\[\s*\])*)\s+)?"
     r"([A-Za-z_$][\w$]*)\s*"
@@ -84,6 +97,8 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"\b(?:ZipInputStream|ZipFile|getNextEntry\s*\(|"
             r"openFile\s*\(|openAssetFile\s*\(|openFileOutput\s*\(|"
             r"FileProvider|ParcelFileDescriptor\.open\s*\(|"
+            r"Paths\.get\s*\(|Path\.of\s*\(|Files\.(?:readAllBytes|write|copy|newInputStream|newOutputStream)\s*\(|"
+            r"FileUtils\.(?:readFileToString|writeStringToFile|copyFile)\s*\(|"
             r"new\s+File\s*\([^;\n]{1,120}\+)"
         ),
     ),
@@ -91,8 +106,9 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "sql_provider",
         17.0,
         re.compile(
-            r"\b(?:rawQuery\s*\(|execSQL\s*\(|SQLiteDatabase|ContentProvider|"
-            r"ContentResolver|query\s*\([^;\n]{0,160}\+)"
+            r"\b(?:rawQuery\s*\(|execSQL\s*\(|executeQuery\s*\(|createStatement\s*\(|"
+            r"createNativeQuery\s*\(|jdbcTemplate\.(?:query|execute|update)\s*\(|"
+            r"query\s*\([^;\n]{0,160}\+)"
         ),
     ),
     (
@@ -102,7 +118,58 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"\b(?:ObjectInputStream|readObject\s*\(|"
             r"DexClassLoader|PathClassLoader|InMemoryDexClassLoader|"
             r"Class\.forName\s*\(|Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|"
-            r"ProcessBuilder\s*\()"
+            r"ProcessBuilder\s*\(|SpelExpressionParser|parseExpression\s*\(|"
+            r"Ognl\.getValue\s*\(|ScriptEngineManager|InitialContext|(?:\w+Context|ctx)\.lookup\s*\(|"
+            r"JSON\.parseObject\s*\(|new\s+Yaml\s*\(|XMLDecoder|XStream|"
+            r"enableDefaultTyping\s*\(|activateDefaultTyping\s*\()"
+        ),
+    ),
+    (
+        "xxe_xml_parser",
+        21.0,
+        re.compile(
+            r"\b(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory|TransformerFactory|"
+            r"SchemaFactory|SAXBuilder|SAXReader)\s*\.\s*newInstance\s*\("
+        ),
+    ),
+    (
+        "ssrf_network",
+        18.0,
+        re.compile(
+            r"\b(?:openConnection\s*\(|HttpURLConnection|Request\.Builder\s*\(\s*\)\s*\.url\s*\(|"
+            r"RestTemplate\b|\.(?:getForObject|postForObject|exchange)\s*\(|WebClient\b)"
+        ),
+    ),
+    (
+        "intent_redirection",
+        23.0,
+        re.compile(
+            r"(?:\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b|"
+            r"\b(?:startActivity(?:ForResult)?|startService|startForegroundService|sendBroadcast|setResult)\s*\("
+            r"[^;\n]{0,140}\b(?:getParcelableExtra|parseUri|getIntent)\s*\()"
+        ),
+    ),
+    (
+        "mutable_pending_intent",
+        17.0,
+        re.compile(
+            r"\bPendingIntent\.get(?:Activity|Broadcast|Service|ForegroundService)\s*\("
+        ),
+    ),
+    (
+        "binder_ipc",
+        20.0,
+        re.compile(
+            r"\b(?:onTransact\s*\(|readStrongBinder\s*\(|readFileDescriptor\s*\(|"
+            r"Parcel\.obtain\s*\(|enforceInterface\s*\()"
+        ),
+    ),
+    (
+        "http_route_entry",
+        14.0,
+        re.compile(
+            r"(?:@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|Path)\b|"
+            r"\b(?:doGet|doPost|doPut|doDelete)\s*\(\s*HttpServletRequest\b)"
         ),
     ),
     (
@@ -112,8 +179,7 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"\b(?:X509TrustManager|checkServerTrusted\s*\(|HostnameVerifier|"
             r"ALLOW_ALL_HOSTNAME_VERIFIER|onReceivedSslError\s*\(|"
             r"handler\.proceed\s*\(\s*\)|"
-            r"Cipher\.getInstance\s*\(\s*\"(?:AES|DES|ECB|AES/ECB)[^\"]*\"|"
-            r"MessageDigest\.getInstance\s*\(\s*\"(?:MD5|SHA-?1)\")"
+            r"Cipher\.getInstance\s*\(\s*\"(?:AES|DES|ECB|AES/ECB)[^\"]*\")"
         ),
     ),
     (
@@ -121,8 +187,7 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         14.0,
         re.compile(
             r"\b(?:registerReceiver\s*\(|sendBroadcast\s*\(|sendOrderedBroadcast\s*\(|"
-            r"PendingIntent\.get(?:Activity|Broadcast|Service)\s*\(|"
-            r"onReceive\s*\(|onHandleIntent\s*\(|onBind\s*\(|onTransact\s*\()"
+            r"onReceive\s*\(|onHandleIntent\s*\(|onBind\s*\()"
         ),
     ),
     (
@@ -138,7 +203,7 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         8.0,
         re.compile(
             r"\b(?:MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|"
-            r"getExternalStorageDirectory\s*\(|getSharedPreferences\s*\()"
+            r"getExternalStorageDirectory\s*\()"
         ),
     ),
 )
@@ -173,20 +238,27 @@ _ALL_COMPONENT_LIFECYCLES: frozenset[str] = frozenset().union(*_LIFECYCLE_BY_COM
 _ENTRY_RELEVANT_SIGNALS: frozenset[str] = frozenset(
     {
         "intent_deeplink_input",
+        "intent_redirection",
         "webview_config",
         "webview_js_bridge",
         "path_file_zip",
         "sql_provider",
         "deserialization_reflect",
+        "xxe_xml_parser",
+        "ssrf_network",
+        "binder_ipc",
+        "http_route_entry",
     }
 )
 
 JAVA_GUARD_CHECK_RE = re.compile(
+    r"(?:@(?:PreAuthorize|Secured|RolesAllowed)\b|"
     r"\b(?:checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|"
     r"enforceCallingOrSelfPermission|getCallingUid|getCallingPackage|"
-    r"getCanonicalPath|startsWith\s*\(|"
+    r"getCanonicalPath|startsWith\s*\(|FLAG_IMMUTABLE|ObjectInputFilter|"
+    r"disallow-doctype-decl|FEATURE_SECURE_PROCESSING|SimpleEvaluationContext|"
     r"equalsIgnoreCase\s*\(|getHost\s*\(\s*\)|getScheme\s*\(\s*\)|"
-    r"isValid|validate|verifySignature|checkSignature|whitelist|allowlist)\b",
+    r"isValid|validate|verifySignature|checkSignature|whitelist|allowlist)\b)",
     re.IGNORECASE,
 )
 
@@ -269,7 +341,7 @@ def offset_to_line(text: str, offset: int) -> int:
 def _preceding_annotation_start(text: str, match_start: int) -> int:
     line_start = text.rfind("\n", 0, match_start) + 1
     cur = line_start
-    for _ in range(3):
+    for _ in range(8):
         if cur <= 0:
             break
         prev_nl = text.rfind("\n", 0, cur - 1)
@@ -279,6 +351,44 @@ def _preceding_annotation_start(text: str, match_start: int) -> int:
         else:
             break
     return cur
+
+
+def _extract_java_class_spans(
+    text: str,
+    brace_map: dict[int, int] | None,
+) -> list[tuple[int, int, str]]:
+    """Return sorted list of `(open_brace, close_brace, class_name)` covering outer, inner & anonymous classes."""
+    spans: list[tuple[int, int, str]] = []
+    for cm in _CLASS_SPAN_RE.finditer(text):
+        ob = cm.end() - 1
+        cb = brace_map.get(ob, -1) if brace_map is not None else -1
+        if cb == -1:
+            cb = find_matching_brace_c_style(text, ob)
+        if cb != -1:
+            spans.append((ob, cb, cm.group(1)))
+    for am in _ANON_CLASS_SPAN_RE.finditer(text):
+        ob = am.end() - 1
+        cb = brace_map.get(ob, -1) if brace_map is not None else -1
+        if cb == -1:
+            cb = find_matching_brace_c_style(text, ob)
+        if cb != -1:
+            spans.append((ob, cb, am.group(1)))
+    spans.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    return spans
+
+
+def _resolve_enclosing_class_name(
+    offset: int,
+    class_spans: list[tuple[int, int, str]],
+    default_class: str,
+) -> str:
+    """Resolve `Outer$Inner` class name enclosing `offset`."""
+    chain: list[str] = []
+    for ob, cb, cname in class_spans:
+        if ob < offset < cb:
+            if not chain or chain[-1] != cname:
+                chain.append(cname)
+    return "$".join(chain) if chain else default_class
 
 
 def _lookup_manifest_component(
@@ -324,41 +434,22 @@ def parse_java_file(
     pkg_m = PACKAGE_RE.search(text)
     package_name = pkg_m.group(1) if pkg_m else ""
     cls_m = CLASS_DECL_RE.search(text)
-    class_name = cls_m.group(1) if cls_m else file_path.stem
+    outer_class_name = cls_m.group(1) if cls_m else file_path.stem
+    class_spans = _extract_java_class_spans(text, brace_map)
+    outer_comp = _lookup_manifest_component(manifest, package_name, outer_class_name)
 
-    comp = _lookup_manifest_component(manifest, package_name, class_name)
     manifest_is_debuggable = bool(manifest is not None and manifest.debuggable is True)
     file_has_debug_gate = bool(not manifest_is_debuggable and _DEBUG_BUILD_GATE_RE.search(text))
     file_uses_local_broadcast = bool(_LOCAL_BROADCAST_RE.search(text))
     file_has_external_broadcast_reg = bool(
         re.search(r"\b(?:Context|getContext\s*\(\s*\)|getApplicationContext\s*\(\s*\)|this)\.registerReceiver\s*\(", text)
     )
-    is_provider_class = bool(
+    is_provider_file = bool(
         _CONTENT_PROVIDER_CLASS_RE.search(text)
-        or (comp is not None and comp.component_type == "provider")
-        or class_name.endswith("Provider")
+        or (outer_comp is not None and outer_comp.component_type == "provider")
+        or outer_class_name.endswith("Provider")
     )
     manifest_has_components = bool(manifest is not None and bool(manifest.class_index))
-    is_unexported_provider_class = bool(
-        is_provider_class
-        and manifest_has_components
-        and (comp is None or not comp.exported)
-    )
-
-    manifest_ctx: dict[str, Any] = {}
-    manifest_bonus = 0.0
-    if comp is not None:
-        manifest_ctx = {
-            "component_type": comp.component_type,
-            "exported": comp.exported,
-            "exported_source": comp.exported_source,
-            "permission": comp.permission,
-            "deeplinks": [d.to_uri_pattern() for d in comp.deeplinks],
-        }
-        if comp.exported:
-            manifest_bonus += 25.0 if not comp.permission else 12.0
-        if comp.deeplinks:
-            manifest_bonus += 15.0
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
@@ -390,7 +481,33 @@ def parse_java_file(
             continue
         seen_spans.add(span)
 
+        # Resolve exact innermost enclosing class (`Outer$Inner` / `Outer$WebViewClient`)
+        class_name = _resolve_enclosing_class_name(m.start(), class_spans, outer_class_name)
+        comp = _lookup_manifest_component(manifest, package_name, class_name) or outer_comp
+        is_unexported_provider_class = bool(
+            (is_provider_file or class_name.endswith("Provider"))
+            and manifest_has_components
+            and (comp is None or not comp.exported)
+        )
+        manifest_ctx: dict[str, Any] = {}
+        manifest_bonus = 0.0
+        if comp is not None:
+            manifest_ctx = {
+                "component_type": comp.component_type,
+                "exported": comp.exported,
+                "exported_source": comp.exported_source,
+                "permission": comp.permission,
+                "deeplinks": [d.to_uri_pattern() for d in comp.deeplinks],
+            }
+            if comp.exported:
+                manifest_bonus += 25.0 if not comp.permission else 12.0
+            if comp.deeplinks:
+                manifest_bonus += 15.0
+
         body = text[win_start : close_brace + 1]
+        ann_header = text[win_start : m.start()]
+        method_annotations = [am.group(1) for am in _ANNOTATION_NAME_RE.finditer(ann_header)]
+        spring_route_m = _SPRING_ROUTE_ANN_RE.search(ann_header)
         signals: list[str] = []
         base_score = 0.0
         dummy_js_bridge_ignored = False
@@ -406,6 +523,8 @@ def parse_java_file(
                     dummy_js_bridge_ignored = True
                     continue
                 if sig_name == "dynamic_ipc_receiver" and is_local_broadcast_only:
+                    continue
+                if sig_name == "mutable_pending_intent" and "FLAG_IMMUTABLE" in body and "FLAG_MUTABLE" not in body:
                     continue
                 signals.append(sig_name)
                 base_score += weight
@@ -454,6 +573,10 @@ def parse_java_file(
             }
         if dummy_js_bridge_ignored:
             node_ctx["dummy_js_bridge_ignored"] = True
+        if method_annotations:
+            node_ctx["annotations"] = method_annotations[:8]
+        if spring_route_m is not None or "http_route_entry" in signals:
+            node_ctx["route"] = spring_route_m.group(0) if spring_route_m else method_name
         if is_local_broadcast_only:
             node_ctx["local_broadcast_only"] = True
         if not manifest_is_debuggable and (
