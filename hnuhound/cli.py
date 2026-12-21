@@ -38,6 +38,8 @@ def run_preprocess(
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
     mine_git_features: bool = False,
+    feedback: dict[str, list[str]] | None = None,
+    build_paired_dataset: bool = False,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline."""
     t0 = time.perf_counter()
@@ -91,6 +93,8 @@ def run_preprocess(
         use_submodular_selection=use_submodular_selection,
         use_git_churn=use_git_churn,
         mine_git_features=mine_git_features,
+        feedback=feedback,
+        build_paired_dataset=build_paired_dataset,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -123,8 +127,14 @@ def run_preprocess(
             "elapsed_ms": elapsed_ms,
             "signal_counts": dict(signal_counts.most_common()),
         },
-        "theory": {k: v for k, v in theory_meta.items() if k != "call_chain_bundles"},
+        "theory": {
+            k: v
+            for k, v in theory_meta.items()
+            if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples"}
+        },
         "chains": theory_meta.get("call_chain_bundles", []),
+        "clusters": theory_meta.get("root_cause_clusters", []),
+        "paired_samples": theory_meta.get("paired_samples", []),
         "manifest": manifest.to_dict(),
         "shards": [
             sh.to_dict()
@@ -169,9 +179,24 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
         f"- **Geometry & Topology (Forman-Ricci / H1)**: `{th.get('geometry_topology', {})}`",
         f"- **Tensor CP-ALS (3rd-order)**: enabled=`{(th.get('tensor_cp_als') or {}).get('enabled')}`, shape=`{(th.get('tensor_cp_als') or {}).get('shape')}`, rel_err=`{(th.get('tensor_cp_als') or {}).get('relative_error')}`, anomalous_cells=`{(th.get('tensor_cp_als') or {}).get('anomalous_cells_count', 0)}`",
         f"- **IRIS Mined Private Guards**: `{len(th.get('iris_mined_guards') or {})}` discovered (top: `{list((th.get('iris_mined_guards') or {}).keys())[:6]}`)",
+        (
+            f"- **Root-Cause Clustering**: `{(th.get('root_cause_clustering') or {}).get('total_nodes', 0)}` nodes -> "
+            f"`{(th.get('root_cause_clustering') or {}).get('clusters_count', 0)}` clusters "
+            f"(collapsed `{(th.get('root_cause_clustering') or {}).get('redundant_nodes_collapsed', 0)}`, "
+            f"compression `{(th.get('root_cause_clustering') or {}).get('compression_ratio', 1.0)}x`)"
+        ),
         f"- **Elapsed**: `{st['elapsed_ms']} ms`",
         "",
     ]
+
+    fb = th.get("feedback_rerank") or {}
+    if fb.get("enabled"):
+        lines.insert(
+            -2,
+            f"- **Interactive Feedback Re-Rank**: TP=`{fb.get('confirmed_tp_matched', [])}` | "
+            f"FP=`{fb.get('confirmed_fp_matched', [])}` | variants promoted=`{fb.get('variants_promoted', 0)}` | "
+            f"nodes suppressed=`{fb.get('nodes_suppressed', 0)}`",
+        )
 
     if mf.get("package_name") or mf.get("exported_components_count"):
         lines.extend(
@@ -211,6 +236,52 @@ def render_markdown_report(result: dict[str, Any], *, max_preview_nodes: int = 4
             lines.append(
                 f"| `{feat['feature']}` | {feat['added_in_fix_hunks']} | {feat['removed_in_fix_hunks']} | "
                 f"{feat['counterfactual_asymmetry']:.2f}x | {feat['empirical_llr']:+.2f} | {feat['info_gain']:.4f} |"
+            )
+        lines.append("")
+
+    ltr = th.get("pairwise_ltr") or {}
+    pds = th.get("paired_dataset") or {}
+    if pds.get("enabled"):
+        lines.append("## PrimeVul-Style Clean Paired Dataset & Chronological Pairwise LTR")
+        lines.append(
+            f"- **Commits scanned**: `{pds.get('commits_scanned', 0)}` | "
+            f"**Skipped noisy large commits**: `{pds.get('skipped_noisy_large_commits', 0)}` | "
+            f"**Skipped duplicates**: `{pds.get('skipped_duplicate_pairs', 0)}` | "
+            f"**Clean pairs**: `{pds.get('clean_pairs_extracted', 0)}`"
+        )
+        if ltr.get("enabled"):
+            hb = ltr.get("heuristic_baseline_test") or {}
+            lt = ltr.get("ltr_chronological_test") or {}
+            lines.append(
+                f"- **Chronological Split**: train=`{ltr.get('train_pairs', 0)}` (older) / test=`{ltr.get('test_pairs', 0)}` (newer, zero leakage)"
+            )
+            lines.append(
+                f"- **Heuristic Baseline (Test)**: win_rate=`{hb.get('win_rate', 0.0):.3f}` | "
+                f"non_tie_win_rate=`{hb.get('non_tie_win_rate', 0.0):.3f}` (W={hb.get('wins', 0)} / T={hb.get('ties', 0)} / L={hb.get('losses', 0)})"
+            )
+            lines.append(
+                f"- **Learned Pairwise LTR (Test)**: win_rate=`{lt.get('win_rate', 0.0):.3f}` | "
+                f"non_tie_win_rate=`{lt.get('non_tie_win_rate', 0.0):.3f}` (W={lt.get('wins', 0)} / T={lt.get('ties', 0)} / L={lt.get('losses', 0)})"
+            )
+            top_w = list((ltr.get("learned_weights") or {}).items())[:8]
+            if top_w:
+                lines.append(
+                    "- **Top Learned Weights w***: " + ", ".join(f"`{k}`={v:+.3f}" for k, v in top_w)
+                )
+        lines.append("")
+
+    clusters = result.get("clusters") or []
+    if clusters:
+        lines.append("## Top Root-Cause Clusters (Structural Shingle Deduplication)")
+        lines.append("| Cluster | Size | Rep Score | K3 | Representative Symbol | File:Lines | Shared Signals |")
+        lines.append("| --- | ---: | ---: | :---: | --- | --- | --- |")
+        for cl in clusters[:15]:
+            rep = cl["representative"]
+            sigs = ", ".join(cl.get("shared_signals", [])[:3]) or "-"
+            lines.append(
+                f"| `{cl['cluster_id']}` | {cl['cluster_size']} | {rep['score']:.1f} | "
+                f"`{cl.get('k3_status', 'UNPROVEN')}` | `{rep['symbol']}` | "
+                f"`{rep['file_path']}:{rep['lines']}` | `{sigs}` |"
             )
         lines.append("")
 
@@ -275,6 +346,16 @@ def write_outputs(result: dict[str, Any], out_dir: Path, *, include_snippets: bo
         json.dumps(result.get("chains", []), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    (out_dir / "clusters.json").write_text(
+        json.dumps(result.get("clusters", []), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    paired = result.get("paired_samples") or []
+    if paired:
+        (out_dir / "paired_dataset.jsonl").write_text(
+            "\n".join(json.dumps(p, ensure_ascii=False) for p in paired) + "\n",
+            encoding="utf-8",
+        )
     gm = (result.get("theory") or {}).get("git_counterfactual_mining") or {}
     if gm.get("enabled"):
         (out_dir / "learned_priors.json").write_text(
@@ -340,6 +421,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run counterfactual Git fix-diff mining to discover repo defect patterns & calibrate empirical LLRs",
     )
+    p.add_argument(
+        "--build-paired-dataset",
+        action="store_true",
+        help="Extract PrimeVul-style clean paired (Pre-Fix, Post-Fix) dataset and run chronological Pairwise LTR",
+    )
+    p.add_argument(
+        "--feedback",
+        type=Path,
+        default=None,
+        help="Optional JSON file with analyst labels {'tp': [...], 'fp': [...]} for Z-Ranking & Variant Hunting",
+    )
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=80, help="Max lines per compressed snippet")
@@ -352,6 +444,17 @@ def main(argv: list[str] | None = None) -> int:
     if not args.sources.exists():
         print(f"[ERROR] Source path not found: {args.sources}", file=sys.stderr)
         return 2
+
+    feedback_payload: dict[str, list[str]] | None = None
+    if args.feedback is not None:
+        if not args.feedback.is_file():
+            print(f"[ERROR] Feedback file not found: {args.feedback}", file=sys.stderr)
+            return 2
+        try:
+            feedback_payload = json.loads(args.feedback.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[ERROR] Failed to parse feedback JSON: {exc}", file=sys.stderr)
+            return 2
 
     res = run_preprocess(
         args.sources,
@@ -370,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
         use_submodular_selection=not args.no_submodular,
         use_git_churn=not args.no_git_churn,
         mine_git_features=args.mine_git_features,
+        feedback=feedback_payload,
+        build_paired_dataset=args.build_paired_dataset,
     )
     write_outputs(res, args.out_dir, include_snippets=not args.no_snippets)
 
@@ -382,7 +487,12 @@ def main(argv: list[str] | None = None) -> int:
         f"in {st['elapsed_ms']} ms -> {st['total_nodes']} nodes ({st['exported_nodes']} exported, "
         f"K3={th['logic_k3_distribution']}) across {st['shards_count']} shards."
     )
-    print(f"[OK] Wrote summary.json, nodes.json, chains.json, and report.md to {args.out_dir.resolve()}")
+    written_files = ["summary.json", "nodes.json", "chains.json", "clusters.json", "report.md"]
+    if res.get("paired_samples"):
+        written_files.append("paired_dataset.jsonl")
+    if (th.get("git_counterfactual_mining") or {}).get("enabled"):
+        written_files.append("learned_priors.json")
+    print(f"[OK] Wrote {', '.join(written_files)} to {args.out_dir.resolve()}")
     return 0
 
 

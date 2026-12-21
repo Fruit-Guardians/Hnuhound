@@ -148,3 +148,20 @@ $$F^{\#}(e) = 4 - \deg(u) - \deg(v) + 3\cdot\#\triangle(e), \qquad F^{\#}(v) = \
 
 ### 8.3 三阶稀疏张量 CP-ALS 重构残差异常（Kolda & Bader, *SIAM Review* 2009）
 构造三阶计数张量 $\mathcal{X} \in \mathbb{R}^{|\text{Shards}|\times|\text{Signals}|\times 4}$（状态维：`VIOLATED`、`UNPROVEN_UNBLOCKED`、`UNPROVEN_GUARDED`、`SATISFIED`），以纯 Python 交替最小二乘（CP-ALS）求低秩近似 $\hat{\mathcal{X}} = \sum_{r=1}^R \mathbf{a}_r \circ \mathbf{b}_r \circ \mathbf{c}_r$，高正残差（$Z > 1.5$）的非安全单元格即为偏离全仓低秩流形的高阶三维结构异常。
+
+---
+
+## 9. 漏洞数据工程、配对学习排序与反馈变体挖掘（`hnuhound/data_pipeline.py`）
+
+1. **结构骨架 Shingle 去重与根因聚类（`cluster_root_causes`）**：
+   - 将源码片段剥离行号前缀、注释、字符串/数字字面量及非安全关键局部变量名（保留控制流与核心安全 API），生成 3-gram Shingle 集合 $S(u)$，辅以精确结构哈希 $O(1)$ 查重与集合基数上界剪枝 $\frac{\min(|A|,|B|)}{\max(|A|,|B|)} < \tau$，将同信号族的重复样板折叠为单条根因簇并导出 `clusters.json`。
+2. **PrimeVul 风格洁净配对数据集构建（Ding et al., ICSE 2025，`build_paired_fix_dataset`）**：
+   - 剔除 `promisor=true` 稀疏克隆、合并提交、测试目录改动以及大爆炸半径提交（$>3$ 文件或 $>80$ 改动行），以结构哈希对 `(pre_code, post_code)` 去重并严格按提交时间戳升序排列导出 `paired_dataset.jsonl`，避免传统漏洞数据集的标签噪音与跨切分重复泄漏。
+3. **时间切分贝叶斯 MAP Pairwise Learning-to-Rank（`train_pairwise_ltr`）**：
+   - 严格使用前 $70\%$ 历史提交训练、后 $30\%$ 未来提交测试（零时间穿越）。
+   - 采用计数型特征向量 $x(c)$（避免上下文已有单处校验导致二值特征出现伪平局），优化以领域先验 $w_0$ 为锚点的最大后验（MAP）成对逻辑回归目标：
+     $$\max_{w} \sum_{(x^-, x^+) \in \mathcal{D}_{\text{train}}} \ln \sigma\!\left(w^\top (x^- - x^+)\right) - \frac{\lambda}{2}\|w - w_0\|_2^2$$
+   - 在未来测试集上计算 Pairwise Win-Rate（$s(x^-) > s(x^+)$）与 Non-Tie Win-Rate。
+4. **交互式反馈重排与同源变体挖掘（Kremenek & Engler 2003 Z-Ranking，`apply_feedback_rerank`）**：
+   - **高精度误报压制**：仅当节点与已确认 `FP` 同簇或同时满足强代码骨架相似度（$\text{Jaccard} \ge 0.52$）与信号相似度（$\ge 0.50$）时施加负向贝叶斯 LLR，避免误伤无关函数。
+   - **跨规模同源变体挖掘**：结合 Jaccard 与 Szymkiewicz–Simpson 重叠度 $|A\cap B|/\min(|A|,|B|)$、IDF 逆频加权信号相似度以及共享 $K_3$ 显式违背，将不同文件、不同函数体量的同源高危变体自动提权并标注 `variant_of`。

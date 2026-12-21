@@ -33,6 +33,11 @@
    - **Forman-Ricci 离散图曲率**：纯整数 $O(|E|)$ 定位负曲率跨模块几何咽喉点（Choke Point）。
    - **Tarjan $H_1$ 调用环检测**：发现互相递归/回调强连通环路。
    - **三阶稀疏张量 CP-ALS 分解**：在 `Shard × Signal × State` 三维张量上通过低秩重构残差检出高阶结构异常。
+9. **漏洞数据工程与交互式学习闭环（`hnuhound/data_pipeline.py`，`v1.0.0`）**：
+   - **结构骨架 Shingle 去重与根因聚类（`clusters.json`）**：对代码做去行号/去注释/去字面量/去局部变量名的骨架归一化与 3-gram Jaccard 聚类，将重复的 Stub/Proxy 样板折叠为单条根因簇。
+   - **PrimeVul (ICSE 2025) 风格洁净配对数据集构建（`--build-paired-dataset` → `paired_dataset.jsonl`）**：仅保留小影响面（$\le 3$ 文件、$\le 80$ 行）、非合并、非测试的聚焦修复提交，做结构哈希去重并严格按时间顺序导出 `(Pre-Fix, Post-Fix)` 反事实对。
+   - **无时间泄漏的贝叶斯 MAP Pairwise Learning-to-Rank**：严格按 **70% 历史提交训练 / 30% 未来提交测试** 的时间切分，以领域先验 $w_0$ 为锚点最大化 $\sum \ln\sigma(w^\top \Delta x) - \frac{\lambda}{2}\|w - w_0\|_2^2$，并计算 PrimeVul Pairwise Win-Rate。
+   - **交互式反馈重排与同源变体挖掘（`--feedback feedback.json`，Z-Ranking + Variant Hunting）**：读入审查者标注的 `{"tp": [...], "fp": [...]}`，高精度压制误报簇，同时通过 Szymkiewicz–Simpson 重叠度 + IDF 加权信号 + 同类 $K_3$ 违背把全仓同源变体自动顶到前列。
 
 ## 单文件 & 多文件模式
 
@@ -67,8 +72,11 @@ python -m hnuhound --sources /path/to/web_src --languages js,php --top-k 200 --o
 # 仅扫描 Java/Android 并按业务包前缀收敛
 python -m hnuhound --sources /path/to/java_src --languages java --include-packages com.example.app --out-dir ./preprocess_out
 
-# 仅扫描 C/C++
-python -m hnuhound --sources /path/to/cpp_src --languages cpp --out-dir ./preprocess_out
+# 仅扫描 C/C++，同时提取 PrimeVul 风格洁净配对数据集并运行时间切分 Pairwise LTR
+python -m hnuhound --sources /path/to/cpp_src --languages cpp --build-paired-dataset --out-dir ./preprocess_out
+
+# 基于审查反馈进行误报簇压制与全仓同源变体挖掘（feedback.json 格式：{"tp": [...], "fp": [...]}）
+python -m hnuhound --sources /path/to/cpp_src --languages cpp --feedback ./feedback.json --out-dir ./preprocess_out
 ```
 
 也可本地可编辑安装后直接使用 `hnuhound` 命令：
@@ -84,7 +92,10 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 - `summary.json`：扫描统计、经验贝叶斯先验、$K_3$ 分布、IRIS 挖掘私有校验词表、Forman-Ricci/$H_1$ 几何拓扑摘要、三阶张量 CP-ALS 异常单元、文件级风险排名与 Stackelberg 均衡预算分配。
 - `nodes.json`：经 Stackelberg→CELF 闭环次模优选后的节点列表，每个节点均含严格 `[0, 100]` 后验风险分、`llr_breakdown`、`causal_analysis`、`logic_verdict`、`shapley_attribution`、`geometry` 与带 1-hop 反向数据依赖的压缩代码切片。
 - `chains.json`：Top-30 高危节点的自底向上调用链上下文包（含 1-hop 上游调用者、下游高危被调者、耦合伴侣文件与几何信息），便于直接喂给人工或下游大模型深审。
-- `report.md`：包含分片博弈配额表、文件级风险表与 Top 节点可解释归因表的 Markdown 汇总报告。
+- `clusters.json`：基于代码结构骨架 3-gram Shingle 去重后的根因聚类列表（含簇大小、最高分代表节点与成员相似度），显著压缩重复 Stub/Proxy 噪音。
+- `paired_dataset.jsonl`（启用 `--build-paired-dataset` 时生成）：PrimeVul 风格按时间排序、已去重的洁净 `(Pre-Fix, Post-Fix)` 反事实配对样本集。
+- `learned_priors.json`（启用 `--mine-git-features` 时生成）：反事实 Git 修复特征挖掘结果与经验 LLR 先验表。
+- `report.md`：包含分片博弈配额表、根因聚类表、Pairwise LTR 评估摘要、文件级风险表与 Top 节点可解释归因表的 Markdown 汇总报告。
 
 ## 运行测试
 

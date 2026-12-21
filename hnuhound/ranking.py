@@ -22,6 +22,12 @@ from .cs_security import (
     compute_mccabe_complexity,
     enrich_interprocedural_callgraph,
 )
+from .data_pipeline import (
+    apply_feedback_rerank,
+    build_paired_fix_dataset,
+    cluster_root_causes,
+    train_pairwise_ltr,
+)
 from .feature_miner import mine_git_fix_features
 from .geometry_tensor import (
     build_call_chain_bundles,
@@ -357,6 +363,8 @@ def rank_and_enrich_nodes(
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
     mine_git_features: bool = False,
+    feedback: dict[str, list[str]] | None = None,
+    build_paired_dataset: bool = False,
     base_rate_intercept: float = -1.65,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
@@ -617,6 +625,27 @@ def rank_and_enrich_nodes(
         n.priority_score = score_100
         n.context["llr_breakdown"] = llrs
 
+    # 3b. Data Pipeline: Structural Shingle Root-Cause Clustering & Interactive Feedback Re-Ranker
+    root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
+    feedback_meta: dict[str, Any] = {"enabled": False}
+    if feedback:
+        nodes, feedback_meta = apply_feedback_rerank(
+            nodes, feedback, base_rate_intercept=base_rate_intercept
+        )
+        root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
+
+    # 3c. Optional PrimeVul-style Clean Paired Dataset Builder + Chronological Pairwise LTR
+    paired_samples_dicts: list[dict[str, Any]] = []
+    paired_dataset_meta: dict[str, Any] = {"enabled": False}
+    pairwise_ltr_meta: dict[str, Any] = {"enabled": False}
+    if build_paired_dataset:
+        paired_samples, paired_dataset_meta = build_paired_fix_dataset(source_root)
+        paired_samples_dicts = [p.to_dict() for p in paired_samples]
+        if paired_samples:
+            pairwise_ltr_meta = train_pairwise_ltr(paired_samples)
+        else:
+            pairwise_ltr_meta = {"enabled": False, "reason": paired_dataset_meta.get("reason", "no_pairs")}
+
     # 4. Measure Theory (Radon-Nikodym & File-Level Ranking) + Game Theory (Strong Stackelberg Equilibrium)
     shard_risk_mass: dict[str, float] = {sid: 0.0 for sid in shards}
     shard_code_mass: dict[str, float] = {sid: float(max(1, len(sh.files))) for sid, sh in shards.items()}
@@ -700,6 +729,10 @@ def rank_and_enrich_nodes(
         },
         "tensor_cp_als": tensor_meta,
         "git_counterfactual_mining": git_feature_mining,
+        "root_cause_clustering": cluster_meta,
+        "feedback_rerank": feedback_meta,
+        "paired_dataset": paired_dataset_meta,
+        "pairwise_ltr": pairwise_ltr_meta,
         "base_rate_intercept": base_rate_intercept,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
         "call_graph": cg_stats,
@@ -709,5 +742,7 @@ def rank_and_enrich_nodes(
         "stackelberg_total_budget": round(stackelberg_budget, 3),
         "top_files": [fr.to_dict() for fr in file_rankings],
         "call_chain_bundles": call_chain_bundles,
+        "root_cause_clusters": root_cause_clusters,
+        "paired_samples": paired_samples_dicts,
     }
     return ordered, shards, theory_meta
