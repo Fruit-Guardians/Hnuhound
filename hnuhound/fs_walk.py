@@ -1,7 +1,7 @@
-"""Fast, directory-pruned file walker for Java/Kotlin and C/C++ repositories.
+"""Fast, directory-pruned file walker for Java/Kotlin, C/C++, JS/TS, and PHP repositories.
 
-Extracted from ArkHound's `fs_walk.py` and extended with Java package filtering
-and multi-language source indexing.
+Extracted from ArkHound's `fs_walk.py` and extended with multi-language indexing,
+third-party SDK/vendor pruning, and minified bundle filtering.
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ C_SRC_EXTS: frozenset[str] = frozenset({".c"})
 CPP_SRC_EXTS: frozenset[str] = frozenset({".cc", ".cpp", ".cxx"})
 HEADER_EXTS: frozenset[str] = frozenset({".h", ".hpp", ".hh", ".hxx"})
 ALL_C_CPP_EXTS: frozenset[str] = C_SRC_EXTS | CPP_SRC_EXTS | HEADER_EXTS
+JS_TS_EXTS: frozenset[str] = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".ets"})
+PHP_EXTS: frozenset[str] = frozenset({".php", ".phtml", ".inc"})
 
 ALWAYS_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -29,9 +31,15 @@ ALWAYS_SKIP_DIRS: frozenset[str] = frozenset(
         ".venv",
         "venv",
         "node_modules",
+        "bower_components",
+        "vendor",
+        "dist",
         "build",
         "out",
         "target",
+        ".next",
+        ".nuxt",
+        "coverage",
         "cmake-build-debug",
         "cmake-build-release",
     }
@@ -41,6 +49,9 @@ TEST_SKIP_DIRS: frozenset[str] = frozenset(
     {
         "test",
         "tests",
+        "__tests__",
+        "spec",
+        "specs",
         "androidtest",
         "unittest",
         "unittests",
@@ -134,9 +145,45 @@ def _could_lead_to_included_prefix(rel_dir: str, include_prefixes: tuple[str, ..
     return False
 
 
+def parse_language_selection(languages: str) -> set[str]:
+    """Parse `all`, `auto`, or comma-separated tokens into canonical `{java, cpp, js, php}`."""
+    raw = (languages or "all").lower().strip()
+    if raw in {"", "all", "auto"}:
+        return {"java", "cpp", "js", "php"}
+    selected: set[str] = set()
+    aliases = {
+        "java": "java",
+        "kt": "java",
+        "kotlin": "java",
+        "android": "java",
+        "c": "cpp",
+        "cpp": "cpp",
+        "c++": "cpp",
+        "cxx": "cpp",
+        "js": "js",
+        "ts": "js",
+        "javascript": "js",
+        "typescript": "js",
+        "ets": "js",
+        "php": "php",
+    }
+    for part in raw.split(","):
+        tok = part.strip()
+        if tok in {"all", "auto"}:
+            return {"java", "cpp", "js", "php"}
+        if tok in aliases:
+            selected.add(aliases[tok])
+    return selected or {"java", "cpp", "js", "php"}
+
+
+def _is_minified_js(filename: str) -> bool:
+    low = filename.lower()
+    return low.endswith((".min.js", ".min.mjs", ".min.cjs", ".bundle.js", ".d.ts"))
+
+
 @dataclass(slots=True)
 class MultiLangRepoIndex:
-    """Categorized single-pass inventory of Java/Kotlin and C/C++ files."""
+    """Categorized single-pass inventory of Java/Kotlin, C/C++, JS/TS, and PHP files."""
 
     source_root: Path
     java_files: list[Path] = field(default_factory=list)
@@ -144,7 +191,10 @@ class MultiLangRepoIndex:
     c_files: list[Path] = field(default_factory=list)
     cpp_files: list[Path] = field(default_factory=list)
     header_files: list[Path] = field(default_factory=list)
+    js_ts_files: list[Path] = field(default_factory=list)
+    php_files: list[Path] = field(default_factory=list)
     skipped_third_party_dirs: int = 0
+    skipped_minified_files: int = 0
     manifest_path: Path | None = None
 
     @property
@@ -153,7 +203,13 @@ class MultiLangRepoIndex:
 
     @property
     def all_source_files(self) -> list[Path]:
-        return [*self.java_files, *self.kotlin_files, *self.all_c_cpp_files]
+        return [
+            *self.java_files,
+            *self.kotlin_files,
+            *self.all_c_cpp_files,
+            *self.js_ts_files,
+            *self.php_files,
+        ]
 
 
 def discover_manifest(source_root: Path, explicit_manifest: Path | None = None) -> Path | None:
@@ -176,20 +232,23 @@ def discover_manifest(source_root: Path, explicit_manifest: Path | None = None) 
 def index_sources(
     source_root: Path,
     *,
-    languages: str = "all",  # "all" | "java" | "cpp"
+    languages: str = "all",
     include_packages: list[str] | tuple[str, ...] | None = None,
     exclude_packages: list[str] | tuple[str, ...] | None = None,
     use_default_excludes: bool = True,
     include_tests: bool = False,
     include_headers: bool = True,
+    include_minified: bool = False,
     max_files: int | None = None,
     explicit_manifest: Path | None = None,
 ) -> MultiLangRepoIndex:
-    """Walk `source_root` with in-place directory pruning for Java/Kotlin and C/C++."""
+    """Walk `source_root` with in-place directory pruning for Java, C/C++, JS/TS, and PHP."""
     resolved_root = source_root.resolve()
-    lang_mode = languages.lower().strip()
-    want_java = lang_mode in {"all", "auto", "java"}
-    want_cpp = lang_mode in {"all", "auto", "cpp", "c", "c++"}
+    langs = parse_language_selection(languages)
+    want_java = "java" in langs
+    want_cpp = "cpp" in langs
+    want_js = "js" in langs
+    want_php = "php" in langs
 
     idx = MultiLangRepoIndex(
         source_root=resolved_root,
@@ -225,6 +284,8 @@ def index_sources(
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
             if d.lower() in skip_names:
+                if d.lower() in {"node_modules", "vendor", "bower_components"}:
+                    idx.skipped_third_party_dirs += 1
                 continue
             child_rel = f"{rel_dir}/{d}" if rel_dir else d
             if inc_prefixes and not _could_lead_to_included_prefix(child_rel, inc_prefixes):
@@ -259,6 +320,13 @@ def index_sources(
                 idx.cpp_files.append(fpath)
             elif want_cpp and include_headers and ext in HEADER_EXTS:
                 idx.header_files.append(fpath)
+            elif want_js and ext in JS_TS_EXTS:
+                if not include_minified and _is_minified_js(fname):
+                    idx.skipped_minified_files += 1
+                    continue
+                idx.js_ts_files.append(fpath)
+            elif want_php and ext in PHP_EXTS:
+                idx.php_files.append(fpath)
             else:
                 continue
 

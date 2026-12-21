@@ -8,13 +8,13 @@ from typing import Any
 
 @dataclass(slots=True)
 class SurfaceNode:
-    """Single preprocessed function/method node across Java or C/C++."""
+    """Single preprocessed function/method/script node across Java, C/C++, JS/TS, or PHP."""
 
     node_id: str
-    language: str  # "java" | "c" | "cpp"
+    language: str  # "java" | "c" | "cpp" | "js" | "ts" | "php"
     file_path: str  # Repo-relative POSIX path
-    module_name: str  # Java package name or C/C++ namespace/dir
-    class_name: str  # Java class name or C++ class/file stem
+    module_name: str  # Package / namespace / relative dir
+    class_name: str  # Class name or file stem
     method_name: str
     start_line: int
     end_line: int
@@ -30,8 +30,12 @@ class SurfaceNode:
 
     @property
     def symbol(self) -> str:
-        if self.language == "java":
+        if self.language in {"java", "js", "ts"}:
             return f"{self.class_name}.{self.method_name}" if self.class_name else self.method_name
+        if self.language == "php":
+            if self.class_name and self.method_name != "<top-level>":
+                return f"{self.class_name}::{self.method_name}"
+            return self.method_name
         if self.class_name and "::" not in self.method_name:
             return f"{self.class_name}::{self.method_name}"
         return self.method_name

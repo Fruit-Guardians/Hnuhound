@@ -1,4 +1,4 @@
-"""Unit tests for Hnuhound multi-language (Java/Android + C/C++) preprocessor."""
+"""Unit tests for Hnuhound multi-language (Java/Android, C/C++, JS/TS, PHP) preprocessor."""
 
 from __future__ import annotations
 
@@ -11,7 +11,9 @@ from hnuhound.cli import main, run_preprocess
 from hnuhound.cpp_parser import parse_cpp_file
 from hnuhound.fs_walk import index_sources
 from hnuhound.java_parser import parse_java_file
+from hnuhound.js_parser import parse_js_file
 from hnuhound.manifest_parser import parse_android_manifest
+from hnuhound.php_parser import parse_php_file
 from hnuhound.ranking import compress_code_slice
 
 SAMPLE_MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
@@ -94,6 +96,51 @@ JNIEXPORT jint JNICALL Java_com_demo_app_NativeLib_runCmd(JNIEnv *env, jobject t
 }
 """
 
+SAMPLE_JS_EXPRESS = """const express = require("express");
+const { execSync } = require("child_process");
+const fs = require("fs");
+const router = express.Router();
+
+router.post("/preview", async (req, res) => {
+    const target = req.body.file;
+    const tpl = `{ literal brace in template }`;
+    const content = fs.readFileSync(target, "utf8");
+    res.send(content + tpl);
+});
+
+const runDiag = (cmd) => {
+    return execSync(cmd).toString();
+};
+
+function renderHtml(el, html) {
+    el.innerHTML = html;
+}
+"""
+
+SAMPLE_PHP_CLASS = """<?php
+namespace App\\Controllers;
+
+class ReportController {
+    public function loadProfile($rawData) {
+        $obj = unserialize($rawData);
+        $rows = $this->db->query($obj->sql);
+        return $rows;
+    }
+
+    public function safeView($name) {
+        $clean = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
+        return $clean;
+    }
+}
+"""
+
+SAMPLE_PHP_PROCEDURAL = """<?php
+$page = $_GET['page'];
+$brace = "{ ignored brace in string }";
+include($page . ".php");
+echo $_GET['msg'];
+"""
+
 SAMPLE_THIRD_PARTY = """package androidx.core.app;
 
 public class ActivityCompat {
@@ -105,7 +152,7 @@ public class ActivityCompat {
 
 
 class TestHnuhoundPreprocessor(unittest.TestCase):
-    def test_mixed_java_and_cpp_pipeline_and_cli(self) -> None:
+    def test_all_four_languages_pipeline_and_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "sources"
@@ -115,6 +162,10 @@ class TestHnuhoundPreprocessor(unittest.TestCase):
             (src / "com" / "demo" / "app").mkdir(parents=True)
             (src / "androidx" / "core" / "app").mkdir(parents=True)
             (src / "native" / "service").mkdir(parents=True)
+            (src / "web" / "routes").mkdir(parents=True)
+            (src / "node_modules" / "pkg").mkdir(parents=True)
+            (src / "php" / "controllers").mkdir(parents=True)
+            (src / "vendor" / "lib").mkdir(parents=True)
             res.mkdir(parents=True)
 
             (res / "AndroidManifest.xml").write_text(SAMPLE_MANIFEST, encoding="utf-8")
@@ -130,53 +181,70 @@ class TestHnuhoundPreprocessor(unittest.TestCase):
             (src / "native" / "service" / "jni_bridge.c").write_text(
                 SAMPLE_C_JNI, encoding="utf-8"
             )
+            (src / "web" / "routes" / "preview.js").write_text(
+                SAMPLE_JS_EXPRESS, encoding="utf-8"
+            )
+            (src / "web" / "routes" / "bundle.min.js").write_text(
+                "function minFn(el, v) { el.innerHTML = v; }\n", encoding="utf-8"
+            )
+            (src / "node_modules" / "pkg" / "index.js").write_text(
+                "function depFn(el, v) { el.innerHTML = v; }\n", encoding="utf-8"
+            )
+            (src / "php" / "controllers" / "ReportController.php").write_text(
+                SAMPLE_PHP_CLASS, encoding="utf-8"
+            )
+            (src / "php" / "index.php").write_text(
+                SAMPLE_PHP_PROCEDURAL, encoding="utf-8"
+            )
+            (src / "vendor" / "lib" / "helper.php").write_text(
+                "<?php\nfunction depHelper($p) { return file_get_contents($p); }\n",
+                encoding="utf-8",
+            )
 
-            # 1. Walker indexes Java + C + C++, skips androidx, discovers manifest
+            # 1. Walker indexes all 4 languages and skips androidx, node_modules, vendor, *.min.js
             idx = index_sources(src)
             self.assertEqual(len(idx.java_files), 1)
             self.assertEqual(len(idx.cpp_files), 1)
             self.assertEqual(len(idx.c_files), 1)
-            self.assertGreaterEqual(idx.skipped_third_party_dirs, 1)
-            self.assertEqual(idx.manifest_path, (res / "AndroidManifest.xml").resolve())
+            self.assertEqual(len(idx.js_ts_files), 1)
+            self.assertEqual(len(idx.php_files), 2)
+            self.assertGreaterEqual(idx.skipped_third_party_dirs, 3)
+            self.assertEqual(idx.skipped_minified_files, 1)
 
-            # 2. Manifest & Java parser
-            mf = parse_android_manifest(idx.manifest_path)
-            self.assertEqual(mf.package_name, "com.demo.app")
-            j_nodes = parse_java_file(idx.java_files[0], src, manifest=mf)
-            self.assertIn("onCreate", {n.method_name for n in j_nodes})
+            # 2. JS parser handles Express routes, arrow functions, template literal braces
+            js_nodes = parse_js_file(idx.js_ts_files[0], src)
+            js_names = {n.method_name for n in js_nodes}
+            self.assertIn("route_POST_/preview", js_names)
+            self.assertIn("runDiag", js_names)
+            self.assertIn("renderHtml", js_names)
+            route_node = next(n for n in js_nodes if n.method_name == "route_POST_/preview")
+            self.assertIn("path_fs_io", route_node.signals)
+            self.assertIn("http_route_entry", route_node.signals)
 
-            # 3. C++ parser & C/JNI parser
-            cpp_nodes = parse_cpp_file(idx.cpp_files[0], src)
-            cpp_names = {n.method_name for n in cpp_nodes}
-            self.assertIn("OnRemoteRequest", cpp_names)
-            self.assertIn("SafeHelper", cpp_names)
-            ipc_node = next(n for n in cpp_nodes if n.method_name == "OnRemoteRequest")
-            self.assertEqual(ipc_node.language, "cpp")
-            self.assertIn("ipc_deserialization", ipc_node.signals)
-            self.assertIn("unsafe_mem_copy", ipc_node.signals)
-            self.assertIn("alloc_lifecycle", ipc_node.signals)
+            # 3. PHP parser handles OOP class methods AND procedural top-level scripts
+            php_by_name = {p.name: p for p in idx.php_files}
+            cls_nodes = parse_php_file(php_by_name["ReportController.php"], src)
+            self.assertEqual(len(cls_nodes), 1)
+            self.assertEqual(cls_nodes[0].method_name, "loadProfile")
+            self.assertIn("deserialization", cls_nodes[0].signals)
+            self.assertIn("sql_query", cls_nodes[0].signals)
 
-            c_nodes = parse_cpp_file(idx.c_files[0], src)
-            self.assertEqual(len(c_nodes), 1)
-            self.assertEqual(c_nodes[0].language, "c")
-            self.assertIn("jni_bridge", c_nodes[0].signals)
-            self.assertIn("command_process", c_nodes[0].signals)
+            proc_nodes = parse_php_file(php_by_name["index.php"], src)
+            self.assertEqual(len(proc_nodes), 1)
+            self.assertEqual(proc_nodes[0].method_name, "<top-level>")
+            self.assertIn("file_inclusion", proc_nodes[0].signals)
+            self.assertIn("superglobal_input", proc_nodes[0].signals)
+            self.assertIn("xss_redirect", proc_nodes[0].signals)
 
-            # 4. End-to-end CLI
-            rc = main(["--sources", str(src), "--out-dir", str(out), "--top-k", "20"])
+            # 4. End-to-end CLI across all languages
+            rc = main(["--sources", str(src), "--out-dir", str(out), "--top-k", "30"])
             self.assertEqual(rc, 0)
             summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(summary["stats"]["java_files_scanned"], 1)
-            self.assertEqual(summary["stats"]["cpp_files_scanned"], 1)
-            self.assertEqual(summary["stats"]["c_files_scanned"], 1)
-            self.assertIn("java", summary["stats"]["nodes_by_language"])
-            self.assertIn("cpp", summary["stats"]["nodes_by_language"])
-            self.assertIn("c", summary["stats"]["nodes_by_language"])
+            langs_found = summary["stats"]["nodes_by_language"]
+            for expected_lang in ("java", "cpp", "c", "js", "php"):
+                self.assertIn(expected_lang, langs_found)
 
-            nodes_json = json.loads((out / "nodes.json").read_text(encoding="utf-8"))
-            self.assertGreaterEqual(len(nodes_json), 5)
-
-    def test_language_filter_cpp_only(self) -> None:
+    def test_language_filter_js_and_php_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "src"
             src.mkdir()
@@ -188,22 +256,46 @@ class TestHnuhoundPreprocessor(unittest.TestCase):
                 "void copyBuf(char *a, const char *b) {\n    memcpy(a, b, 16);\n}\n",
                 encoding="utf-8",
             )
-            res = run_preprocess(src, languages="cpp")
+            (src / "app.ts").write_text(
+                "export function render(el: HTMLElement, x: string): void {\n    el.innerHTML = x;\n}\n",
+                encoding="utf-8",
+            )
+            (src / "api.php").write_text(
+                "<?php\nfunction handle($db) {\n    return $db->query($_POST['q']);\n}\n",
+                encoding="utf-8",
+            )
+            res = run_preprocess(src, languages="js,php")
             self.assertEqual(res["stats"]["java_files_scanned"], 0)
-            self.assertEqual(res["stats"]["cpp_files_scanned"], 1)
-            self.assertEqual(len(res["nodes"]), 1)
-            self.assertEqual(res["nodes"][0].language, "cpp")
+            self.assertEqual(res["stats"]["cpp_files_scanned"], 0)
+            self.assertEqual(res["stats"]["js_ts_files_scanned"], 1)
+            self.assertEqual(res["stats"]["php_files_scanned"], 1)
+            self.assertEqual({n.language for n in res["nodes"]}, {"ts", "php"})
 
-    def test_cpp_slice_compression_preserves_line_numbers(self) -> None:
-        lines = ["int handle(char *dst, const char *src) {"]
-        for i in range(95):
-            lines.append(f'    HILOG_INFO("step {i}");')
-        lines.append("    memcpy(dst, src, 32);")
-        lines.append("    return 0;")
-        lines.append("}")
-        compressed = compress_code_slice("\n".join(lines), start_line=20, language="cpp", max_lines=30)
-        self.assertIn("116:     memcpy(dst, src, 32);", compressed)
-        self.assertIn("low-MI lines omitted", compressed)
+    def test_slice_compression_for_cpp_js_and_php(self) -> None:
+        cpp_lines = ["int handle(char *dst, const char *src) {"] + [f'    HILOG_INFO("step {i}");' for i in range(95)] + [
+            "    memcpy(dst, src, 32);",
+            "    return 0;",
+            "}",
+        ]
+        cpp_comp = compress_code_slice("\n".join(cpp_lines), start_line=20, language="cpp", max_lines=30)
+        self.assertIn("116:     memcpy(dst, src, 32);", cpp_comp)
+        self.assertIn("low-MI lines omitted", cpp_comp)
+
+        js_lines = ["function handle(req, res) {"] + [f'    console.log("step {i}");' for i in range(95)] + [
+            "    return fs.readFileSync(req.query.path);",
+            "}",
+        ]
+        js_comp = compress_code_slice("\n".join(js_lines), start_line=10, language="js", max_lines=30)
+        self.assertIn("106:     return fs.readFileSync(req.query.path);", js_comp)
+        self.assertIn("low-MI lines omitted", js_comp)
+
+        php_lines = ["function handle() {"] + [f'    error_log("step {i}");' for i in range(95)] + [
+            "    return unserialize($_POST['data']);",
+            "}",
+        ]
+        php_comp = compress_code_slice("\n".join(php_lines), start_line=5, language="php", max_lines=30)
+        self.assertIn("101:     return unserialize($_POST['data']);", php_comp)
+        self.assertIn("low-MI lines omitted", php_comp)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,314 @@
+"""Deterministic PHP function/method & procedural script chunker and static tagger.
+
+Handles OOP PHP classes/methods as well as procedural top-level PHP endpoints
+(which are very common in legacy web apps and entry scripts).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+
+from .java_parser import offset_to_line
+from .models import SurfaceNode
+
+PHP_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w\\]*)\s*[;{]", re.MULTILINE)
+PHP_CLASS_RE = re.compile(r"\b(?:class|trait|interface)\s+([A-Za-z_]\w*)\b")
+
+PHP_FUNC_RE = re.compile(
+    r"^[ \t]*(?:(?:public|protected|private|static|final|abstract)\s+)*"
+    r"function\s+&?\s*([A-Za-z_]\w*)\s*"
+    r"\(([^;{}]{0,600})\)\s*(?::\s*\??[A-Za-z_\\|]+)?\s*\{",
+    re.MULTILINE,
+)
+
+PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
+    (
+        "command_exec",
+        25.0,
+        re.compile(
+            r"\b(?:system|exec|shell_exec|passthru|proc_open|popen|pcntl_exec)\s*\("
+        ),
+    ),
+    (
+        "code_eval",
+        25.0,
+        re.compile(
+            r"\b(?:eval|assert|create_function|call_user_func|call_user_func_array)\s*\(|"
+            r"\bpreg_replace\s*\([^;\n]{1,120}/[a-z]*e[a-z]*['\"]"
+        ),
+    ),
+    (
+        "deserialization",
+        24.0,
+        re.compile(r"\b(?:unserialize\s*\(|__wakeup\s*\(|__destruct\s*\()|phar://"),
+    ),
+    (
+        "file_inclusion",
+        22.0,
+        re.compile(
+            r"\b(?:include|include_once|require|require_once)\s*(?:\(\s*)?[^;\n]*\$"
+        ),
+    ),
+    (
+        "path_file_upload",
+        19.0,
+        re.compile(
+            r"\b(?:file_get_contents|file_put_contents|fopen|readfile|unlink|"
+            r"move_uploaded_file|copy|rename|ZipArchive)\s*\(|\$_FILES\b"
+        ),
+    ),
+    (
+        "sql_query",
+        20.0,
+        re.compile(
+            r"\b(?:mysqli?_query|pg_query|sqlite_query|DB::(?:select|raw|statement))\s*\(|"
+            r"->\s*(?:query|exec)\s*\("
+        ),
+    ),
+    (
+        "ssrf_xxe_network",
+        18.0,
+        re.compile(
+            r"\b(?:curl_exec|curl_setopt|fsockopen|get_headers|"
+            r"simplexml_load_string|simplexml_load_file|DOMDocument)\b|LIBXML_NOENT"
+        ),
+    ),
+    (
+        "xss_redirect",
+        16.0,
+        re.compile(
+            r"\b(?:echo|print)\s+[^;\n]*\$_(?:GET|POST|REQUEST|COOKIE|SERVER)\b|"
+            r"\bheader\s*\(\s*['\"]Location:"
+        ),
+    ),
+    (
+        "superglobal_input",
+        12.0,
+        re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|php://input"),
+    ),
+    (
+        "crypto_auth_config",
+        16.0,
+        re.compile(
+            r"\b(?:extract|parse_str)\s*\(|"
+            r"CURLOPT_SSL_VERIFYPEER\s*,\s*(?:false|0)\b|"
+            r"\b(?:md5|sha1)\s*\("
+        ),
+    ),
+)
+
+PHP_GUARD_CHECK_RE = re.compile(
+    r"\b(?:htmlspecialchars|htmlentities|intval|floatval|basename|realpath|"
+    r"filter_var|filter_input|prepare\s*\(|bindParam|bindValue|bind_param|"
+    r"in_array\s*\(|hash_equals\s*\(|escapeshellarg|escapeshellcmd|"
+    r"allowed_classes|csrf|checkPermission|isAdmin|isAuthenticated|authorize)\b",
+    re.IGNORECASE,
+)
+
+
+def find_matching_brace_php(text: str, open_idx: int) -> int:
+    """Find closing `}` matching `text[open_idx] == '{'`, skipping PHP strings and comments."""
+    n = len(text)
+    depth = 0
+    i = open_idx
+    in_line_comment = False
+    in_block_comment = False
+    in_single = False
+    in_double = False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+            continue
+        if in_single:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if (ch == "/" and nxt == "/") or ch == "#":
+            in_line_comment = True
+            i += 2 if ch == "/" else 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+
+    return -1
+
+
+def _score_php_body(body: str) -> tuple[list[str], float]:
+    signals: list[str] = []
+    score = 0.0
+    for sig_name, weight, pat in PHP_SIGNAL_RULES:
+        if pat.search(body):
+            signals.append(sig_name)
+            score += weight
+    return signals, score
+
+
+def _mask_covered_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Replace function spans with blank lines so top-level procedural code can be scanned cleanly."""
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for idx in range(max(0, start), min(len(chars), end)):
+            if chars[idx] != "\n":
+                chars[idx] = " "
+    return "".join(chars)
+
+
+def parse_php_file(
+    file_path: Path,
+    source_root: Path,
+    *,
+    min_func_lines: int = 1,
+    max_file_bytes: int = 512_000,
+) -> list[SurfaceNode]:
+    """Parse a single PHP file into function/method nodes plus procedural top-level node if needed."""
+    try:
+        size = file_path.stat().st_size
+        if size == 0 or size > max_file_bytes:
+            return []
+        text = file_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    try:
+        rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
+    except ValueError:
+        rel_path = file_path.as_posix()
+
+    ns_m = PHP_NAMESPACE_RE.search(text)
+    module_name = ns_m.group(1).replace("\\", "/") if ns_m else str(Path(rel_path).parent).replace("\\", "/")
+    if module_name == ".":
+        module_name = ""
+    cls_m = PHP_CLASS_RE.search(text)
+    class_name = cls_m.group(1) if cls_m else file_path.stem
+
+    nodes: list[SurfaceNode] = []
+    seen_spans: set[tuple[int, int]] = set()
+    func_byte_spans: list[tuple[int, int]] = []
+
+    for m in PHP_FUNC_RE.finditer(text):
+        func_name = m.group(1)
+        open_brace = m.end() - 1
+        close_brace = find_matching_brace_php(text, open_brace)
+        if close_brace == -1:
+            continue
+
+        start_line = offset_to_line(text, m.start())
+        end_line = offset_to_line(text, close_brace)
+        line_count = end_line - start_line + 1
+        if line_count < min_func_lines:
+            continue
+
+        span = (start_line, end_line)
+        if span in seen_spans:
+            continue
+        seen_spans.add(span)
+        func_byte_spans.append((m.start(), close_brace + 1))
+
+        body = text[m.start() : close_brace + 1]
+        signals, base_score = _score_php_body(body)
+        if not signals:
+            continue
+
+        has_guard = bool(PHP_GUARD_CHECK_RE.search(body))
+        combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
+        priority = round(base_score + combo_bonus, 2)
+
+        raw_id = f"php:{rel_path}:{start_line}:{func_name}"
+        node_id = hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:12]
+
+        nodes.append(
+            SurfaceNode(
+                node_id=node_id,
+                language="php",
+                file_path=rel_path,
+                module_name=module_name,
+                class_name=class_name,
+                method_name=func_name,
+                start_line=start_line,
+                end_line=end_line,
+                line_count=line_count,
+                signals=signals,
+                has_guard_check=has_guard,
+                priority_score=priority,
+                context={"magic_method": func_name.startswith("__")},
+                snippet=body,
+            )
+        )
+
+    # Scan procedural top-level PHP code outside any function/method definition
+    top_level_masked = _mask_covered_spans(text, func_byte_spans)
+    top_signals, top_score = _score_php_body(top_level_masked)
+    if top_signals:
+        total_lines = text.count("\n") + 1
+        has_guard = bool(PHP_GUARD_CHECK_RE.search(top_level_masked))
+        combo_bonus = min(15.0, max(0, len(top_signals) - 1) * 5.0)
+        priority = round(top_score + combo_bonus, 2)
+        node_id = hashlib.sha1(f"php:{rel_path}:1:<top-level>".encode("utf-8")).hexdigest()[:12]
+        nodes.append(
+            SurfaceNode(
+                node_id=node_id,
+                language="php",
+                file_path=rel_path,
+                module_name=module_name,
+                class_name=file_path.stem,
+                method_name="<top-level>",
+                start_line=1,
+                end_line=total_lines,
+                line_count=total_lines,
+                signals=top_signals,
+                has_guard_check=has_guard,
+                priority_score=priority,
+                context={"top_level_script": True},
+                snippet=text,
+            )
+        )
+
+    return nodes

@@ -1,7 +1,7 @@
 """Information-theoretic ranking, multi-language sharding, and IB slice compression.
 
 Extracted and generalized from ArkHound's `info_theory.py` and `repo_sharding.py`
-for zero-dependency Java/Kotlin and C/C++ preprocessing.
+for zero-dependency Java/Kotlin, C/C++, JS/TS, and PHP preprocessing.
 """
 
 from __future__ import annotations
@@ -24,11 +24,14 @@ BUILD_MARKERS: frozenset[str] = frozenset(
         "build.gradle",
         "build.gradle.kts",
         "pom.xml",
+        "package.json",
+        "tsconfig.json",
+        "composer.json",
     }
 )
 
 GENERIC_CONTAINER_DIRS: frozenset[str] = frozenset(
-    {"src", "source", "sources", "include", "inc", "impl", "internal", "main", "java", "cpp"}
+    {"src", "source", "sources", "include", "inc", "impl", "internal", "main", "java", "cpp", "app", "lib"}
 )
 
 _HIGH_MI_JAVA_RE = re.compile(
@@ -53,10 +56,31 @@ _HIGH_MI_CPP_RE = re.compile(
     r"|->|\[\s*[^\]]+\s*\]"
 )
 
+_HIGH_MI_JS_RE = re.compile(
+    r"\b(?:if|else|for|while|switch|case|return|throw|catch|try|await|"
+    r"eval|Function|child_process|exec|execSync|spawn|spawnSync|"
+    r"innerHTML|outerHTML|dangerouslySetInnerHTML|document\.write|insertAdjacentHTML|"
+    r"fetch|axios|request|readFile|writeFile|sendFile|download|unlink|path\.join|path\.resolve|"
+    r"query|execute|__proto__|merge|JSON\.parse|yaml\.load|jwt\.decode|jwt\.verify|"
+    r"postMessage|addEventListener|loadUrl|runJavaScript|req\.query|req\.body|req\.params|event\.origin)\b"
+)
+
+_HIGH_MI_PHP_RE = re.compile(
+    r"\b(?:if|else|elseif|for|foreach|while|switch|case|return|throw|catch|try|"
+    r"system|exec|shell_exec|passthru|proc_open|popen|eval|assert|call_user_func|"
+    r"unserialize|__wakeup|__destruct|include|include_once|require|require_once|"
+    r"file_get_contents|file_put_contents|fopen|readfile|unlink|move_uploaded_file|"
+    r"mysqli_query|mysql_query|query|prepare|curl_exec|curl_setopt|simplexml_load_string|"
+    r"echo|print|header|extract|parse_str|htmlspecialchars|realpath|basename|filter_var)\b"
+    r"|\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b"
+)
+
 _LOW_MI_LOG_RE = re.compile(
-    r"^\s*(?://.*|/\*.*|\*.*|\*/\s*|"
+    r"^\s*(?://.*|#.*|/\*.*|\*.*|\*/\s*|"
     r"(?:Log|Timber|Logger|Slog|XLog|HiLog)\.[a-zA-Z]+\s*\(.*|"
     r"System\.(?:out|err)\.print(?:ln)?\s*\(.*|"
+    r"console\.(?:log|debug|info|warn|trace)\s*\(.*|"
+    r"error_log\s*\(.*|"
     r"(?:HILOG|ZLOG|ALOG[DIEFW]|DLOG[DIEFW]|SLOG[DIEFW]|LOG_[DIEFW]|PRINT_LOG|HITRACE|BYTRACE)[A-Za-z0-9_]*\s*\(.*)$"
 )
 
@@ -117,7 +141,6 @@ def partition_repo_shards(
                     is_bld = True
                     break
             if not sid:
-                # Java packages naturally anchor around depth 3 (`com/example/feature`), C/C++ around depth 2-3
                 anchor_depth = 3 if rel.endswith((".java", ".kt")) else 2
                 anchor = list(dir_parts[: min(anchor_depth, len(dir_parts))])
                 while len(anchor) > 1 and anchor[-1].lower() in GENERIC_CONTAINER_DIRS:
@@ -214,6 +237,16 @@ def compute_guard_inconsistency_surprisal(
     return bonus, round(bits, 3)
 
 
+def _high_mi_pattern_for_language(language: str) -> re.Pattern[str]:
+    if language == "java":
+        return _HIGH_MI_JAVA_RE
+    if language in {"js", "ts"}:
+        return _HIGH_MI_JS_RE
+    if language == "php":
+        return _HIGH_MI_PHP_RE
+    return _HIGH_MI_CPP_RE
+
+
 def compress_code_slice(
     code: str,
     start_line: int,
@@ -221,12 +254,12 @@ def compress_code_slice(
     language: str = "java",
     max_lines: int = 80,
 ) -> str:
-    """Compress a long Java or C/C++ function slice while preserving exact 1-based line numbers."""
+    """Compress a long Java, C/C++, JS/TS, or PHP function slice while preserving exact 1-based line numbers."""
     raw_lines = code.splitlines()
     if len(raw_lines) <= max_lines:
         return "\n".join(f"{start_line + i:>5}: {line}" for i, line in enumerate(raw_lines))
 
-    high_mi_re = _HIGH_MI_JAVA_RE if language == "java" else _HIGH_MI_CPP_RE
+    high_mi_re = _high_mi_pattern_for_language(language)
     keep = [False] * len(raw_lines)
     for i in range(min(8, len(raw_lines))):
         keep[i] = True
