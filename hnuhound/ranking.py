@@ -369,23 +369,42 @@ def compress_code_slice(
     return "\n".join(out)
 
 
-def _is_exposed_entry(node: SurfaceNode) -> bool:
+_PLUGIN_ENTRY_CLASS_RE = re.compile(
+    r"(?:WebFragment|WebViewFragment|RootFragment|PluginEntry|PluginProvider|PluginRootActivity|JSBridge|JsBridge)",
+    re.IGNORECASE,
+)
+
+
+def _is_exposed_entry(node: SurfaceNode, *, plugin_mode: bool = False) -> bool:
     ctx = node.context or {}
-    if ctx.get("is_client_proxy"):
+    if (
+        ctx.get("is_client_proxy")
+        or ctx.get("debug_only_gate")
+        or ctx.get("generated_aidl_stub")
+        or ctx.get("local_broadcast_only")
+        or ctx.get("manifest_explicitly_unexported")
+    ):
         return False
     if ctx.get("exported") or ctx.get("route") or ctx.get("top_level_script"):
         return True
-    return bool(
-        set(node.signals)
-        & {
-            "http_route_entry",
-            "superglobal_input",
-            "exported_entry_lifecycle",
-            "ipc_deserialization",
-            "binder_ipc",
-            "jni_bridge",
-        }
-    )
+    sig_set = set(node.signals)
+    if sig_set & {
+        "http_route_entry",
+        "superglobal_input",
+        "exported_entry_lifecycle",
+        "ipc_deserialization",
+        "binder_ipc",
+        "jni_bridge",
+    }:
+        return True
+    if plugin_mode and node.language == "java":
+        if "webview_js_bridge" in sig_set or "dynamic_ipc_receiver" in sig_set:
+            return True
+        if _PLUGIN_ENTRY_CLASS_RE.search(node.class_name or "") and (
+            sig_set & {"webview_config", "intent_deeplink_input", "intent_redirection", "path_file_zip"}
+        ):
+            return True
+    return False
 
 
 def _deduplicate_vendored_nodes(nodes: list[SurfaceNode]) -> tuple[list[SurfaceNode], int]:
@@ -449,6 +468,8 @@ def rank_and_enrich_nodes(
     build_paired_dataset: bool = False,
     sort_by: str = "score",
     manifest_package: str = "",
+    plugin_mode: bool = False,
+    non_exported_classes: set[str] | None = None,
     base_rate_intercept: float = -1.65,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
@@ -488,9 +509,16 @@ def rank_and_enrich_nodes(
     entry_node_ids: set[str] = set()
     llr_by_node: dict[str, dict[str, float]] = {}
 
+    eff_non_exported: set[str] = set(non_exported_classes or ())
+    for n in nodes:
+        if n.context.get("debug_only_gate") or n.context.get("manifest_explicitly_unexported"):
+            if n.class_name:
+                eff_non_exported.add(n.class_name)
+                eff_non_exported.add(n.class_name.split("$", 1)[0])
+
     for n in nodes:
         raw_code = n.snippet
-        exposed = _is_exposed_entry(n)
+        exposed = _is_exposed_entry(n, plugin_mode=plugin_mode)
         if exposed:
             entry_node_ids.add(n.node_id)
         if coupled_files_map.get(n.shard_id):
@@ -576,23 +604,24 @@ def rank_and_enrich_nodes(
             local_llrs["iris_private_guard"] = -0.22
         if proxy_llr != 0.0:
             local_llrs["client_proxy"] = proxy_llr
-        # Business app-package affinity vs internal platform/SDK/framework layer attenuation
+        # Business app-package affinity vs internal platform/SDK/framework/MIUI stub layer attenuation
         if manifest_package and n.language == "java":
             mod_name = n.module_name or ""
+            mod_low = mod_name.lower()
             fp_low = "/" + n.file_path.lower() + "/"
             in_app_pkg = bool(
                 mod_name == manifest_package or mod_name.startswith(manifest_package + ".")
             )
             is_framework_layer = bool(
-                re.search(r"/(?:platform|sdk|framework|infra|common/base|thirdparty|third_party|libbase)/", fp_low)
-                or re.search(r"\.(?:platform|sdk|framework|infra)\b", mod_name.lower())
+                re.search(r"/(?:platform|sdk|framework|infra|common/base|thirdparty|third_party|libbase|miui|aidl)/", fp_low)
+                or re.search(r"(?:^|\.)(?:platform|sdk|framework|infra|miui|aidl)\b", mod_low)
             )
             if in_app_pkg and not is_framework_layer:
                 n.context["in_app_package"] = True
-                local_llrs["business_app_package"] = 0.42
+                local_llrs["business_app_package"] = 0.65
             elif is_framework_layer and not n.context.get("exported") and logic.status != "VIOLATED":
                 n.context["framework_sdk_layer"] = True
-                local_llrs["framework_sdk_layer"] = -0.45
+                local_llrs["framework_sdk_layer"] = -0.65
         llr_by_node[n.node_id] = local_llrs
 
         # Preliminary local posterior score (used as input to backward call-graph propagation)
@@ -822,6 +851,7 @@ def rank_and_enrich_nodes(
                 already_probed=cegar_probed_ids,
                 shared_validator_index=shared_validator_index,
                 symbol_table=symbol_table,
+                non_exported_classes=eff_non_exported,
             )
             cegar_probed_ids.update(c_meta.get("probed_ids") or [])
             cegar_total_obs += len(c_obs)

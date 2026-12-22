@@ -807,13 +807,58 @@ _EXPLICIT_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _ZIP_SLIP_ENTRY_RE = re.compile(r"\b(?:ZipInputStream|ZipEntry|getNextEntry\s*\()")
-_ZIP_SLIP_SINK_RE = re.compile(r"\b(?:new\s+File\s*\(|FileOutputStream\s*\(|Files\.copy\s*\()")
-_ZIP_SLIP_GUARD_RE = re.compile(r"\b(?:getCanonicalPath|toRealPath|normalize\s*\(\s*\)\s*\.startsWith)\b")
+_ZIP_SLIP_GETNAME_RE = re.compile(r"\b([A-Za-z_$]\w*)\s*\.\s*getName\s*\(\s*\)")
+_ZIP_SLIP_ASSIGN_RE = re.compile(r"\b([A-Za-z_$]\w*)\s*=\s*([^\n;]+)")
+_ZIP_SLIP_PATH_SINK_RE = re.compile(
+    r"(?:\bnew\s+File\s*\(([^)\n]{1,200})\)|\bPaths\.get\s*\(([^)\n]{1,200})\)|"
+    r"\bPath\.of\s*\(([^)\n]{1,200})\)|\.resolve\s*\(([^)\n]{1,160})\)|"
+    r"\bFileOutputStream\s*\(([^)\n]{1,180})\)|\bFiles\.copy\s*\(([^)\n]{1,220})\))"
+)
+_ZIP_SLIP_GUARD_RE = re.compile(
+    r"(?:\b(?:getCanonicalPath|toRealPath|normalize\s*\(\s*\)\s*\.startsWith)\b|"
+    r"""\.contains\s*\(\s*"\.\."\s*\))"""
+)
 _GRANT_URI_FLAG_RE = re.compile(r"\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b")
 _INTENT_REDIRECT_SRC_RE = re.compile(r"\b(?:getIntent|getParcelableExtra|Intent\.parseUri|setResult)\s*\(")
 _CALLER_VERIFY_RE = re.compile(r"\b(?:getCallingPackage|checkCallingPermission|enforceCallingPermission|verifySignature|checkSignature)\b")
 _XXE_FACTORY_RE = re.compile(r"\b(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\s*\.\s*newInstance\s*\(")
 _XXE_GUARD_RE = re.compile(r"(?:disallow-doctype-decl|ACCESS_EXTERNAL_DTD|FEATURE_SECURE_PROCESSING|SUPPORT_DTD)")
+_XXE_LITERAL_ROOT_WRAP_RE = re.compile(
+    r"""(?:"(?:<\?xml[^"]*\?>\s*)?<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>"\s*\+|"""
+    r"""\.append\s*\(\s*"<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>"\s*\)|"""
+    r"""String\.format\s*\(\s*"(?:<\?xml[^"]*\?>\s*)?<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>%s)"""
+)
+
+
+def _has_zip_slip_entry_name_flow(code: str) -> bool:
+    """True only when `ZipEntry.getName()` actually flows into a file-path/write sink without canonical guard."""
+    if not _ZIP_SLIP_ENTRY_RE.search(code) or _ZIP_SLIP_GUARD_RE.search(code):
+        return False
+    if not _ZIP_SLIP_GETNAME_RE.search(code):
+        return False
+
+    # Collect variables holding `entry.getName()` and propagate 2 hops through local assignments
+    name_vars: set[str] = set()
+    assigns: list[tuple[str, str]] = []
+    for m in _ZIP_SLIP_ASSIGN_RE.finditer(code):
+        lhs, rhs = m.group(1), m.group(2)
+        assigns.append((lhs, rhs))
+        if _ZIP_SLIP_GETNAME_RE.search(rhs):
+            name_vars.add(lhs)
+    for _ in range(2):
+        for lhs, rhs in assigns:
+            if lhs in name_vars:
+                continue
+            if any(re.search(rf"\b{re.escape(v)}\b", rhs) for v in name_vars):
+                name_vars.add(lhs)
+
+    for sm in _ZIP_SLIP_PATH_SINK_RE.finditer(code):
+        arg_expr = next((g for g in sm.groups() if g is not None), "")
+        if _ZIP_SLIP_GETNAME_RE.search(arg_expr):
+            return True
+        if name_vars and any(re.search(rf"\b{re.escape(v)}\b", arg_expr) for v in name_vars):
+            return True
+    return False
 
 _QUANTIFIER_ALL_NAME_RE = re.compile(
     r"(?:Verify|Check|Has|Require|Validate|Enforce)\w*(?:ForAll|AllPermissions|AllRoles|AllChecks|All)\b",
@@ -937,8 +982,8 @@ def evaluate_hoare_k3_logic(
     if "unbounded_loop_growth" in signals and "stream_archive_decode" in signals:
         explicit_violations.append("unbounded_archive_inflate_loop")
 
-    # Java/Android ZipSlip: ZipEntry extraction into File/FileOutputStream without canonical path check
-    if _ZIP_SLIP_ENTRY_RE.search(code) and _ZIP_SLIP_SINK_RE.search(code) and not _ZIP_SLIP_GUARD_RE.search(code):
+    # Java/Android ZipSlip: data-flow verified ZipEntry.getName() -> File/FileOutputStream without canonical guard
+    if _has_zip_slip_entry_name_flow(code):
         explicit_violations.append("zip_slip_unvalidated_entry")
 
     # Android Intent Redirection + FLAG_GRANT_READ/WRITE_URI_PERMISSION without caller verification
@@ -946,7 +991,9 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("android_intent_grant_uri_redirect")
 
     # Java XXE: XML parser factory without disallow-doctype-decl / FEATURE_SECURE_PROCESSING
-    if _XXE_FACTORY_RE.search(code) and not _XXE_GUARD_RE.search(code):
+    # (Skip when input is wrapped inside a hardcoded XML root tag like `"<root>" + xml + "</root>"`,
+    #  where DOCTYPE prolog injection is syntactically impossible.)
+    if _XXE_FACTORY_RE.search(code) and not _XXE_GUARD_RE.search(code) and not _XXE_LITERAL_ROOT_WRAP_RE.search(code):
         explicit_violations.append("java_xxe_insecure_factory")
 
     lines = code.splitlines()

@@ -94,8 +94,9 @@ python -m hnuhound --sources /path/to/src --out-dir ./preprocess_out
 # 仅扫描 JS/TS 与 PHP
 python -m hnuhound --sources /path/to/web_src --languages js,php --top-k 200 --out-dir ./preprocess_out
 
-# 仅扫描 Java/Android 并按业务包前缀收敛
+# 仅扫描 Java/Android 并按业务包前缀收敛（或直接用 --app-package-only 自动收敛到 AndroidManifest.xml 主包）
 python -m hnuhound --sources /path/to/java_src --languages java --include-packages com.example.app --out-dir ./preprocess_out
+python -m hnuhound --sources /path/to/java_src --languages java --manifest /path/to/AndroidManifest.xml --app-package-only --out-dir ./preprocess_out
 
 # 仅扫描 C/C++，同时提取 PrimeVul 风格洁净配对数据集并运行时间切分 Pairwise LTR
 python -m hnuhound --sources /path/to/cpp_src --languages cpp --build-paired-dataset --out-dir ./preprocess_out

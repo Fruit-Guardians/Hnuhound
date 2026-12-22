@@ -238,6 +238,62 @@ _DIRECT_UNTRUSTED_READ_RE = re.compile(
     r"\b(?:getIntent|getData|getDataString|getStringExtra|getParcelableExtra|getQueryParameter|"
     r"ReadString|ReadBuffer|ReadRawData|ReadUint32|ReadInt32|copy_from_user|recv|recvfrom|getenv)\s*\()"
 )
+_XML_ROOT_WRAP_ARG_RE = re.compile(
+    r"""(?:"(?:<\?xml[^"]*\?>\s*)?<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>"\s*\+|"""
+    r"""\.append\s*\(\s*"<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>"\s*\)|"""
+    r"""String\.format\s*\(\s*"(?:<\?xml[^"]*\?>\s*)?<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>%s)"""
+)
+
+
+def _detect_xxe_root_tag_wrapped_callers(
+    source_root: Path,
+    rel_files: list[str],
+    xxe_nodes: list[SurfaceNode],
+    file_texts: dict[str, str] | None = None,
+) -> dict[str, int]:
+    """Return `{node_id: wrapped_call_count}` for XXE targets whose callers all wrap input in a literal XML root tag."""
+    cands = [n for n in xxe_nodes if len(n.method_name) >= 5]
+    if not cands or not rel_files:
+        return {}
+    by_name: dict[str, list[SurfaceNode]] = {}
+    for n in cands:
+        by_name.setdefault(n.method_name, []).append(n)
+    call_pat = re.compile(r"\b(" + "|".join(re.escape(m) for m in sorted(by_name)) + r")\s*\(([^)\n]{0,240})\)")
+    stats: dict[str, list[int]] = {m: [0, 0] for m in by_name}  # [wrapped_calls, unwrapped_calls]
+    cached = file_texts or {}
+    root = source_root.resolve()
+    for rel in rel_files[:12000]:
+        if rel in cached:
+            text = cached[rel]
+        else:
+            fp = root / rel
+            try:
+                if not fp.is_file() or fp.stat().st_size > 512_000:
+                    continue
+                text = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+        if not call_pat.search(text):
+            continue
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
+            for cm in call_pat.finditer(line):
+                after = line[cm.end() :].lstrip()
+                if after.startswith("{") or after.startswith("throws "):
+                    continue
+                mname = cm.group(1)
+                args = cm.group(2)
+                win = "\n".join(lines[max(0, idx - 8) : idx + 1])
+                if _XML_ROOT_WRAP_ARG_RE.search(args) or _XML_ROOT_WRAP_ARG_RE.search(win):
+                    stats[mname][0] += 1
+                else:
+                    stats[mname][1] += 1
+    out: dict[str, int] = {}
+    for mname, (w_cnt, uw_cnt) in stats.items():
+        if w_cnt >= 1 and uw_cnt == 0:
+            for n in by_name[mname]:
+                out[n.node_id] = w_cnt
+    return out
 
 
 def compute_infeasibility_disproofs(
@@ -301,14 +357,37 @@ def compute_infeasibility_disproofs(
         disproof_llrs.setdefault(n.node_id, {})["constant_callers"] = -1.15
         counts["all_callers_constant_args"] += 1
 
-    # 2. Internal unreachable no-source + Android release-gate / local-broadcast / unexported-provider disproofs
+    # 1b. Inter-procedural XXE XML-prolog wrapper disproof (`"<root>" + input + "</root>"`)
+    xxe_targets = [n for n in nodes if "xxe_xml_parser" in n.signals]
+    if xxe_targets:
+        wrapped_xxe = _detect_xxe_root_tag_wrapped_callers(source_root, rel_files, xxe_targets, file_texts=file_texts)
+        for n in xxe_targets:
+            wcnt = wrapped_xxe.get(n.node_id, 0)
+            if wcnt <= 0:
+                continue
+            n.context["xxe_caller_root_tag_wrapped"] = {"wrapped_call_sites": wcnt}
+            viols = list(n.logic_verdict.get("explicit_violations") or [])
+            if "java_xxe_insecure_factory" in viols:
+                viols = [v for v in viols if v != "java_xxe_insecure_factory"]
+                n.logic_verdict["explicit_violations"] = viols
+                n.logic_verdict.setdefault("horn_rules_fired", []).append(
+                    "AllCallersWrapXmlRootTag(m) |- PrologDtdImpossible(m)"
+                )
+                if not viols:
+                    n.logic_verdict["status"] = "SATISFIED"
+                    n.shapley_attribution.pop("violation:java_xxe_insecure_factory", None)
+                    disproof_llrs.setdefault(n.node_id, {})["hoare_k3_override"] = -1.35
+            disproof_llrs.setdefault(n.node_id, {})["xxe_caller_root_tag_wrapped"] = -1.65
+            counts["xxe_caller_root_tag_wrapped"] += 1
+
+    # 2. Internal unreachable no-source + Android release-gate / local-broadcast / unexported-provider / AIDL-stub disproofs
     has_repo_graph = len(entry_node_ids) >= 3 and cg_edges_count >= 10
     for n in nodes:
         k3_status = n.logic_verdict.get("status", "UNPROVEN")
 
-        # 2a. Release-build debug-only gate (`FLAG_DEBUGGABLE` / `BuildConfig.DEBUG`)
+        # 2a. Release-build debug-only gate (`FLAG_DEBUGGABLE` / `flags & 2` / `BuildConfig.DEBUG`)
         if n.context.get("debug_only_gate"):
-            disproof_llrs.setdefault(n.node_id, {})["debug_only_build_gate"] = -2.20
+            disproof_llrs.setdefault(n.node_id, {})["debug_only_build_gate"] = -2.60
             counts["debug_only_build_gate"] += 1
 
         # 2b. LocalBroadcastManager-only receiver (in-process, not external IPC)
@@ -320,6 +399,11 @@ def compute_infeasibility_disproofs(
         if n.context.get("unexported_provider") and not n.context.get("exported"):
             disproof_llrs.setdefault(n.node_id, {})["unexported_content_provider"] = -1.35
             counts["unexported_content_provider"] += 1
+
+        # 2d. Auto-generated AIDL Stub.onTransact boilerplate dispatcher
+        if n.context.get("generated_aidl_stub") and k3_status != "VIOLATED":
+            disproof_llrs.setdefault(n.node_id, {})["generated_aidl_dispatcher"] = -1.15
+            counts["generated_aidl_dispatcher"] += 1
 
         if k3_status == "VIOLATED":
             continue
@@ -406,6 +490,10 @@ def attach_evidence_balance(nodes: list[SurfaceNode]) -> dict[str, Any]:
             disproofs.append("local_broadcast_only")
         if n.context.get("unexported_provider") and not n.context.get("exported"):
             disproofs.append("unexported_content_provider")
+        if n.context.get("generated_aidl_stub"):
+            disproofs.append("generated_aidl_dispatcher")
+        if n.context.get("xxe_caller_root_tag_wrapped"):
+            disproofs.append("xxe_caller_root_tag_wrapped")
         if n.context.get("stale_callee_risk_withdrawn"):
             disproofs.append("stale_callee_risk_withdrawn")
 

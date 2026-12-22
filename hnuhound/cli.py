@@ -23,10 +23,31 @@ from .ranking import rank_and_enrich_nodes
 from .rust_bridge import rust_prefilter_c_style
 
 
+def _merge_manifest_with_host(plugin_mf: ManifestInfo, host_mf: ManifestInfo) -> ManifestInfo:
+    """Merge a plugin ManifestInfo with an explicit host ManifestInfo fallback."""
+    if not host_mf.class_index:
+        return plugin_mf
+    if not plugin_mf.class_index:
+        return host_mf
+    merged_idx = dict(host_mf.class_index)
+    merged_idx.update(plugin_mf.class_index)
+    return ManifestInfo(
+        manifest_path=plugin_mf.manifest_path or host_mf.manifest_path,
+        package_name=plugin_mf.package_name or host_mf.package_name,
+        debuggable=plugin_mf.debuggable if plugin_mf.debuggable is not None else host_mf.debuggable,
+        allow_backup=plugin_mf.allow_backup if plugin_mf.allow_backup is not None else host_mf.allow_backup,
+        uses_cleartext_traffic=plugin_mf.uses_cleartext_traffic if plugin_mf.uses_cleartext_traffic is not None else host_mf.uses_cleartext_traffic,
+        components=list(plugin_mf.components) + [c for c in host_mf.components if c.class_name not in plugin_mf.class_index],
+        class_index=merged_idx,
+    )
+
+
 def _resolve_manifest_for_file(
     fpath: Path,
     default_manifest: ManifestInfo,
     module_manifest_cache: list[tuple[Path, ManifestInfo]],
+    *,
+    merge_host_fallback: bool = False,
 ) -> ManifestInfo:
     """Return the nearest enclosing module ManifestInfo for `fpath`, or `default_manifest`."""
     if not module_manifest_cache:
@@ -35,7 +56,7 @@ def _resolve_manifest_for_file(
     for mod_root, mf_info in module_manifest_cache:
         try:
             resolved.relative_to(mod_root)
-            return mf_info
+            return _merge_manifest_with_host(mf_info, default_manifest) if merge_host_fallback else mf_info
         except ValueError:
             continue
     return default_manifest
@@ -47,6 +68,7 @@ def run_preprocess(
     languages: str = "all",
     manifest_path: Path | None = None,
     include_packages: list[str] | None = None,
+    app_package_only: bool = False,
     exclude_packages: list[str] | None = None,
     use_default_excludes: bool = True,
     include_tests: bool = False,
@@ -80,11 +102,17 @@ def run_preprocess(
     roots = [source_root] if isinstance(source_root, Path) else list(source_root)
     primary_root = roots[0]
 
+    eff_include_packages = list(include_packages or ())
+    if app_package_only and not eff_include_packages and manifest_path is not None:
+        pre_mf = parse_android_manifest(manifest_path)
+        if pre_mf.package_name:
+            eff_include_packages = [pre_mf.package_name]
+
     indices = [
         index_sources(
             r,
             languages=languages,
-            include_packages=include_packages,
+            include_packages=eff_include_packages or None,
             exclude_packages=exclude_packages,
             use_default_excludes=use_default_excludes,
             include_tests=include_tests,
@@ -97,6 +125,24 @@ def run_preprocess(
     ]
     repo_index = indices[0]
     manifest: ManifestInfo = parse_android_manifest(repo_index.manifest_path)
+    if app_package_only and not eff_include_packages and manifest.package_name:
+        eff_include_packages = [manifest.package_name]
+        indices = [
+            index_sources(
+                r,
+                languages=languages,
+                include_packages=eff_include_packages,
+                exclude_packages=exclude_packages,
+                use_default_excludes=use_default_excludes,
+                include_tests=include_tests,
+                include_headers=include_headers,
+                include_minified=include_minified,
+                max_files=max_files,
+                explicit_manifest=manifest_path,
+            )
+            for r in roots
+        ]
+        repo_index = indices[0]
 
     rel_files: list[str] = []
     all_nodes: list[SurfaceNode] = []
@@ -110,6 +156,15 @@ def run_preprocess(
     total_skipped_tp = 0
     total_skipped_min = 0
     all_module_manifests_count = 0
+    non_exported_classes: set[str] = set()
+
+    def _collect_unexported(mfi: ManifestInfo) -> None:
+        for comp in mfi.components:
+            if not comp.exported and comp.class_name:
+                non_exported_classes.add(comp.class_name)
+                non_exported_classes.add(comp.class_name.rsplit(".", 1)[-1])
+
+    _collect_unexported(manifest)
 
     for root_idx, idx in enumerate(indices):
         total_java += len(idx.java_files)
@@ -132,6 +187,9 @@ def run_preprocess(
                 key=lambda kv: -len(kv[0].parts),
             )
         ]
+        _collect_unexported(root_manifest)
+        for _mr, _mfi in mod_mf_cache:
+            _collect_unexported(_mfi)
 
         prefix = f"{idx.source_root.name}/" if len(indices) > 1 else ""
         base_resolved = idx.source_root.resolve()
@@ -177,7 +235,12 @@ def run_preprocess(
             r_local = r_full[len(prefix) :] if prefix else r_full
             if java_bmaps is not None and r_local not in java_bmaps:
                 continue
-            eff_mf = _resolve_manifest_for_file(fpath, root_manifest, mod_mf_cache)
+            eff_mf = _resolve_manifest_for_file(
+                fpath,
+                root_manifest,
+                mod_mf_cache,
+                merge_host_fallback=(manifest_path is not None),
+            )
             parsed = parse_java_file(
                 fpath,
                 idx.source_root,
@@ -258,6 +321,8 @@ def run_preprocess(
         build_paired_dataset=build_paired_dataset,
         sort_by=sort_by,
         manifest_package=manifest.package_name or "",
+        plugin_mode=(all_module_manifests_count > 0 or len(indices) > 1),
+        non_exported_classes=non_exported_classes,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -738,6 +803,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated package/directory prefixes to include (e.g. com.example.app,src/routes)",
     )
     p.add_argument(
+        "--app-package-only",
+        action="store_true",
+        help="Automatically restrict Java scan to the main application package declared in AndroidManifest.xml",
+    )
+    p.add_argument(
         "--exclude-packages",
         default="",
         help="Comma-separated extra package/directory prefixes to exclude",
@@ -905,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         languages=args.languages,
         manifest_path=args.manifest,
         include_packages=_split_csv(args.include_packages),
+        app_package_only=args.app_package_only,
         exclude_packages=_split_csv(args.exclude_packages),
         use_default_excludes=not args.no_default_excludes,
         include_tests=args.include_tests,

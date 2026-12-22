@@ -575,6 +575,7 @@ class RepoSymbolTable:
         target_method: str,
         *,
         max_hops: int = 4,
+        non_exported_classes: set[str] | None = None,
     ) -> list[list[str]]:
         """Trace up to `max_hops` backward caller chains from untrusted sources into `target`.
 
@@ -616,6 +617,16 @@ class RepoSymbolTable:
                 caller_entry = by_symbol.get(site.caller_symbol)
                 if caller_entry is None:
                     continue
+                # Skip explicitly unexported / debug-gated Android components as external taint origins
+                non_exp = non_exported_classes or set()
+                caller_outer = caller_entry.class_name.split("$", 1)[0] if caller_entry.class_name else ""
+                caller_is_unexported = bool(
+                    non_exp
+                    and (
+                        caller_entry.class_name in non_exp
+                        or caller_outer in non_exp
+                    )
+                )
 
                 # Determine which passed arguments correspond to needed_pidxs
                 if needed_pidxs is None:
@@ -632,7 +643,7 @@ class RepoSymbolTable:
                 direct_taint_hit = False
 
                 for arg in checked_args:
-                    if _UNTRUSTED_SOURCE_RE.search(arg):
+                    if not caller_is_unexported and _UNTRUSTED_SOURCE_RE.search(arg):
                         direct_taint_hit = True
                         break
                     # Extract base identifier (handles `path`, `&path`, `param.path`, `info->bundleName`, `path.c_str()`)
@@ -645,7 +656,7 @@ class RepoSymbolTable:
                         rf"\b{re.escape(base_var)}(?:(?:\.|->)[A-Za-z_]\w*)?\s*=\s*([^\n;]+)"
                     )
                     for rhs in assign_pat.findall(site.prefix):
-                        if _UNTRUSTED_SOURCE_RE.search(rhs):
+                        if not caller_is_unexported and _UNTRUSTED_SOURCE_RE.search(rhs):
                             direct_taint_hit = True
                             break
                         # Also propagate through 1 local alias (`auto x = param.field;` -> base `param`)
@@ -655,7 +666,7 @@ class RepoSymbolTable:
                     if direct_taint_hit:
                         break
                     # Check if `base_var` was populated via out-param read (`data.ReadString(base_var)`)
-                    if re.search(
+                    if not caller_is_unexported and re.search(
                         rf"\b(?:ReadString|ReadUint32|ReadInt32|ReadParcelable|Unmarshalling)\s*\([^)\n]*\b{re.escape(base_var)}\b",
                         site.prefix,
                     ):

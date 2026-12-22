@@ -734,6 +734,7 @@ def run_demand_driven_cegar(
     already_probed: set[str] | None = None,
     shared_validator_index: dict[str, str] | None = None,
     symbol_table: Any | None = None,
+    non_exported_classes: set[str] | None = None,
 ) -> tuple[list[RuntimeObservation], dict[str, Any]]:
     """Run demand-driven Mini-CEGAR inter-procedural refinement on Top-M highest-EIG UNPROVEN probes.
 
@@ -747,6 +748,9 @@ def run_demand_driven_cegar(
         if n.logic_verdict.get("status") == "UNPROVEN"
         and n.node_id not in probed_set
         and not n.context.get("is_client_proxy")
+        and not n.context.get("debug_only_gate")
+        and not n.context.get("generated_aidl_stub")
+        and not n.context.get("local_broadcast_only")
         and "client_proxy_stub" not in (n.context.get("disproofs") or {})
         and not (n.class_name and n.class_name.endswith("Proxy"))
     ]
@@ -816,7 +820,18 @@ def run_demand_driven_cegar(
         node_cegar_notes: list[str] = []
 
         # Channel A & B: Exact pre-call dominator check + 2-hop cross-file caller argument tracing
-        callers = callers_of.get(n.node_id, [])
+        non_exp = non_exported_classes or set()
+        callers = [
+            c for c in callers_of.get(n.node_id, [])
+            if not (
+                non_exp
+                and (
+                    c.class_name in non_exp
+                    or (c.class_name.split("$", 1)[0] in non_exp if c.class_name else False)
+                )
+            )
+            and not c.context.get("debug_only_gate")
+        ]
         fpath = root / n.file_path
         fkey = str(fpath)
         if fkey not in file_cache:
@@ -923,7 +938,10 @@ def run_demand_driven_cegar(
             and n.method_name not in _GENERIC_CROSS_FILE_METHODS
         ):
             taint_chains = symbol_table.trace_multihop_taint_chains(
-                n.class_name, n.method_name, max_hops=4
+                n.class_name,
+                n.method_name,
+                max_hops=4,
+                non_exported_classes=non_exported_classes,
             )
             if taint_chains:
                 formatted_chains = [" -> ".join(ch) for ch in taint_chains]

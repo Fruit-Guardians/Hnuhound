@@ -329,6 +329,247 @@ public class AdminController {
             self.assertTrue(ssrf.has_guard_check)
             self.assertIn("PreAuthorize", ssrf.context.get("annotations", []))
 
+    def test_v113_field_feedback_zipslip_xxe_jadx_debug_unexported_taint_aidl_and_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_xml = root / "AndroidManifest.xml"
+            manifest_xml.write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.myshop.app">
+    <application android:debuggable="false">
+        <activity android:name=".MiotStoreMainActivity" android:exported="true" />
+        <activity android:name=".ADBDebugActivity" android:exported="true" />
+        <activity android:name=".PermissionActivity" android:exported="false" />
+    </application>
+</manifest>
+""",
+                encoding="utf-8",
+            )
+            pkg = root / "com" / "myshop" / "app"
+            pkg.mkdir(parents=True)
+
+            # 1. RichTextRender.getSpanned XXE wrapped by caller in "<root>" + input + "</root>"
+            (pkg / "RichTextRender.java").write_text(
+                """package com.myshop.app;
+import javax.xml.parsers.DocumentBuilderFactory;
+public class RichTextRender {
+    public String renderCaller(String html) throws Exception {
+        return getSpanned("<root>" + html + "</root>");
+    }
+    public String getSpanned(String xml) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.newDocumentBuilder().parse(xml);
+        return xml;
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            # 2. Lottie NetworkFetcher (in-memory ZipInputStream + unrelated cache File) & BasePatchInternal.extract (caller-provided File)
+            (pkg / "ZipAuditCases.java").write_text(
+                """package com.myshop.app;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
+public class ZipAuditCases {
+    public void lottieFetch(InputStream in, File cacheDir) throws Exception {
+        ZipInputStream zis = new ZipInputStream(in);
+        ZipEntry e = zis.getNextEntry();
+        File cacheFile = new File(cacheDir, "anim_cache.json");
+        FileOutputStream fos = new FileOutputStream(cacheFile);
+    }
+    public void basePatchExtract(ZipFile zf, ZipEntry entry, File outputFile) throws Exception {
+        InputStream is = zf.getInputStream(entry);
+        FileOutputStream fos = new FileOutputStream(outputFile);
+    }
+    public void realZipSlip(ZipInputStream zis, File destDir) throws Exception {
+        ZipEntry entry = zis.getNextEntry();
+        String relName = entry.getName();
+        File out = new File(destDir, relName);
+        FileOutputStream fos = new FileOutputStream(out);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            # 3. ADBDebugActivity using JADX-inlined `getApplicationInfo().flags & 2`
+            (pkg / "ADBDebugActivity.java").write_text(
+                """package com.myshop.app;
+import android.app.Activity;
+import android.os.Bundle;
+import android.webkit.WebView;
+public class ADBDebugActivity extends Activity {
+    private WebView webView;
+    protected void onCreate(Bundle savedInstanceState) {
+        if ((getApplicationInfo().flags & 2) == 0) {
+            finish();
+            return;
+        }
+        String url = getIntent().getStringExtra("url");
+        webView.loadUrl(url);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            # 4. Real exported Activity
+            (pkg / "MiotStoreMainActivity.java").write_text(
+                """package com.myshop.app;
+import android.app.Activity;
+import android.os.Bundle;
+import android.webkit.WebView;
+public class MiotStoreMainActivity extends Activity {
+    private WebView webView;
+    protected void onCreate(Bundle savedInstanceState) {
+        String url = getIntent().getStringExtra("url");
+        webView.loadUrl(url);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            # 5. Unexported PermissionActivity -> PermissionUtil -> OverlayPermissionHelper (must NOT be external taint chain!)
+            (pkg / "PermissionActivity.java").write_text(
+                """package com.myshop.app;
+import android.app.Activity;
+import android.os.Bundle;
+public class PermissionActivity extends Activity {
+    protected void onCreate(Bundle savedInstanceState) {
+        String pkgName = getIntent().getStringExtra("pkg");
+        PermissionUtil.dispatchOverlay(pkgName);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (pkg / "PermissionUtil.java").write_text(
+                """package com.myshop.app;
+public class PermissionUtil {
+    public static void dispatchOverlay(String pkgName) {
+        OverlayPermissionHelper.applyOverlayPath(pkgName);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (pkg / "OverlayPermissionHelper.java").write_text(
+                """package com.myshop.app;
+import java.io.File;
+public class OverlayPermissionHelper {
+    public static void applyOverlayPath(String pkgName) {
+        File f = new File("/data/local/" + pkgName);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            # 6. Auto-generated AIDL Stub.onTransact & Stub$Proxy
+            (pkg / "IMiuiDemoService.java").write_text(
+                """package com.myshop.app;
+import android.os.Binder;
+import android.os.Parcel;
+public interface IMiuiDemoService {
+    public static abstract class Stub extends Binder {
+        public boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws Exception {
+            data.enforceInterface("com.miui.IDemo");
+            return super.onTransact(code, data, reply, flags);
+        }
+        private static class Proxy implements IMiuiDemoService {
+            public void callRemote(Parcel data) {
+                data.readStrongBinder();
+            }
+        }
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(
+                root,
+                languages="java",
+                manifest_path=manifest_xml,
+                use_git_churn=False,
+                cegar_rounds=2,
+                cegar_max_probes=40,
+            )
+            by_sym = {n.symbol: n for n in res["nodes"]}
+
+            # 1. RichTextRender.getSpanned XXE disproved by caller `<root>` wrapper
+            rtr = by_sym["RichTextRender.getSpanned"]
+            self.assertNotEqual(rtr.logic_verdict["status"], "VIOLATED")
+            self.assertIn("xxe_caller_root_tag_wrapped", rtr.context.get("disproofs", []))
+
+            # 2. Lottie & BasePatchInternal NOT ZipSlip VIOLATED; realZipSlip IS VIOLATED
+            self.assertNotIn("zip_slip_unvalidated_entry", by_sym["ZipAuditCases.lottieFetch"].logic_verdict.get("explicit_violations", []))
+            if "ZipAuditCases.basePatchExtract" in by_sym:
+                self.assertNotIn("zip_slip_unvalidated_entry", by_sym["ZipAuditCases.basePatchExtract"].logic_verdict.get("explicit_violations", []))
+            self.assertEqual(by_sym["ZipAuditCases.realZipSlip"].logic_verdict["status"], "VIOLATED")
+            self.assertIn("zip_slip_unvalidated_entry", by_sym["ZipAuditCases.realZipSlip"].logic_verdict["explicit_violations"])
+
+            # 3. ADBDebugActivity with JADX `flags & 2` neutralized & NOT entry_reachable
+            adb = by_sym["ADBDebugActivity.onCreate"]
+            self.assertTrue(adb.context.get("debug_only_gate"))
+            self.assertFalse(adb.context.get("exported"))
+            self.assertFalse(adb.context["call_graph"]["entry_reachable"])
+            self.assertIn("debug_only_build_gate", adb.context.get("disproofs", []))
+            self.assertGreater(by_sym["MiotStoreMainActivity.onCreate"].priority_score, adb.priority_score + 25.0)
+
+            # 4. Unexported PermissionActivity must NOT produce external taint chain on OverlayPermissionHelper
+            ov = by_sym["OverlayPermissionHelper.applyOverlayPath"]
+            self.assertFalse(ov.context.get("cegar_taint_chains"))
+            self.assertNotIn("caller_tainted_arg", ov.context.get("cegar_refinement", []))
+
+            # 5. Generated AIDL Stub.onTransact & Proxy disproved
+            stub = by_sym["IMiuiDemoService$Stub.onTransact"]
+            self.assertTrue(stub.context.get("generated_aidl_stub"))
+            self.assertIn("generated_aidl_dispatcher", stub.context.get("disproofs", []))
+            self.assertFalse(stub.context["call_graph"]["entry_reachable"])
+
+        # 6. Plugin mode entry_reachable (plugins without exported host manifest) + --app-package-only
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plug = root / "pluginA"
+            (plug / "com" / "plugin" / "ui").mkdir(parents=True)
+            (plug / "AndroidManifest.xml").write_text(
+                '<manifest package="com.plugin.ui"><application /></manifest>', encoding="utf-8"
+            )
+            (plug / "com" / "plugin" / "ui" / "DiscoveryWebFragment.java").write_text(
+                """package com.plugin.ui;
+import android.webkit.WebView;
+public class DiscoveryWebFragment {
+    public void initWebView(WebView wv, String url) {
+        wv.getSettings().setJavaScriptEnabled(true);
+        PluginUrlLoader.openPage(wv, url);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (plug / "com" / "plugin" / "ui" / "PluginUrlLoader.java").write_text(
+                """package com.plugin.ui;
+import android.webkit.WebView;
+public class PluginUrlLoader {
+    public static void openPage(WebView wv, String url) {
+        wv.loadUrl(url);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            res_p = run_preprocess(root, languages="java", use_git_churn=False, cegar_rounds=1)
+            p_by_sym = {n.symbol: n for n in res_p["nodes"]}
+            self.assertTrue(p_by_sym["DiscoveryWebFragment.initWebView"].context["call_graph"]["entry_reachable"])
+            self.assertTrue(p_by_sym["PluginUrlLoader.openPage"].context["call_graph"]["entry_reachable"])
+
 
 if __name__ == "__main__":
     unittest.main()

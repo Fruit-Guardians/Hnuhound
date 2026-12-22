@@ -216,8 +216,11 @@ _REAL_JS_BRIDGE_CALL_RE = re.compile(
 )
 _DEBUG_BUILD_GATE_RE = re.compile(
     r"(?:\bApplicationInfo\.FLAG_DEBUGGABLE\b|\bFLAG_DEBUGGABLE\b|\bBuildConfig\.DEBUG\b|"
-    r"\b(?:isDebuggable|isApkInDebug|isAppDebuggable|isDebugMode)\s*\()"
+    r"\b(?:isDebuggable|isApkInDebug|isAppDebuggable|isDebugMode)\s*\(|"
+    r"(?:getApplicationInfo\s*\(\s*\)|app(?:lication)?Info|\binfo)\s*\.flags\s*&\s*(?:2|0x0*2)\b)"
 )
+_JADX_FLAGS_AND_2_RE = re.compile(r"\.flags\s*&\s*(?:2|0x0*2)\b")
+_GENERATED_AIDL_DISPATCH_RE = re.compile(r"\b(?:enforceInterface\s*\(|TRANSACTION_|super\.onTransact\s*\()")
 _LOCAL_BROADCAST_RE = re.compile(r"\bLocalBroadcastManager\b")
 _EXTERNAL_BROADCAST_REG_RE = re.compile(
     r"(?<!LocalBroadcastManager\.)(?<!localBroadcastManager\.)\b(?:registerReceiver|sendBroadcast|sendOrderedBroadcast)\s*\("
@@ -439,7 +442,13 @@ def parse_java_file(
     outer_comp = _lookup_manifest_component(manifest, package_name, outer_class_name)
 
     manifest_is_debuggable = bool(manifest is not None and manifest.debuggable is True)
-    file_has_debug_gate = bool(not manifest_is_debuggable and _DEBUG_BUILD_GATE_RE.search(text))
+    file_has_debug_gate = bool(
+        not manifest_is_debuggable
+        and (
+            _DEBUG_BUILD_GATE_RE.search(text)
+            or ("getApplicationInfo" in text and _JADX_FLAGS_AND_2_RE.search(text))
+        )
+    )
     file_uses_local_broadcast = bool(_LOCAL_BROADCAST_RE.search(text))
     file_has_external_broadcast_reg = bool(
         re.search(r"\b(?:Context|getContext\s*\(\s*\)|getApplicationContext\s*\(\s*\)|this)\.registerReceiver\s*\(", text)
@@ -553,23 +562,48 @@ def parse_java_file(
             and (is_exported_lifecycle or bool(set(signals) & _ENTRY_RELEVANT_SIGNALS))
         )
 
+        is_debug_gated_method = bool(
+            not manifest_is_debuggable
+            and (
+                _DEBUG_BUILD_GATE_RE.search(body)
+                or ("getApplicationInfo" in body and _JADX_FLAGS_AND_2_RE.search(body))
+                or (file_has_debug_gate and (is_exported_lifecycle or method_name in _ALL_COMPONENT_LIFECYCLES))
+            )
+        )
+        is_aidl_proxy_class = bool(class_name.endswith("Proxy") or "$Proxy" in class_name)
+        is_generated_aidl_stub = bool(
+            method_name == "onTransact" and _GENERATED_AIDL_DISPATCH_RE.search(body)
+        )
+
         if not signals and not is_exported_lifecycle:
             continue
 
-        if is_exported_lifecycle and "exported_entry_lifecycle" not in signals:
+        if is_exported_lifecycle and not is_debug_gated_method and "exported_entry_lifecycle" not in signals:
             signals.append("exported_entry_lifecycle")
             base_score += 10.0
 
         node_ctx: dict[str, Any] = {}
         eff_manifest_bonus = 0.0
-        if attach_manifest_entry:
+        if attach_manifest_entry and not is_debug_gated_method:
             node_ctx = dict(manifest_ctx)
             eff_manifest_bonus = manifest_bonus
+        elif is_debug_gated_method and comp is not None and comp.exported:
+            node_ctx = {
+                "component_type": comp.component_type,
+                "exported": False,
+                "exported_blocked_by_debug_gate": True,
+            }
         elif comp is not None and comp.exported:
             node_ctx = {
                 "component_type": comp.component_type,
                 "component_class_exported": True,
                 "exported": False,
+            }
+        elif comp is not None and not comp.exported:
+            node_ctx = {
+                "component_type": comp.component_type,
+                "exported": False,
+                "manifest_explicitly_unexported": True,
             }
         if dummy_js_bridge_ignored:
             node_ctx["dummy_js_bridge_ignored"] = True
@@ -579,11 +613,12 @@ def parse_java_file(
             node_ctx["route"] = spring_route_m.group(0) if spring_route_m else method_name
         if is_local_broadcast_only:
             node_ctx["local_broadcast_only"] = True
-        if not manifest_is_debuggable and (
-            _DEBUG_BUILD_GATE_RE.search(body)
-            or (file_has_debug_gate and (is_exported_lifecycle or method_name in _ALL_COMPONENT_LIFECYCLES))
-        ):
+        if is_debug_gated_method:
             node_ctx["debug_only_gate"] = True
+        if is_aidl_proxy_class:
+            node_ctx["is_client_proxy"] = True
+        if is_generated_aidl_stub:
+            node_ctx["generated_aidl_stub"] = True
         if is_unexported_provider_class and (method_name in _PROVIDER_OPS or "sql_provider" in signals):
             node_ctx["unexported_provider"] = True
             node_ctx["provider_declared_in_manifest"] = comp is not None
