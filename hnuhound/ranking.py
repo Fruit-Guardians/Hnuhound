@@ -13,6 +13,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .android_flows import (
+    analyze_indirect_js_bridges,
+    analyze_shared_preferences_flows,
+)
 from .ast_backend import get_available_ast_languages
 from .rust_bridge import get_rust_backend_info
 from .symbol_table import build_repo_symbol_table
@@ -470,6 +474,7 @@ def rank_and_enrich_nodes(
     manifest_package: str = "",
     plugin_mode: bool = False,
     non_exported_classes: set[str] | None = None,
+    reachable_only: bool = False,
     base_rate_intercept: float = -1.65,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
@@ -691,6 +696,24 @@ def rank_and_enrich_nodes(
         )
         llr_by_node[r_node.node_id]["field_taint_flow"] = 0.85
 
+    # Cross-method indirect `addJavascriptInterface` wrapper tracking + empty bridge detection
+    bridge_edges, bridge_llrs, indirect_bridge_meta = analyze_indirect_js_bridges(
+        source_root, rel_files, nodes, symbol_table
+    )
+    for nid, bllr in bridge_llrs.items():
+        if nid in llr_by_node:
+            llr_by_node[nid]["indirect_js_bridge"] = round(bllr, 4)
+
+    # Cross-component SharedPreferences / MMKV literal-key write -> read state flow
+    prefs_edges, prefs_llrs, shared_prefs_meta = analyze_shared_preferences_flows(
+        source_root, rel_files, nodes, entry_node_ids, symbol_table
+    )
+    for nid, pllr in prefs_llrs.items():
+        if nid in llr_by_node:
+            llr_by_node[nid]["shared_prefs_taint_flow"] = round(pllr, 4)
+
+    extra_flow_edges = [*field_taint_edges, *bridge_edges, *prefs_edges]
+
     # Type- & topology-disambiguated bidirectional call graph + 4-hop full-repo glue reachability
     glue_dist = build_glue_symbol_reachability(
         source_root,
@@ -707,7 +730,7 @@ def rank_and_enrich_nodes(
         coupled_shards_map=coupled_shards_map,
         glue_reachable_dist=glue_dist,
         symbol_table=symbol_table,
-        extra_directed_edges=field_taint_edges,
+        extra_directed_edges=extra_flow_edges,
         apply_direct_score_boost=False,
         return_edges=True,
     )
@@ -928,6 +951,40 @@ def rank_and_enrich_nodes(
         nodes, excluded_meta = filter_excluded_nodes(nodes, eff_excludes)
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
+    # 3b-iii. Optional strict `--reachable-only` gate & reachability filter
+    reachable_filter_meta: dict[str, Any] = {"enabled": bool(reachable_only), "filtered_out": 0}
+    if reachable_only and nodes:
+        kept_reach: list[SurfaceNode] = []
+        for n in nodes:
+            ctx = n.context or {}
+            cg = ctx.get("call_graph") or {}
+            is_dead_gated = bool(
+                ctx.get("debug_only_gate")
+                or ctx.get("const_false_feature_gate")
+                or ctx.get("empty_js_bridge_impl")
+                or ctx.get("empty_js_bridge_method")
+                or (ctx.get("unexported_provider") and not ctx.get("exported"))
+            )
+            if is_dead_gated:
+                continue
+            is_reach = bool(
+                ctx.get("exported")
+                or cg.get("entry_reachable")
+                or cg.get("is_entry_point")
+                or ctx.get("route")
+                or ctx.get("indirect_js_bridge")
+                or any(
+                    f.get("writer_exported") or f.get("writer_tainted")
+                    for f in (ctx.get("shared_state_flows") or [])
+                )
+            )
+            if is_reach:
+                kept_reach.append(n)
+        reachable_filter_meta["filtered_out"] = len(nodes) - len(kept_reach)
+        reachable_filter_meta["kept_nodes"] = len(kept_reach)
+        nodes = kept_reach
+        root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
+
     # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
     evidence_meta = attach_evidence_balance(all_nodes_for_chains)
     for n in all_nodes_for_chains:
@@ -1107,6 +1164,11 @@ def rank_and_enrich_nodes(
         "base_rate_intercept": base_rate_intercept,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
         "symbol_table": {**symbol_table.summary_dict(), "class_field_taint_links": len(field_taint_links)},
+        "android_flows": {
+            "indirect_js_bridges": indirect_bridge_meta,
+            "shared_preferences_flows": shared_prefs_meta,
+            "reachable_only_filter": reachable_filter_meta,
+        },
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
         "parser_backend": parser_backend_label,

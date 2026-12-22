@@ -96,6 +96,7 @@ def run_preprocess(
     use_metadata: bool = True,
     build_paired_dataset: bool = False,
     sort_by: str = "score",
+    reachable_only: bool = False,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -403,6 +404,7 @@ def run_preprocess(
         manifest_package=manifest.package_name or "",
         plugin_mode=(all_module_manifests_count > 0 or len(indices) > 1),
         non_exported_classes=non_exported_classes,
+        reachable_only=reachable_only,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -424,6 +426,12 @@ def run_preprocess(
         else str(repo_index.single_file_path if repo_index.is_single_file else repo_index.source_root)
     )
 
+    manifest_missing_warning = bool(
+        (total_java + total_kt) > 0
+        and repo_index.manifest_path is None
+        and all_module_manifests_count == 0
+    )
+
     return {
         "stats": {
             "source_root": src_display,
@@ -431,6 +439,7 @@ def run_preprocess(
             "languages_mode": languages,
             "manifest_path": str(repo_index.manifest_path) if repo_index.manifest_path else None,
             "manifest_scope": repo_index.manifest_scope,
+            "manifest_missing_warning": manifest_missing_warning,
             "module_manifests_discovered": all_module_manifests_count,
             "java_files_scanned": total_java,
             "kotlin_files_found": total_kt,
@@ -535,6 +544,13 @@ def render_markdown_report(
             f"(iface_dispatches=`{(th.get('call_graph') or {}).get('interface_dispatches_resolved', 0)}`)"
         ),
         (
+            f"- **Cross-Method Android Flows**: indirect_js_wrappers=`{((th.get('android_flows') or {}).get('indirect_js_bridges') or {}).get('wrappers_found', 0)}` "
+            f"(registrations=`{((th.get('android_flows') or {}).get('indirect_js_bridges') or {}).get('indirect_registrations', 0)}`, "
+            f"empty_bridges=`{((th.get('android_flows') or {}).get('indirect_js_bridges') or {}).get('empty_bridge_nodes', 0)}`) | "
+            f"shared_prefs_keys=`{((th.get('android_flows') or {}).get('shared_preferences_flows') or {}).get('shared_keys_linked', 0)}` "
+            f"(flows=`{((th.get('android_flows') or {}).get('shared_preferences_flows') or {}).get('flows_linked', 0)}`)"
+        ),
+        (
             f"- **Mini-CEGAR & Security Metadata**: cegar_rounds=`{(th.get('mini_cegar') or {}).get('rounds_executed', 0)}` "
             f"(probed=`{(th.get('mini_cegar') or {}).get('total_probed', 0)}`, new_obs=`{(th.get('mini_cegar') or {}).get('total_new_observations', 0)}`, "
             f"channels=`{(th.get('mini_cegar') or {}).get('by_channel', {})}`) | "
@@ -552,6 +568,13 @@ def render_markdown_report(
         f"- **Elapsed**: `{st['elapsed_ms']} ms`",
         "",
     ]
+
+    if st.get("manifest_missing_warning"):
+        lines.insert(
+            -1,
+            "> [!WARNING] 未检测到 `AndroidManifest.xml`：组件导出状态与不可达过滤未生效，Top-K 可能包含不可从外部触达的内部组件；建议传入 `--manifest <path>`（并可配合 `--reachable-only`）进行门禁过滤。",
+        )
+        lines.insert(-1, "")
 
     fb = th.get("feedback_rerank") or {}
     if fb.get("enabled"):
@@ -888,6 +911,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Automatically restrict Java scan to the main application package declared in AndroidManifest.xml",
     )
     p.add_argument(
+        "--reachable-only",
+        action="store_true",
+        help="Filter Top-K to keep only exported/entry-reachable/indirect-bridge/tainted-prefs-flow nodes and drop dead-gated/empty-bridge/unexported-unreachable items",
+    )
+    p.add_argument(
         "--exclude-packages",
         default="",
         help="Comma-separated extra package/directory prefixes to exclude",
@@ -1080,6 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
         use_metadata=not args.no_metadata,
         build_paired_dataset=args.build_paired_dataset,
         sort_by=args.sort_by,
+        reachable_only=args.reachable_only,
     )
     write_outputs(
         res,

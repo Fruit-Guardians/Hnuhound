@@ -79,7 +79,7 @@ python -m hnuhound --sources /path/to/repo --sort-by impact --out-dir ./preproce
 
 ## 支持语言与过滤特性
 
-- **Java / Kotlin & Android**：支持内部类与匿名回调类精准归属（`Outer$Inner` / `Outer$WebViewClient`）、行内类型注解（`@Nullable`）与多行注解解析（`@JavascriptInterface` / Spring `@GetMapping`/`@PreAuthorize`）；覆盖 Android 导出组件/DeepLink/Intent 重定向（`FLAG_GRANT_READ_URI_PERMISSION`）/ZipSlip/可变 `PendingIntent`/Binder `onTransact` 以及企业级 Java（Spring 路由、XXE、SpEL/JNDI/Fastjson/SnakeYAML、SSRF、SQL 注入）的 $K_3$ 显式违背识别；自动降权发布包不可达的 `FLAG_DEBUGGABLE` 门控、`LocalBroadcastManager`、未导出 `ContentProvider`、空 JS 桥与 MD5/SharedPreferences 噪音，结合 Manifest 主业务包优先提权及任意路径深度的第三方 SDK 排除。
+- **Java / Kotlin & Android**：支持内部类与匿名回调类精准归属（`Outer$Inner` / `Outer$WebViewClient`）、行内类型注解（`@Nullable`）与多行注解解析（`@JavascriptInterface` / Spring `@GetMapping`/`@PreAuthorize`）；支持**跨方法 `addJavascriptInterface` 封装追踪**（1~2 跳包装类间接注册自动发现桥类并连通调用图）与**跨组件 `SharedPreferences`/MMKV 共享 Key 写→读状态流关联**；覆盖 Android 导出组件/DeepLink/Intent 重定向/ZipSlip/可变 `PendingIntent`/Binder `onTransact` 以及企业级 Java（Spring 路由、XXE、SpEL/JNDI/Fastjson/SnakeYAML、SSRF、SQL 注入）的 $K_3$ 显式违背识别；自动过滤与降权**空实现 JS 桥**、FastJSON `TypeReference`/具体 Bean `.class`、常量与 `Class<?>` 非字符串反射、默认 `false` 静态特性开关门禁、非导出 `Serializable`-only、`FLAG_DEBUGGABLE` 门控、`LocalBroadcastManager`、未导出不可达组件与 MD5/SharedPreferences 噪音；未提供 `AndroidManifest.xml` 时在报告顶部显式提示，支持 `--reachable-only` 严格门禁过滤。
 - **C / C++**：支持 K&R/Allman/模板类方法切窗、IPC/Parcel、内存/并发、驱动 I/O 与 JNI 桥接。
 - **JavaScript / TypeScript / ArkTS**：支持函数声明、箭头函数、类方法、Express/Koa/Fastify 路由处理器及顶层脚本兜底，默认跳过 `node_modules`、`dist` 与 `*.min.js`/`*.bundle.js`。
 - **PHP**：同时支持 OOP 类/魔术方法与过程式顶层脚本（`<top-level>`），默认跳过 `vendor`。
@@ -95,9 +95,9 @@ python -m hnuhound --sources /path/to/src --out-dir ./preprocess_out
 # 仅扫描 JS/TS 与 PHP
 python -m hnuhound --sources /path/to/web_src --languages js,php --top-k 200 --out-dir ./preprocess_out
 
-# 仅扫描 Java/Android 并按业务包前缀收敛（或直接用 --app-package-only 自动收敛到 AndroidManifest.xml 主包）
+# 仅扫描 Java/Android 并按业务包前缀收敛（或用 --app-package-only + --reachable-only 做严格入口门禁过滤）
 python -m hnuhound --sources /path/to/java_src --languages java --include-packages com.example.app --out-dir ./preprocess_out
-python -m hnuhound --sources /path/to/java_src --languages java --manifest /path/to/AndroidManifest.xml --app-package-only --out-dir ./preprocess_out
+python -m hnuhound --sources /path/to/java_src --languages java --manifest /path/to/AndroidManifest.xml --app-package-only --reachable-only --out-dir ./preprocess_out
 
 # 仅扫描 C/C++，同时提取 PrimeVul 风格洁净配对数据集并运行时间切分 Pairwise LTR
 python -m hnuhound --sources /path/to/cpp_src --languages cpp --build-paired-dataset --out-dir ./preprocess_out

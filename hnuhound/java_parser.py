@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .android_flows import is_empty_or_noop_java_method
 from .manifest_parser import ManifestComponent, ManifestInfo
 from .models import SurfaceNode
 
@@ -220,6 +221,108 @@ _DUMMY_JS_BRIDGE_RE = re.compile(
 _REAL_JS_BRIDGE_CALL_RE = re.compile(
     r"@JavascriptInterface\b|\baddJavascriptInterface\s*\(\s*(?!new\s+(?:java\.lang\.)?Object\s*\(\s*\)\s*,|null\s*,)"
 )
+_NON_FASTJSON_DESER_RE = re.compile(
+    r"\b(?:ObjectInputStream|readObject\s*\(|DexClassLoader|PathClassLoader|InMemoryDexClassLoader|"
+    r"Class\.forName\s*\(|Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|ProcessBuilder\s*\(|"
+    r"SpelExpressionParser|parseExpression\s*\(|Ognl\.getValue\s*\(|ScriptEngineManager|"
+    r"InitialContext|(?:\w+Context|ctx)\.lookup\s*\(|new\s+Yaml\s*\(|XMLDecoder|XStream|"
+    r"enableDefaultTyping\s*\(|activateDefaultTyping\s*\()"
+)
+_FASTJSON_AUTOTYPE_RE = re.compile(
+    r"\b(?:SupportAutoType|setAutoTypeSupport\s*\(\s*true|ParserConfig\.getGlobalInstance)\b|@type"
+)
+_FASTJSON_PARSE_OBJ_RE = re.compile(r"\bJSON\.parseObject\s*\(")
+_FASTJSON_TYPED_SECOND_ARG_RE = re.compile(
+    r",\s*(?:new\s+(?:[\w.]+\.)?TypeReference\b|[\w.]+\.TypeReference\b|"
+    r"(?!(?:java\.lang\.)?(?:Object|Class|Serializable)\.class\b|JSONObject\.class\b|Map\.class\b)"
+    r"[A-Za-z_][\w$.]*\.class\b)"
+)
+_NON_CLASS_FORNAME_DESER_RE = re.compile(
+    r"\b(?:ObjectInputStream|readObject\s*\(|DexClassLoader|PathClassLoader|InMemoryDexClassLoader|"
+    r"Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|ProcessBuilder\s*\(|"
+    r"SpelExpressionParser|parseExpression\s*\(|Ognl\.getValue\s*\(|ScriptEngineManager|"
+    r"InitialContext|(?:\w+Context|ctx)\.lookup\s*\(|JSON\.parseObject\s*\(|new\s+Yaml\s*\(|"
+    r"XMLDecoder|XStream|enableDefaultTyping\s*\(|activateDefaultTyping\s*\()"
+)
+_CLASS_FORNAME_CALL_RE = re.compile(
+    r"\bClass\.forName\s*\(([^;()\n]*(?:\([^;()\n]*\)[^;()\n]*)*)\)"
+)
+_CONST_CLASS_ARG_RE = re.compile(
+    r"""^\s*(?:"[A-Za-z0-9_.$]+"|(?:[A-Za-z_]\w*\.)*[A-Z][A-Z0-9_]{2,})\s*(?:,|$)"""
+)
+_CLASS_OBJ_GETNAME_ARG_RE = re.compile(
+    r"^\s*[A-Za-z_$][\w$]*\.(?:getName|getCanonicalName|getSimpleName)\s*\(\s*\)\s*(?:,|$)"
+)
+_CLASS_WILDCARD_PARAM_RE = re.compile(r"\bClass\s*<")
+_FALSE_BOOL_FIELD_RE = re.compile(
+    r"\b(?:(?:private|public|protected)\s+)?(?:static\s+)?(?:final\s+)?boolean\s+"
+    r"([A-Za-z_]\w*)\s*=\s*false\s*;"
+)
+_OTHER_INTENT_INPUT_RE = re.compile(
+    r"\b(?:getData\s*\(\s*\)|getDataString\s*\(\s*\)|"
+    r"getStringExtra\s*\(|getParcelableExtra\s*\(|getBundleExtra\s*\(|"
+    r"getByteArrayExtra\s*\(|getExtras\s*\(\s*\)|getQueryParameter\s*\(|"
+    r"getQueryParameters\s*\(|Intent\.parseUri\s*\()"
+)
+
+
+def _is_safe_typed_fastjson_only(match_body: str) -> bool:
+    """Return True iff `deserialization_reflect` is triggered ONLY by typed FastJSON `parseObject`."""
+    if _NON_FASTJSON_DESER_RE.search(match_body) or _FASTJSON_AUTOTYPE_RE.search(match_body):
+        return False
+    calls = list(_FASTJSON_PARSE_OBJ_RE.finditer(match_body))
+    if not calls:
+        return False
+    for cm in calls:
+        window = match_body[cm.end() : min(len(match_body), cm.end() + 260)]
+        if not _FASTJSON_TYPED_SECOND_ARG_RE.search(window):
+            return False
+    return True
+
+
+def _is_non_string_or_const_class_forname_only(match_body: str) -> bool:
+    """Return True iff `deserialization_reflect` is triggered ONLY by constant or `Class<?>` `Class.forName`."""
+    if _NON_CLASS_FORNAME_DESER_RE.search(match_body):
+        return False
+    calls = list(_CLASS_FORNAME_CALL_RE.finditer(match_body))
+    if not calls:
+        return False
+    has_class_param = bool(_CLASS_WILDCARD_PARAM_RE.search(match_body))
+    for cm in calls:
+        arg_str = cm.group(1)
+        if _CONST_CLASS_ARG_RE.match(arg_str):
+            continue
+        if has_class_param and _CLASS_OBJ_GETNAME_ARG_RE.match(arg_str):
+            continue
+        return False
+    return True
+
+
+def _find_file_const_false_flags(text: str) -> list[str]:
+    """Return boolean flag identifiers initialized to `false` and never reassigned `true` in this file."""
+    flags: list[str] = []
+    for fm in _FALSE_BOOL_FIELD_RE.finditer(text):
+        fname = fm.group(1)
+        if len(fname) < 3 or fname in flags:
+            continue
+        # Ensure it's not toggled to `true` elsewhere in this file
+        if re.search(rf"\b{re.escape(fname)}\s*=\s*true\b", text):
+            continue
+        flags.append(fname)
+    return flags
+
+
+def _detect_const_false_gate(match_body: str, file_false_flags: list[str]) -> str | None:
+    """Return the gating default-false flag name if `match_body` is guarded by a constant-false check."""
+    if re.search(r"\bif\s*\(\s*false\s*\)", match_body):
+        return "literal_false"
+    for flag in file_false_flags:
+        esc = re.escape(flag)
+        if re.search(rf"\bif\s*\(\s*!\s*(?:[A-Za-z_]\w*\.)?{esc}\b[^)\n]{{0,40}}\)\s*(?:\{{\s*)?return\b", match_body):
+            return flag
+        if re.search(rf"\bif\s*\(\s*(?:[A-Za-z_]\w*\.)?{esc}\b(?:\s*&&|\s*\))", match_body):
+            return flag
+    return None
 _DEBUG_BUILD_GATE_RE = re.compile(
     r"(?:\bApplicationInfo\.FLAG_DEBUGGABLE\b|\bFLAG_DEBUGGABLE\b|\bBuildConfig\.DEBUG\b|"
     r"\b(?:isDebuggable|isApkInDebug|isAppDebuggable|isDebugMode)\s*\(|"
@@ -491,6 +594,7 @@ def parse_java_file(
         or outer_class_name.endswith("Provider")
     )
     manifest_has_components = bool(manifest is not None and bool(manifest.class_index))
+    file_const_false_flags = _find_file_const_false_flags(text)
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
@@ -586,6 +690,9 @@ def parse_java_file(
         signals: list[str] = []
         base_score = 0.0
         dummy_js_bridge_ignored = False
+        empty_js_bridge_method = False
+        fastjson_typed_parse_ignored = False
+        non_string_reflection_ignored = False
         is_local_broadcast_only = bool(
             file_uses_local_broadcast
             and not file_has_external_broadcast_reg
@@ -594,15 +701,38 @@ def parse_java_file(
         )
         for sig_name, weight, pat in JAVA_SIGNAL_RULES:
             if pat.search(match_body):
-                if sig_name == "webview_js_bridge" and _DUMMY_JS_BRIDGE_RE.search(match_body) and not _REAL_JS_BRIDGE_CALL_RE.search(match_body):
-                    dummy_js_bridge_ignored = True
-                    continue
+                if sig_name == "webview_js_bridge":
+                    if _DUMMY_JS_BRIDGE_RE.search(match_body) and not _REAL_JS_BRIDGE_CALL_RE.search(match_body):
+                        dummy_js_bridge_ignored = True
+                        continue
+                    if (
+                        "addJavascriptInterface" not in match_body
+                        and ("@JavascriptInterface" in match_body or "JavascriptInterface" in method_annotations)
+                        and is_empty_or_noop_java_method(match_body)
+                    ):
+                        empty_js_bridge_method = True
+                        continue
+                if sig_name == "deserialization_reflect":
+                    if _is_safe_typed_fastjson_only(match_body):
+                        fastjson_typed_parse_ignored = True
+                        continue
+                    if _is_non_string_or_const_class_forname_only(match_body):
+                        non_string_reflection_ignored = True
+                        continue
                 if sig_name == "dynamic_ipc_receiver" and is_local_broadcast_only:
                     continue
                 if sig_name == "mutable_pending_intent" and "FLAG_IMMUTABLE" in match_body and "FLAG_MUTABLE" not in match_body:
                     continue
                 signals.append(sig_name)
                 base_score += weight
+
+        const_false_gate = _detect_const_false_gate(match_body, file_const_false_flags)
+        is_serializable_only_input = bool(
+            "intent_deeplink_input" in signals
+            and "getSerializableExtra" in match_body
+            and not _OTHER_INTENT_INPUT_RE.search(match_body)
+            and "deserialization_reflect" not in signals
+        )
 
         valid_lifecycles = (
             _LIFECYCLE_BY_COMPONENT_TYPE.get(comp.component_type, _ALL_COMPONENT_LIFECYCLES)
@@ -679,6 +809,16 @@ def parse_java_file(
             node_ctx["is_kotlin"] = True
         if dummy_js_bridge_ignored:
             node_ctx["dummy_js_bridge_ignored"] = True
+        if empty_js_bridge_method:
+            node_ctx["empty_js_bridge_method"] = True
+        if fastjson_typed_parse_ignored:
+            node_ctx["fastjson_typed_parse_ignored"] = True
+        if non_string_reflection_ignored:
+            node_ctx["non_string_reflection_ignored"] = True
+        if const_false_gate:
+            node_ctx["const_false_feature_gate"] = const_false_gate
+        if is_serializable_only_input:
+            node_ctx["serializable_only_input"] = True
         if method_annotations:
             node_ctx["annotations"] = method_annotations[:8]
         if route_str or "http_route_entry" in signals:

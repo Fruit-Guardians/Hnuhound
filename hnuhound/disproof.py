@@ -392,6 +392,16 @@ def compute_infeasibility_disproofs(
             disproof_llrs.setdefault(n.node_id, {})["debug_only_build_gate"] = -2.60
             counts["debug_only_build_gate"] += 1
 
+        # 2a-ii. Default-false static feature flag gate (`RNDebug`, `ENABLE_X = false`)
+        if n.context.get("const_false_feature_gate"):
+            disproof_llrs.setdefault(n.node_id, {})["const_false_feature_gate"] = -2.35
+            counts["const_false_feature_gate"] += 1
+
+        # 2a-iii. Empty/no-op JS bridge class or empty `@JavascriptInterface` stub
+        if n.context.get("empty_js_bridge_impl") or n.context.get("empty_js_bridge_method"):
+            disproof_llrs.setdefault(n.node_id, {})["empty_js_bridge_impl"] = -2.20
+            counts["empty_js_bridge_impl"] += 1
+
         # 2b. LocalBroadcastManager-only receiver (in-process, not external IPC)
         if n.context.get("local_broadcast_only"):
             disproof_llrs.setdefault(n.node_id, {})["local_broadcast_only"] = -1.45
@@ -407,10 +417,26 @@ def compute_infeasibility_disproofs(
             disproof_llrs.setdefault(n.node_id, {})["generated_aidl_dispatcher"] = -1.15
             counts["generated_aidl_dispatcher"] += 1
 
+        # 2e. Non-exported `Serializable`-only extra input (unreachable from external JSON/Web)
+        if n.context.get("serializable_only_input") and not n.context.get("exported"):
+            disproof_llrs.setdefault(n.node_id, {})["serializable_only_input"] = -1.25
+            counts["serializable_only_input"] += 1
+
+        cg = n.context.get("call_graph") or {}
+        # 2f. Manifest-declared `exported="false"` component unreachable from any exported entry
+        if (
+            n.context.get("manifest_explicitly_unexported")
+            and not n.context.get("exported")
+            and not n.context.get("grant_uri_permissions")
+            and not cg.get("entry_reachable")
+            and not n.context.get("indirect_js_bridge")
+        ):
+            disproof_llrs.setdefault(n.node_id, {})["manifest_unexported_unreachable"] = -1.10
+            counts["manifest_unexported_unreachable"] += 1
+
         if k3_status == "VIOLATED":
             continue
 
-        cg = n.context.get("call_graph") or {}
         causal = n.causal_analysis or {}
 
         if (
@@ -488,6 +514,18 @@ def attach_evidence_balance(nodes: list[SurfaceNode]) -> dict[str, Any]:
             disproofs.append("pass2_mined_guard_spec")
         if n.context.get("debug_only_gate"):
             disproofs.append("debug_only_build_gate")
+        if n.context.get("const_false_feature_gate"):
+            disproofs.append(f"const_false_feature_gate:{n.context['const_false_feature_gate']}")
+        if n.context.get("empty_js_bridge_impl") or n.context.get("empty_js_bridge_method"):
+            disproofs.append("empty_js_bridge_impl")
+        if n.context.get("serializable_only_input") and not n.context.get("exported"):
+            disproofs.append("serializable_only_input")
+        if (
+            n.context.get("manifest_explicitly_unexported")
+            and not n.context.get("exported")
+            and not (n.context.get("call_graph") or {}).get("entry_reachable")
+        ):
+            disproofs.append("manifest_unexported_unreachable")
         if n.context.get("local_broadcast_only"):
             disproofs.append("local_broadcast_only")
         if n.context.get("unexported_provider") and not n.context.get("exported"):
