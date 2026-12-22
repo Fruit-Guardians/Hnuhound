@@ -96,7 +96,7 @@ fn patterns() -> &'static Patterns {
             r"(?m)^[ \t]*(?:(?:private|protected|public|readonly|static)\s+)+([A-Za-z_]\w*)\s*\??\s*:\s*([A-Za-z_]\w*(?:<[^;=\n]{1,40}>)?)"
         ).unwrap(),
         func_def: Regex::new(
-            r"(?m)^[ \t]*(?:(?:public|protected|private|static|inline|virtual|final|synchronized|async|export|override|constexpr|explicit|function)\s+)*(?:((?:const\s+)?(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*(?:\s*<[^;{}()\n]{1,50}>)?\s*[*&\[\]]*)\s+)?(?:([A-Za-z_]\w*)::)?([A-Za-z_]\w{2,})\s*\(([^;{}]{0,360})\)(?:\s*:\s*([A-Za-z_]\w*(?:<[^;{\n]{1,40}>)?))?[^{;]{0,60}\{"
+            r"(?m)^[ \t]*(?:(?:public|protected|private|static|inline|virtual|final|synchronized|async|export|override|constexpr|explicit|function)\s+)*(?:((?:const\s+)?(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*(?:\s*<[^;{}()\n]{1,50}>)?\s*[*&\[\]]*)\s+)?(?:([A-Za-z_]\w*)::)?([A-Za-z_]\w*)\s*\(([^;{}]{0,360})\)(?:\s*:\s*([A-Za-z_]\w*(?:<[^;{\n]{1,40}>)?))?[^{;]{0,60}\{"
         ).unwrap(),
         local_typed_decl: Regex::new(
             r"(?:^|[;\n\{])[ \t]*(?:(?:const|final|static|auto|var|let)\s+)*((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*(?:\s*<[^;{}()=\n]{1,50}>)?\s*[*&]*)\s+([A-Za-z_]\w*)\s*(?:=|;|\()"
@@ -111,7 +111,7 @@ fn patterns() -> &'static Patterns {
             r"(?:^|[;\n\{])[ \t]*(?:(?:const|auto|var|let|final)\s+)*\$?([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*(?:::|->|\.))?([A-Za-z_]\w{3,})\s*\("
         ).unwrap(),
         qualified_call: Regex::new(
-            r"(?:(\$?[A-Za-z_]\w*(?:\(\))?)\s*(->|\.|::)\s*)?\b([A-Za-z_]\w{2,})\s*\(([^)\n]{0,220})\)"
+            r"(?:(\$?[A-Za-z_]\w*(?:\(\))?)\s*(->|\.|::)\s*)?\b([A-Za-z_]\w*)\s*\(([^)\n]{0,220})\)"
         ).unwrap(),
         call_invoc: Regex::new(r"\b([A-Za-z_]\w{3,})\s*\(").unwrap(),
         validator_def: Regex::new(
@@ -967,8 +967,8 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
                 for (idx, line) in lines.iter().enumerate() {
                     for cm in pats.qualified_call.captures_iter(line) {
                         let mname = &cm[3];
-                        if mname.len() < 4
-                            || is_non_call_keyword(mname)
+                        if is_call_ignore(mname)
+                            || is_primitive_type(mname)
                             || !known_methods.contains(mname)
                         {
                             continue;
@@ -981,6 +981,9 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
                         }
                         let op = cm.get(2).map(|x| x.as_str()).unwrap_or("");
                         let rtypes = resolver.resolve_receiver(recv, op, &m.class_name, &local_vars);
+                        if mname.len() < 4 && (recv.is_empty() || rtypes.is_empty()) {
+                            continue;
+                        }
                         let win_start = idx.saturating_sub(14);
                         let mut prefix = lines[win_start..idx].join("\n");
                         prefix.push('\n');
@@ -1112,12 +1115,15 @@ pub extern "C" fn hnuhound_extract_typed_calls_json(req_ptr: *const c_char) -> *
             let mut m_map: HashMap<String, HashSet<String>> = HashMap::new();
             for cm in pats.qualified_call.captures_iter(&n.snippet) {
                 let mname = &cm[3];
-                if mname.len() < 4 || is_call_ignore(mname) {
+                if is_call_ignore(mname) || is_primitive_type(mname) {
                     continue;
                 }
                 let recv = cm.get(1).map(|x| x.as_str()).unwrap_or("");
                 let op = cm.get(2).map(|x| x.as_str()).unwrap_or("");
                 let rtypes = resolver.resolve_receiver(recv, op, &n.class_name, &local_vars);
+                if mname.len() < 4 && (recv.is_empty() || rtypes.is_empty()) {
+                    continue;
+                }
                 if !rtypes.is_empty() {
                     m_map.entry(mname.to_string()).or_default().extend(rtypes);
                 }
@@ -1639,8 +1645,8 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     CheckCallingPermission|CheckPermission|VerifyAccessToken|CheckAccessToken|IsSystemApp|
                     mutex|lock_guard|unique_lock|shared_lock|pthread_mutex|std::thread|std::async|atomic|
                     cJSON_GetObjectItem|sqlite3_exec|sqlite3_prepare|resize|
-                    reinterpret_cast|const_cast|ForAll|AllPermissions|AllRoles
-                )\b|\.(?:lock|unlock|at|front|back|find)\s*\(|\.get\s*<
+                    reinterpret_cast|const_cast
+                )\b|(?:Verify|Check|Has|Require|Validate)\w*(?:ForAll|AllPermissions|AllRoles|All)\b|\.(?:lock|unlock|at|front|back|find)\s*\(|\.get\s*<
                 "
             ).unwrap()
         })

@@ -301,7 +301,7 @@ def detect_constant_only_callers(
     rel_files: list[str],
     target_nodes: list[SurfaceNode],
     *,
-    max_files_scan: int = 12000,
+    max_files_scan: int = 100_000,
     file_texts: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Inter-procedural constant-argument propagation for high-severity candidate sinks.
@@ -478,6 +478,7 @@ def enrich_interprocedural_callgraph(
     coupled_shards_map: dict[str, set[str]] | None = None,
     glue_reachable_dist: dict[str, int] | None = None,
     symbol_table: Any | None = None,
+    extra_directed_edges: list[tuple[str, str]] | None = None,
     apply_direct_score_boost: bool = True,
     return_edges: bool = False,
 ) -> dict[str, Any]:
@@ -505,12 +506,17 @@ def enrich_interprocedural_callgraph(
         return out
 
     name_to_nodes: dict[str, list[SurfaceNode]] = {}
+    typed_only_short_nodes: dict[str, list[SurfaceNode]] = {}
     node_by_id: dict[str, SurfaceNode] = {}
     for n in nodes:
         node_by_id[n.node_id] = n
         bare = n.method_name.rsplit("::", 1)[-1]
-        if len(bare) >= 4 and bare not in _CALL_IGNORE and not bare.startswith("<"):
+        if not bare or bare in _CALL_IGNORE or bare.startswith("<"):
+            continue
+        if len(bare) >= 4:
             name_to_nodes.setdefault(bare, []).append(n)
+        else:
+            typed_only_short_nodes.setdefault(bare, []).append(n)
 
     caller_counts: Counter[str] = Counter()
     callee_links: dict[str, list[SurfaceNode]] = {}
@@ -550,7 +556,9 @@ def enrich_interprocedural_callgraph(
             for mname, rtypes, _op in symbol_table.extract_typed_calls_from_code(
                 caller.snippet, caller.class_name
             ):
-                if mname == bare_self or len(mname) < 4 or mname in _CALL_IGNORE:
+                if mname == bare_self or mname in _CALL_IGNORE:
+                    continue
+                if len(mname) < 4 and not rtypes:
                     continue
                 typed_calls_map.setdefault(mname, set()).update(rtypes)
 
@@ -559,7 +567,9 @@ def enrich_interprocedural_callgraph(
         all_call_syms = raw_calls | set(typed_calls_map.keys())
 
         for sym in all_call_syms:
-            cands = [t for t in name_to_nodes.get(sym, ()) if t.node_id != caller.node_id]
+            is_short_sym = len(sym) < 4
+            pool = typed_only_short_nodes.get(sym, ()) if is_short_sym else name_to_nodes.get(sym, ())
+            cands = [t for t in pool if t.node_id != caller.node_id]
             if not cands:
                 continue
 
@@ -586,6 +596,8 @@ def enrich_interprocedural_callgraph(
                                 resolved_via_iface = True
                                 break
 
+            if not chosen and is_short_sym:
+                continue
             if not chosen:
                 # Topology-aware disambiguation: same file > same shard > coupled shard > unique global
                 same_file = [t for t in cands if t.file_path == caller.file_path]
@@ -647,6 +659,19 @@ def enrich_interprocedural_callgraph(
             caller_counts[sib.node_id] += 1
             directed_edges.append(ek)
             total_edges += 1
+
+    # Merge optional cross-method member-field taint edges (`onCreate` writes `this.mUrl` -> `initWebView` reads `mUrl`)
+    for u_id, v_id in extra_directed_edges or ():
+        if u_id == v_id or u_id not in node_by_id or v_id not in node_by_id:
+            continue
+        ek = (u_id, v_id)
+        if ek in seen_edges:
+            continue
+        seen_edges.add(ek)
+        callee_links.setdefault(u_id, []).append(node_by_id[v_id])
+        caller_counts[v_id] += 1
+        directed_edges.append(ek)
+        total_edges += 1
 
     # Forward 2-hop BFS from exposed entry nodes (Entry -> Callee -> Callee)
     entry_ids = set(entry_node_ids or ())

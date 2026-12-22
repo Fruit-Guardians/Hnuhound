@@ -100,8 +100,7 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         16.0,
         re.compile(
             r"\b(?:extract|parse_str)\s*\(|"
-            r"CURLOPT_SSL_VERIFYPEER\s*,\s*(?:false|0)\b|"
-            r"\b(?:md5|sha1)\s*\("
+            r"CURLOPT_SSL_VERIFYPEER\s*,\s*(?:false|0)\b"
         ),
     ),
 )

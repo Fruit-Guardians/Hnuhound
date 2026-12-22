@@ -679,6 +679,18 @@ def rank_and_enrich_nodes(
     # Build dual-mode AST / Structural Symbol, Inheritance & Type Table (single pass, shared file cache)
     symbol_table = build_repo_symbol_table(source_root, rel_files)
 
+    # Cross-method member-field taint flow (`onCreate` writes `this.mUrl` -> `initWebView` reads `mUrl`)
+    field_taint_links = symbol_table.find_class_field_taint_links(
+        nodes, entry_node_ids, eff_non_exported
+    )
+    field_taint_edges: list[tuple[str, str]] = []
+    for w_node, r_node, fname in field_taint_links:
+        field_taint_edges.append((w_node.node_id, r_node.node_id))
+        r_node.context.setdefault("field_taint_flow", []).append(
+            {"writer": w_node.symbol, "field": fname}
+        )
+        llr_by_node[r_node.node_id]["field_taint_flow"] = 0.85
+
     # Type- & topology-disambiguated bidirectional call graph + 4-hop full-repo glue reachability
     glue_dist = build_glue_symbol_reachability(
         source_root,
@@ -695,6 +707,7 @@ def rank_and_enrich_nodes(
         coupled_shards_map=coupled_shards_map,
         glue_reachable_dist=glue_dist,
         symbol_table=symbol_table,
+        extra_directed_edges=field_taint_edges,
         apply_direct_score_boost=False,
         return_edges=True,
     )
@@ -1085,7 +1098,7 @@ def rank_and_enrich_nodes(
         "pairwise_ltr": pairwise_ltr_meta,
         "base_rate_intercept": base_rate_intercept,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
-        "symbol_table": symbol_table.summary_dict(),
+        "symbol_table": {**symbol_table.summary_dict(), "class_field_taint_links": len(field_taint_links)},
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
         "parser_backend": f"tree_sitter({','.join(ast_langs)})" if ast_langs else "regex_brace_zero_dep",

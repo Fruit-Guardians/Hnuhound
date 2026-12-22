@@ -51,10 +51,10 @@
     - **非代码信任边界元数据注入（默认开启，`--no-metadata` 可关）**：自动解析 OpenHarmony `*.idl` 远程 IPC 方法、`sa_profile/*.json`（`foundation`/`distributed`）与 `*.cfg`（`uid`/`caps`/特权权限）、Android `*file_paths*.xml`（宽泛 FileProvider 路径暴露）与 `network_security_config.xml`，以及 Web 全局鉴权中间件，向卡尔曼闭环注入源码之外的新安全上下文。
     - **全仓跨文件按需 Mini-CEGAR 深层精化（默认 `--cegar-rounds 3 --cegar-probes 60`，`--deep` 模式一键提升至 `6 轮 × 80 探针`）**：单遍全仓索引跨文件调用点（含通用短方法名防撞名、类作用域校验与客户端代理排除）和跨文件 `Check*`/`Verify*`/`Validate*`/`Safe*`/`Canonical*` 自定义校验函数体，向卡尔曼闭环注入精确跨过程证据，并将具体调用点 `file:line` 与实参来源写入 `cegar_call_sites`。
     - **全上下文自包含调用链包（`chains.json`，默认 Top-50，`--deep` 模式 Top-80）**：自动附带每个节点的 `deep_context`（CEGAR 精确调用点、4-hop 污点链、反证/防护详情、元数据命中、控制论修正轨迹）及 Top-2 上游调用者/下游被调者的 16 行紧凑代码片段（`snippet_excerpt`），让人工或下游模型无需反复跳转文件即可直接核验漏洞。
-13. **双模 AST 符号表、类型/接口多态解析与 4-hop 污点链引擎（`hnuhound/symbol_table.py` + `hnuhound/ast_backend.py`，`v1.9.0`）**：
-    - **双模解析架构**：安装 `tree-sitter` 时自动启用 C 原生语法树提取，未安装时无缝回退至零依赖去注释结构化解析器；全仓单遍提取类继承/接口实现图（`class_subclasses`）、成员变量类型表（自动解包 `sptr<T>`/`shared_ptr<T>`/`unique_ptr<T>`）及全仓函数签名/返回类型表，并复用内存文件缓存减少重复磁盘读取。
-    - **类型感知调用图与接口多态消歧**：调用图建边优先按接收者类型（局部变量、形参、类成员字段、工厂返回类型）和继承树将接口调用（如 `sptr<IFoo>->Bar()`）精确解析到具体服务端实现类（自动排除客户端 `*Proxy` 代理），显著降低跨模块同名撞边误报。
-    - **4-hop 反向污点链追踪（含结构体字段穿透）**：在 Mini-CEGAR 中新增 Channel E，穿透无风险标记的中间胶水函数和结构体字段传递（如 `param.path = data.ReadString(); Handle(param); -> Open(param.path)`），自动重建并导出完整的 `IPC Entry -> Manager -> Helper -> Sink` 多跳路径至 `chains.json` 的 `deep_context.cegar_taint_chains`。
+13. **双模 AST 符号表、类型/接口多态解析与多维污点链引擎（`hnuhound/symbol_table.py` + `hnuhound/ast_backend.py`，`v1.14.0`）**：
+    - **双模解析 + 10 万文件规模无截断**：安装 `tree-sitter` 时自动启用 C 原生语法树提取，配合 32 核 Rust/Rayon 加速内核（`rust_core/`）支持高达 `100,000` 文件全仓单遍索引（含截断显式统计）、类继承/接口实现图、智能指针/泛型字段解包及全仓方法签名表。
+    - **类型感知调用图（含 ProGuard/R8 短混淆名 `a()`/`b()` 解析）**：调用图建边优先按接收者类型和继承树解析具体实现类（自动排除 `*Proxy`），在接收者类型明确时可安全穿透 1~3 字符混淆方法名建边。
+    - **4-hop 反向污点链 + 跨方法成员字段流 + 返回值辅助传播**：不仅穿透中间无风险胶水函数与结构体字段传递，还自动追踪**同对象成员字段跨生命周期中转**（如 `onCreate` 写 `this.mUrl` → `initWebView` 读 `mUrl` 进 `loadUrl`）与**返回值辅助函数污点传递**，并完整导出至 `chains.json` 的 `deep_context`（`cegar_taint_chains` & `field_taint_flow`）。
 
 ## 单文件、多文件与多源根模式
 

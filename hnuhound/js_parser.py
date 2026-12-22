@@ -268,11 +268,37 @@ def _detect_js_language(file_path: Path) -> str:
     return "js"
 
 
+_JS_CONST_FETCH_ONLY_RE = re.compile(
+    r"""\bfetch\s*\(\s*['"][^'"]+['"]\s*(?:,|\))"""
+)
+_JS_DYNAMIC_NET_RE = re.compile(
+    r"""\b(?:fetch|axios(?:\.(?:get|post|put|delete|request))?|https?\.request|got(?:\.(?:get|post))?)\s*\(\s*(?!['"][^'"]+['"]\s*(?:,|\)))"""
+)
+_JS_REAL_FS_CALL_RE = re.compile(
+    r"\b(?:fs\.(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|"
+    r"createWriteStream|unlink|unlinkSync|open|openSync|rm|rmSync)|res\.(?:sendFile|download)|fileIo\.open)\s*\("
+)
+_JS_PATH_JOIN_CALL_RE = re.compile(r"\bpath\.join\s*\(([^)\n]{1,200})\)")
+_JS_STATIC_PATH_ARG_RE = re.compile(r"""^\s*(?:__dirname|__filename|['"][^'"$]+['"])\s*$""")
+
+
+def _has_dynamic_path_join(body: str) -> bool:
+    for m in _JS_PATH_JOIN_CALL_RE.finditer(body):
+        args = [a.strip() for a in m.group(1).split(",") if a.strip()]
+        if any(not _JS_STATIC_PATH_ARG_RE.match(a) for a in args):
+            return True
+    return False
+
+
 def _score_js_body(body: str) -> tuple[list[str], float]:
     signals: list[str] = []
     score = 0.0
     for sig_name, weight, pat in JS_SIGNAL_RULES:
         if pat.search(body):
+            if sig_name == "ssrf_network" and _JS_CONST_FETCH_ONLY_RE.search(body) and not _JS_DYNAMIC_NET_RE.search(body):
+                continue
+            if sig_name == "path_fs_io" and not _JS_REAL_FS_CALL_RE.search(body) and not _has_dynamic_path_join(body):
+                continue
             signals.append(sig_name)
             score += weight
     return signals, score

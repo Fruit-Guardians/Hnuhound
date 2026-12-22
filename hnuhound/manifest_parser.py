@@ -53,6 +53,8 @@ class ManifestComponent:
     read_permission: str = ""
     write_permission: str = ""
     authorities: str = ""
+    grant_uri_permissions: bool = False
+    path_permissions: list[str] = field(default_factory=list)
     actions: list[str] = field(default_factory=list)
     deeplinks: list[DeepLinkSpec] = field(default_factory=list)
 
@@ -66,6 +68,8 @@ class ManifestComponent:
             "read_permission": self.read_permission,
             "write_permission": self.write_permission,
             "authorities": self.authorities,
+            "grant_uri_permissions": self.grant_uri_permissions,
+            "path_permissions": self.path_permissions,
             "actions": self.actions,
             "deeplinks": [d.to_dict() for d in self.deeplinks],
         }
@@ -74,6 +78,8 @@ class ManifestComponent:
 @dataclass(slots=True)
 class ManifestInfo:
     package_name: str = ""
+    target_sdk_version: int | None = None
+    min_sdk_version: int | None = None
     debuggable: bool = False
     allow_backup: bool | None = None
     uses_cleartext_traffic: bool | None = None
@@ -88,6 +94,8 @@ class ManifestInfo:
     def to_dict(self) -> dict[str, Any]:
         return {
             "package_name": self.package_name,
+            "target_sdk_version": self.target_sdk_version,
+            "min_sdk_version": self.min_sdk_version,
             "debuggable": self.debuggable,
             "allow_backup": self.allow_backup,
             "uses_cleartext_traffic": self.uses_cleartext_traffic,
@@ -134,6 +142,14 @@ def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
         return info
 
     info.package_name = root.attrib.get("package", "").strip()
+    uses_sdk = root.find("uses-sdk")
+    if uses_sdk is not None:
+        tsdk = _attr(uses_sdk, "targetSdkVersion")
+        msdk = _attr(uses_sdk, "minSdkVersion")
+        if tsdk.isdigit():
+            info.target_sdk_version = int(tsdk)
+        if msdk.isdigit():
+            info.min_sdk_version = int(msdk)
     app = root.find("application")
     if app is None:
         return info
@@ -182,6 +198,19 @@ def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
                     if dl.scheme or dl.host or dl.path or dl.path_prefix or dl.path_pattern:
                         deeplinks.append(dl)
 
+            grant_uri = _parse_bool(_attr(elem, "grantUriPermissions")) is True or bool(
+                elem.findall("grant-uri-permission")
+            )
+            path_perms: list[str] = []
+            for pp in elem.findall("path-permission"):
+                p_val = _attr(pp, "path") or _attr(pp, "pathPrefix") or _attr(pp, "pathPattern")
+                if p_val:
+                    path_perms.append(p_val)
+            for gp in elem.findall("grant-uri-permission"):
+                g_val = _attr(gp, "path") or _attr(gp, "pathPrefix") or _attr(gp, "pathPattern")
+                if g_val and g_val not in path_perms:
+                    path_perms.append(g_val)
+
             comp = ManifestComponent(
                 component_type=tag,
                 class_name=cls_name,
@@ -191,6 +220,8 @@ def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
                 read_permission=_attr(elem, "readPermission"),
                 write_permission=_attr(elem, "writePermission"),
                 authorities=_attr(elem, "authorities"),
+                grant_uri_permissions=grant_uri,
+                path_permissions=path_perms,
                 actions=actions,
                 deeplinks=deeplinks,
             )

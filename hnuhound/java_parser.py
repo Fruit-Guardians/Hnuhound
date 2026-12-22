@@ -508,7 +508,7 @@ def parse_java_file(
         is_unexported_provider_class = bool(
             (is_provider_file or class_name.endswith("Provider"))
             and manifest_has_components
-            and (comp is None or not comp.exported)
+            and (comp is None or (not comp.exported and not comp.grant_uri_permissions))
         )
         manifest_ctx: dict[str, Any] = {}
         manifest_bonus = 0.0
@@ -520,8 +520,16 @@ def parse_java_file(
                 "permission": comp.permission,
                 "deeplinks": [d.to_uri_pattern() for d in comp.deeplinks],
             }
+            if comp.grant_uri_permissions:
+                manifest_ctx["grant_uri_permissions"] = True
+                if comp.path_permissions:
+                    manifest_ctx["path_permissions"] = list(comp.path_permissions)
+            if manifest is not None and manifest.target_sdk_version is not None:
+                manifest_ctx["target_sdk_version"] = manifest.target_sdk_version
             if comp.exported:
                 manifest_bonus += 25.0 if not comp.permission else 12.0
+            elif comp.grant_uri_permissions:
+                manifest_bonus += 10.0
             if comp.deeplinks:
                 manifest_bonus += 15.0
 
@@ -615,8 +623,12 @@ def parse_java_file(
             node_ctx = {
                 "component_type": comp.component_type,
                 "exported": False,
-                "manifest_explicitly_unexported": True,
+                "manifest_explicitly_unexported": not comp.grant_uri_permissions,
             }
+            if comp.grant_uri_permissions:
+                node_ctx["grant_uri_permissions"] = True
+                if comp.path_permissions:
+                    node_ctx["path_permissions"] = list(comp.path_permissions)
         if is_kotlin:
             node_ctx["is_kotlin"] = True
         if dummy_js_bridge_ignored:

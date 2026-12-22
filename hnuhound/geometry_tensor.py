@@ -552,6 +552,7 @@ def build_call_chain_bundles(
             "cegar_refinement": ctx.get("cegar_refinement", []),
             "cegar_call_sites": ctx.get("cegar_call_sites", []),
             "cegar_taint_chains": ctx.get("cegar_taint_chains", []),
+            "field_taint_flow": ctx.get("field_taint_flow", []),
             "caller_guarded": ctx.get("caller_guarded"),
             "all_callers_constant_args": ctx.get("all_callers_constant_args"),
             "metadata_idl_exposed": bool(ctx.get("metadata_idl_exposed")),

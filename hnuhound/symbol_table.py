@@ -102,11 +102,11 @@ _TS_FIELD_RE = re.compile(
     re.MULTILINE,
 )
 
-# Function / method definitions across all 4 languages
+# Function / method definitions across all 4 languages (supports 1-3 char obfuscated ProGuard/R8 names)
 _FUNC_DEF_RE = re.compile(
     r"^[ \t]*(?:(?:public|protected|private|static|inline|virtual|final|synchronized|async|export|override|constexpr|explicit|function)\s+)*"
     r"(?:((?:const\s+)?(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*(?:\s*<[^;{}()\n]{1,50}>)?\s*[*&\[\]]*)\s+)?"
-    r"(?:([A-Za-z_]\w*)::)?([A-Za-z_]\w{2,})\s*\(([^;{}]{0,360})\)"
+    r"(?:([A-Za-z_]\w*)::)?([A-Za-z_]\w*)\s*\(([^;{}]{0,360})\)"
     r"(?:\s*:\s*([A-Za-z_]\w*(?:<[^;{\n]{1,40}>)?))?"
     r"[^{;]{0,60}\{",
     re.MULTILINE,
@@ -130,19 +130,27 @@ _LOCAL_CALL_ASSIGN_RE = re.compile(
     r"(?:[A-Za-z_]\w*(?:::|->|\.))?([A-Za-z_]\w{3,})\s*\("
 )
 
-# Qualified call expression: captures optional receiver + operator + method + args
+# Qualified call expression: captures optional receiver + operator + method + args (supports 1-3 char obfuscated methods)
 _QUALIFIED_CALL_RE = re.compile(
-    r"(?:(\$?[A-Za-z_]\w*(?:\(\))?)\s*(->|\.|::)\s*)?\b([A-Za-z_]\w{2,})\s*\(([^)\n]{0,220})\)"
+    r"(?:(\$?[A-Za-z_]\w*(?:\(\))?)\s*(->|\.|::)\s*)?\b([A-Za-z_]\w*)\s*\(([^)\n]{0,220})\)"
 )
 
 _NON_CALL_KEYWORDS: frozenset[str] = frozenset(
     {
         "if", "for", "while", "switch", "catch", "return", "sizeof", "typeof", "new",
         "delete", "throw", "static_cast", "reinterpret_cast", "const_cast", "dynamic_cast",
+        "get", "set", "add", "put", "run", "log", "str", "len", "map", "max", "min",
         "HILOG_INFO", "HILOG_ERROR", "HILOG_WARN", "HILOG_DEBUG",
         "APP_LOGI", "APP_LOGE", "APP_LOGW", "APP_LOGD", "LOGI", "LOGE", "LOGW", "LOGD",
         "MEDIA_LOGI", "MEDIA_LOGE", "MEDIA_LOGW", "MEDIA_LOGD", "CHECK_AND_RETURN_RET_LOG",
     }
+)
+_FIELD_WRITE_RE = re.compile(
+    r"(?:(?:this\s*(?:\.|->)\s*)([A-Za-z_]\w*)|\b(m[A-Z][A-Za-z0-9_]*|[a-z][A-Za-z0-9_]+_)\b)\s*=\s*([^\n;]+)"
+)
+_PREFIX_ASSIGN_RE = re.compile(
+    r"(?:(?:final\s+)?(?:const|let|var|auto|[\w:<>*&\s\[\]]+?)\s+)?"
+    r"\$?([A-Za-z_]\w*)\s*=\s*([^\n;]+)"
 )
 
 
@@ -311,6 +319,7 @@ class RepoSymbolTable:
     engine: str = "structural-fallback"
     tree_sitter_files: int = 0
     total_files_indexed: int = 0
+    files_truncated: int = 0
     class_parents: dict[str, list[str]] = field(default_factory=dict)
     class_subclasses: dict[str, set[str]] = field(default_factory=dict)
     class_fields: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -509,9 +518,12 @@ class RepoSymbolTable:
             recv = m.group(1) or ""
             op = m.group(2) or ""
             mname = m.group(3)
-            if mname in _NON_CALL_KEYWORDS or len(mname) < 3:
+            if mname in _NON_CALL_KEYWORDS or mname in _PRIMITIVE_TYPES:
                 continue
             rtypes = self.resolve_receiver_types(recv, op, enclosing_class, local_vars)
+            # Short obfuscated names (1-3 chars like `a()`, `b()`) require an explicit resolved receiver type
+            if len(mname) < 4 and not (recv and rtypes):
+                continue
             key = (mname, tuple(rtypes[:6]))
             if key not in seen:
                 seen.add(key)
@@ -537,18 +549,20 @@ class RepoSymbolTable:
                 for idx, line in enumerate(lines):
                     for cm in _QUALIFIED_CALL_RE.finditer(line):
                         mname = cm.group(3)
-                        if mname in _NON_CALL_KEYWORDS or len(mname) < 4:
+                        if mname in _NON_CALL_KEYWORDS or mname in _PRIMITIVE_TYPES:
                             continue
                         if mname == meth.method_name and (cm.group(1) or "") in {"", "this", "self"}:
                             continue
                         if mname not in self.methods_by_name:
                             continue
-                        bucket = rev.setdefault(mname, [])
-                        if len(bucket) >= 24:
-                            continue
                         recv = cm.group(1) or ""
                         op = cm.group(2) or ""
                         rtypes = self.resolve_receiver_types(recv, op, meth.class_name, local_vars)
+                        if len(mname) < 4 and not (recv and rtypes):
+                            continue
+                        bucket = rev.setdefault(mname, [])
+                        if len(bucket) >= 24:
+                            continue
                         win_start = max(0, idx - 14)
                         prefix = "\n".join(lines[win_start:idx]) + "\n" + line[: cm.start()]
                         bucket.append(
@@ -604,8 +618,11 @@ class RepoSymbolTable:
                 continue
 
             sites = rev.get(cur_meth, [])
+            is_short_meth = len(cur_meth) < 4
             for site in sites:
-                # Type compatibility check: if site resolved concrete receiver types, require match!
+                # Type compatibility check: required strictly for short obfuscated names, and always enforced when resolved
+                if is_short_meth and not site.resolved_types:
+                    continue
                 if site.resolved_types and cur_cls:
                     allowed = set(site.resolved_types)
                     ancs = self.get_ancestors(cur_cls)
@@ -639,6 +656,31 @@ class RepoSymbolTable:
                     continue
 
                 caller_param_names = {pn: idx for idx, (_, pn) in enumerate(caller_entry.params)}
+                # Forward local taint & return-value helper propagation within the call-site prefix
+                # (e.g., `Intent it = getIntent(); String u = Helper.extractUrl(it); sink(u);`)
+                prefix_tainted_vars: set[str] = set()
+                prefix_param_sources: dict[str, set[int]] = {}
+                for pam in _PREFIX_ASSIGN_RE.finditer(site.prefix):
+                    lhs_v = pam.group(1)
+                    rhs_v = pam.group(2)
+                    if lhs_v in _PRIMITIVE_TYPES:
+                        continue
+                    if not caller_is_unexported and (
+                        _UNTRUSTED_SOURCE_RE.search(rhs_v)
+                        or any(re.search(rf"\b{re.escape(tv)}\b", rhs_v) for tv in prefix_tainted_vars)
+                    ):
+                        prefix_tainted_vars.add(lhs_v)
+                    else:
+                        derived_pidxs: set[int] = set()
+                        for pn, pidx in caller_param_names.items():
+                            if re.search(rf"\b{re.escape(pn)}\b", rhs_v):
+                                derived_pidxs.add(pidx)
+                        for lv, lpidxs in prefix_param_sources.items():
+                            if re.search(rf"\b{re.escape(lv)}\b", rhs_v):
+                                derived_pidxs.update(lpidxs)
+                        if derived_pidxs:
+                            prefix_param_sources[lhs_v] = derived_pidxs
+
                 next_param_idxs: set[int] = set()
                 direct_taint_hit = False
 
@@ -651,12 +693,20 @@ class RepoSymbolTable:
                     if not bm:
                         continue
                     base_var = bm.group(1)
+                    if not caller_is_unexported and base_var in prefix_tainted_vars:
+                        direct_taint_hit = True
+                        break
+                    if base_var in prefix_param_sources:
+                        next_param_idxs.update(prefix_param_sources[base_var])
                     # Check if `base_var` or `base_var.field` / `base_var->field` was assigned from an untrusted source in caller
                     assign_pat = re.compile(
                         rf"\b{re.escape(base_var)}(?:(?:\.|->)[A-Za-z_]\w*)?\s*=\s*([^\n;]+)"
                     )
                     for rhs in assign_pat.findall(site.prefix):
-                        if not caller_is_unexported and _UNTRUSTED_SOURCE_RE.search(rhs):
+                        if not caller_is_unexported and (
+                            _UNTRUSTED_SOURCE_RE.search(rhs)
+                            or any(re.search(rf"\b{re.escape(tv)}\b", rhs) for tv in prefix_tainted_vars)
+                        ):
                             direct_taint_hit = True
                             break
                         # Also propagate through 1 local alias (`auto x = param.field;` -> base `param`)
@@ -691,6 +741,77 @@ class RepoSymbolTable:
 
         return found_chains
 
+    def find_class_field_taint_links(
+        self,
+        nodes: list[Any],
+        entry_node_ids: set[str],
+        non_exported_classes: set[str] | None = None,
+    ) -> list[tuple[Any, Any, str]]:
+        """Detect cross-method member-field taint flows within the same class or subclass.
+
+        Example: `MainActivity.onCreate` writes `this.mUrl = getIntent().getStringExtra("url")`,
+        and sibling lifecycle method `MainActivity.initWebView` passes `mUrl` to `loadUrl(mUrl)`.
+        Returns `[(writer_node, reader_node, field_name), ...]`.
+        """
+        non_exp = non_exported_classes or set()
+        by_outer_class: dict[str, list[Any]] = {}
+        for n in nodes:
+            if not n.class_name:
+                continue
+            outer = n.class_name.split("$", 1)[0]
+            by_outer_class.setdefault(outer, []).append(n)
+
+        links: list[tuple[Any, Any, str]] = []
+        seen_links: set[tuple[str, str, str]] = set()
+        for outer_cls, grp in by_outer_class.items():
+            if len(grp) < 2 or outer_cls in non_exp or outer_cls.endswith("Proxy"):
+                continue
+            known_fields = set(self.class_fields.get(outer_cls, {}).keys())
+            tainted_field_writers: dict[str, list[Any]] = {}
+
+            for w in grp:
+                if w.node_id not in entry_node_ids:
+                    continue
+                if w.context.get("debug_only_gate") or w.context.get("is_client_proxy"):
+                    continue
+                # Find local tainted vars in writer first (1-hop)
+                w_tainted: set[str] = set()
+                for pam in _PREFIX_ASSIGN_RE.finditer(w.snippet):
+                    if _UNTRUSTED_SOURCE_RE.search(pam.group(2)):
+                        w_tainted.add(pam.group(1))
+                for fwm in _FIELD_WRITE_RE.finditer(w.snippet):
+                    fname = fwm.group(1) or fwm.group(2) or ""
+                    rhs = fwm.group(3) or ""
+                    if not fname or len(fname) < 2 or fname in _PRIMITIVE_TYPES:
+                        continue
+                    # Accept `this.field = ...`, known class fields, or `mField`/`field_` naming conventions
+                    is_explicit_this = fwm.group(1) is not None
+                    if not is_explicit_this and fname not in known_fields and not (fname.startswith("m") and len(fname) >= 3 and fname[1].isupper()) and not fname.endswith("_"):
+                        continue
+                    if _UNTRUSTED_SOURCE_RE.search(rhs) or any(
+                        re.search(rf"\b{re.escape(tv)}\b", rhs) for tv in w_tainted
+                    ):
+                        tainted_field_writers.setdefault(fname, []).append(w)
+
+            if not tainted_field_writers:
+                continue
+
+            for r in grp:
+                if r.context.get("debug_only_gate") or r.context.get("is_client_proxy"):
+                    continue
+                r_sink_vars = set((r.causal_analysis or {}).get("sink_vars") or [])
+                for fname, writers in tainted_field_writers.items():
+                    # Check if reader consumes `fname` (as a sink arg or read expression)
+                    if fname in r_sink_vars or re.search(rf"\b(?:this\s*(?:\.|->)\s*)?{re.escape(fname)}\b(?!\s*=[^=])", r.snippet):
+                        for w in writers:
+                            if w.node_id == r.node_id:
+                                continue
+                            lk = (w.node_id, r.node_id, fname)
+                            if lk not in seen_links:
+                                seen_links.add(lk)
+                                links.append((w, r, fname))
+        return links
+
     def summary_dict(self) -> dict[str, Any]:
         ifaces_with_impls = sum(1 for subs in self.class_subclasses.values() if subs)
         total_fields = sum(len(f) for f in self.class_fields.values())
@@ -699,6 +820,7 @@ class RepoSymbolTable:
             "engine": self.engine,
             "tree_sitter_files": self.tree_sitter_files,
             "files_indexed": self.total_files_indexed,
+            "files_truncated": self.files_truncated,
             "classes_indexed": len(set(self.class_parents) | set(self.class_fields) | set(self.methods_by_class)),
             "interfaces_or_bases_with_subclasses": ifaces_with_impls,
             "typed_fields_indexed": total_fields,
@@ -714,7 +836,7 @@ def build_repo_symbol_table(
     source_root: Path,
     rel_files: list[str],
     *,
-    max_files_scan: int = 12000,
+    max_files_scan: int = 100_000,
     max_file_bytes: int = 512_000,
 ) -> RepoSymbolTable:
     """Build `RepoSymbolTable` in one single pass over repository files.
@@ -727,6 +849,8 @@ def build_repo_symbol_table(
     table = RepoSymbolTable()
     if not rel_files:
         return table
+    if len(rel_files) > max_files_scan:
+        table.files_truncated = len(rel_files) - max_files_scan
 
     # Fast path: 32-core Rayon native Rust parallel indexer (if hnuhound_core library is compiled)
     rust_info = get_rust_backend_info()

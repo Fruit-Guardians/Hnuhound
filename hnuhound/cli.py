@@ -34,6 +34,8 @@ def _merge_manifest_with_host(plugin_mf: ManifestInfo, host_mf: ManifestInfo) ->
     merged_idx.update(plugin_mf.class_index)
     return ManifestInfo(
         package_name=plugin_mf.package_name or host_mf.package_name,
+        target_sdk_version=plugin_mf.target_sdk_version if plugin_mf.target_sdk_version is not None else host_mf.target_sdk_version,
+        min_sdk_version=plugin_mf.min_sdk_version if plugin_mf.min_sdk_version is not None else host_mf.min_sdk_version,
         debuggable=bool(plugin_mf.debuggable or host_mf.debuggable),
         allow_backup=plugin_mf.allow_backup if plugin_mf.allow_backup is not None else host_mf.allow_backup,
         uses_cleartext_traffic=plugin_mf.uses_cleartext_traffic if plugin_mf.uses_cleartext_traffic is not None else host_mf.uses_cleartext_traffic,

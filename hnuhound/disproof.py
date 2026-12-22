@@ -250,6 +250,8 @@ def _detect_xxe_root_tag_wrapped_callers(
     rel_files: list[str],
     xxe_nodes: list[SurfaceNode],
     file_texts: dict[str, str] | None = None,
+    *,
+    max_files_scan: int = 100_000,
 ) -> dict[str, int]:
     """Return `{node_id: wrapped_call_count}` for XXE targets whose callers all wrap input in a literal XML root tag."""
     cands = [n for n in xxe_nodes if len(n.method_name) >= 5]
@@ -262,7 +264,7 @@ def _detect_xxe_root_tag_wrapped_callers(
     stats: dict[str, list[int]] = {m: [0, 0] for m in by_name}  # [wrapped_calls, unwrapped_calls]
     cached = file_texts or {}
     root = source_root.resolve()
-    for rel in rel_files[:12000]:
+    for rel in rel_files[:max_files_scan]:
         if rel in cached:
             text = cached[rel]
         else:

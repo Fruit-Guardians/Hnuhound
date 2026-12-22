@@ -417,7 +417,7 @@ def _build_repo_symbol_and_callsite_index(
     target_method_names: set[str],
     *,
     index_validators: bool = True,
-    max_files_scan: int = 12000,
+    max_files_scan: int = 100_000,
     file_texts: dict[str, str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
     """Single-pass repo-wide index of cross-file call sites AND custom validator bodies.
@@ -933,12 +933,14 @@ def run_demand_driven_cegar(
             channel_counts["const_member_invariant"] += 1
             node_cegar_notes.append(f"const_field:{','.join(const_fields[:2])}")
 
-        # Channel E (v1.9.0): Up-to-4-Hop Typed Backward Taint Chain with Struct-Field Propagation
+        # Channel E (v1.9.0 / v1.14.0): Up-to-4-Hop Typed Backward Taint Chain (supports obfuscated short names via receiver types)
         if (
             not any_tainted
             and symbol_table is not None
-            and len(n.method_name) >= 6
-            and n.method_name not in _GENERIC_CROSS_FILE_METHODS
+            and (
+                (len(n.method_name) >= 6 and n.method_name not in _GENERIC_CROSS_FILE_METHODS)
+                or (1 <= len(n.method_name) < 6 and bool(n.class_name) and n.method_name not in _GENERIC_CROSS_FILE_METHODS)
+            )
         ):
             taint_chains = symbol_table.trace_multihop_taint_chains(
                 n.class_name,
