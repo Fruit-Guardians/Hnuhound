@@ -527,12 +527,20 @@ def enrich_interprocedural_callgraph(
     interface_dispatches_resolved = 0
     coupled = coupled_shards_map or {}
 
-    # Batch-extract typed calls in parallel Rust when symbol_table + native core are available
+    # Batch-extract typed calls in parallel Rust (with true Tree-sitter AST when v2.0.0 DLL is loaded)
+    from .rust_bridge import get_rust_backend_info
+    rust_info = get_rust_backend_info()
+    rust_ast_active = bool(rust_info and rust_info.get("ast") == "tree-sitter")
     rust_typed_calls_by_node: dict[str, dict[str, list[str]]] | None = None
     if symbol_table is not None:
         rust_typed_calls_by_node = rust_extract_typed_calls(
             [
-                {"node_id": n.node_id, "class_name": n.class_name, "snippet": n.snippet}
+                {
+                    "node_id": n.node_id,
+                    "class_name": n.class_name,
+                    "snippet": n.snippet,
+                    "language": "kotlin" if n.context.get("is_kotlin") else n.language,
+                }
                 for n in nodes
             ],
             symbol_table.class_parents,
@@ -548,10 +556,13 @@ def enrich_interprocedural_callgraph(
 
         # Collect call targets with optional receiver types from RepoSymbolTable
         typed_calls_map: dict[str, set[str]] = {}
-        if rust_typed_calls_by_node is not None:
+        used_rust_ast_calls = False
+        if rust_typed_calls_by_node is not None and caller.node_id in rust_typed_calls_by_node:
             for mname, rtypes in (rust_typed_calls_by_node.get(caller.node_id) or {}).items():
                 if mname != bare_self:
                     typed_calls_map[mname] = set(rtypes)
+            if rust_ast_active and not caller.context.get("is_kotlin") and caller.language in {"java", "c", "cpp", "js", "ts", "php"}:
+                used_rust_ast_calls = True
         elif symbol_table is not None:
             for mname, rtypes, _op in symbol_table.extract_typed_calls_from_code(
                 caller.snippet, caller.class_name
@@ -562,9 +573,12 @@ def enrich_interprocedural_callgraph(
                     continue
                 typed_calls_map.setdefault(mname, set()).update(rtypes)
 
-        raw_calls = set(_CALL_INVOCATION_RE.findall(caller.snippet))
-        raw_calls.discard(bare_self)
-        all_call_syms = raw_calls | set(typed_calls_map.keys())
+        if used_rust_ast_calls:
+            all_call_syms = set(typed_calls_map.keys())
+        else:
+            raw_calls = set(_CALL_INVOCATION_RE.findall(caller.snippet))
+            raw_calls.discard(bare_self)
+            all_call_syms = raw_calls | set(typed_calls_map.keys())
 
         for sym in all_call_syms:
             is_short_sym = len(sym) < 4

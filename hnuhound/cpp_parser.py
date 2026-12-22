@@ -9,8 +9,9 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from typing import Any
 
-from .java_parser import find_matching_brace_c_style, offset_to_line
+from .java_parser import find_matching_brace_c_style, mask_ast_noise_spans, offset_to_line
 from .models import SurfaceNode
 
 NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w:]*)\s*\{", re.MULTILINE)
@@ -191,8 +192,13 @@ def parse_cpp_file(
     max_file_bytes: int = 512_000,
     rel_path: str | None = None,
     brace_map: dict[int, int] | None = None,
+    ast_methods: list[dict[str, Any]] | None = None,
 ) -> list[SurfaceNode]:
-    """Parse a single C/C++/header file and extract function-level `SurfaceNode` items."""
+    """Parse a single C/C++/header file and extract function-level `SurfaceNode` items.
+
+    When `ast_methods` from the Rust `tree-sitter` engine is provided, exact AST function
+    spans and comment/raw-string masks are used directly instead of regex + brace-stack.
+    """
     try:
         size = file_path.stat().st_size
         if size == 0 or size > max_file_bytes:
@@ -227,38 +233,62 @@ def parse_cpp_file(
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
 
-    for m in CPP_FUNC_DEF_RE.finditer(text):
-        raw_sym = m.group(1).strip()
-        bare_name = raw_sym.rsplit("::", 1)[-1].lstrip("~")
-        if bare_name in CPP_KEYWORDS:
-            continue
+    # Build unified function candidates: (cls_name, meth_name, raw_sym, start_line, end_line, body, match_body)
+    candidates: list[tuple[str, str, str, int, int, str, str]] = []
+    if ast_methods is not None:
+        for am in ast_methods:
+            meth_name = str(am.get("method_name") or "").strip()
+            bare_name = meth_name.lstrip("~")
+            if not meth_name or bare_name in CPP_KEYWORDS:
+                continue
+            sc = int(am["start_char"])
+            ec = int(am["end_char"])
+            start_line = int(am["start_line"])
+            end_line = int(am["end_line"])
+            if end_line - start_line + 1 < min_func_lines or ec <= sc:
+                continue
+            explicit_cls = str(am.get("class_name") or "").strip()
+            raw_sym = f"{explicit_cls}::{meth_name}" if explicit_cls else meth_name
+            cls_name = explicit_cls or file_path.stem
+            body = text[sc:ec]
+            match_body = mask_ast_noise_spans(body, am.get("mask_spans"))
+            candidates.append((cls_name, meth_name, raw_sym, start_line, end_line, body, match_body))
+    else:
+        for m in CPP_FUNC_DEF_RE.finditer(text):
+            raw_sym = m.group(1).strip()
+            bare_name = raw_sym.rsplit("::", 1)[-1].lstrip("~")
+            if bare_name in CPP_KEYWORDS:
+                continue
 
-        open_brace = m.end() - 1
-        if brace_map is not None:
-            close_brace = brace_map.get(open_brace, -1)
-            if close_brace == -1:
+            open_brace = m.end() - 1
+            if brace_map is not None:
+                close_brace = brace_map.get(open_brace, -1)
+                if close_brace == -1:
+                    close_brace = find_matching_brace_c_style(text, open_brace)
+            else:
                 close_brace = find_matching_brace_c_style(text, open_brace)
-        else:
-            close_brace = find_matching_brace_c_style(text, open_brace)
-        if close_brace == -1:
-            continue
+            if close_brace == -1:
+                continue
 
-        start_line = offset_to_line(text, m.start())
-        end_line = offset_to_line(text, close_brace)
+            start_line = offset_to_line(text, m.start())
+            end_line = offset_to_line(text, close_brace)
+            if end_line - start_line + 1 < min_func_lines:
+                continue
+            cls_name, meth_name = _split_qualified_symbol(raw_sym, file_path.stem)
+            body = text[m.start() : close_brace + 1]
+            candidates.append((cls_name, meth_name, raw_sym, start_line, end_line, body, body))
+
+    for cls_name, meth_name, raw_sym, start_line, end_line, body, match_body in candidates:
         line_count = end_line - start_line + 1
-        if line_count < min_func_lines:
-            continue
-
         span = (start_line, end_line)
         if span in seen_spans:
             continue
         seen_spans.add(span)
 
-        body = text[m.start() : close_brace + 1]
         signals: list[str] = []
         base_score = 0.0
         for sig_name, weight, pat in CPP_SIGNAL_RULES:
-            if pat.search(body):
+            if pat.search(match_body):
                 signals.append(sig_name)
                 base_score += weight
 
@@ -270,9 +300,8 @@ def parse_cpp_file(
         if not signals:
             continue
 
-        has_guard = bool(CPP_GUARD_CHECK_RE.search(body))
+        has_guard = bool(CPP_GUARD_CHECK_RE.search(match_body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
-        cls_name, meth_name = _split_qualified_symbol(raw_sym, file_path.stem)
         is_node_proxy = is_client_proxy or cls_name.endswith("Proxy")
         # Mild downweight for client-side proxy wrappers (ArkHound server-first prior)
         proxy_penalty = -6.0 if is_node_proxy else 0.0

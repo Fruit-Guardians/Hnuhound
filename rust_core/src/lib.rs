@@ -9,6 +9,12 @@
 //! 4. `hnuhound_cluster_skeletons_json`: Parallel code skeleton normalization, 64-bit structural
 //!    hashing, and 3-gram shingle Jaccard clustering.
 
+mod ast_engine;
+
+use ast_engine::{
+    extract_file_method_spans, extract_snippet_typed_info_ast, index_file_ast, normalize_newlines,
+    scan_file_callsites_ast, AstCallSite, AstLang, AstMethodSpanOut,
+};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -53,7 +59,7 @@ pub extern "C" fn hnuhound_free_str(ptr: *mut c_char) {
 #[no_mangle]
 pub extern "C" fn hnuhound_version() -> *mut c_char {
     to_c_string_ptr(format!(
-        "{{\"name\":\"hnuhound_core\",\"version\":\"0.1.0\",\"threads\":{}}}",
+        "{{\"name\":\"hnuhound_core\",\"version\":\"2.0.0\",\"ast\":\"tree-sitter\",\"languages\":[\"java\",\"c\",\"cpp\",\"js\",\"ts\",\"php\"],\"threads\":{}}}",
         rayon::current_num_threads()
     ))
 }
@@ -133,7 +139,7 @@ fn patterns() -> &'static Patterns {
     })
 }
 
-fn is_primitive_type(t: &str) -> bool {
+pub(crate) fn is_primitive_type(t: &str) -> bool {
     matches!(
         t,
         "void" | "bool" | "boolean" | "int" | "int8_t" | "int16_t" | "int32_t" | "int64_t"
@@ -147,7 +153,7 @@ fn is_primitive_type(t: &str) -> bool {
     )
 }
 
-fn is_non_call_keyword(name: &str) -> bool {
+pub(crate) fn is_non_call_keyword(name: &str) -> bool {
     matches!(
         name,
         "if" | "for" | "while" | "switch" | "catch" | "return" | "sizeof" | "typeof" | "new"
@@ -159,7 +165,7 @@ fn is_non_call_keyword(name: &str) -> bool {
     )
 }
 
-fn is_call_ignore(name: &str) -> bool {
+pub(crate) fn is_call_ignore(name: &str) -> bool {
     is_non_call_keyword(name)
         || matches!(
             name,
@@ -187,7 +193,7 @@ fn ext_to_lang(path: &str) -> &'static str {
     }
 }
 
-fn unwrap_type_name(raw_type: &str) -> String {
+pub(crate) fn unwrap_type_name(raw_type: &str) -> String {
     let mut t = raw_type.trim();
     if t.is_empty() {
         return String::new();
@@ -450,15 +456,15 @@ fn default_true() -> bool {
 }
 
 #[derive(Serialize, Clone)]
-struct MethodOut {
-    symbol: String,
-    class_name: String,
-    method_name: String,
-    file_path: String,
-    start_line: usize,
-    end_line: usize,
-    return_type: String,
-    params: Vec<(String, String)>,
+pub(crate) struct MethodOut {
+    pub(crate) symbol: String,
+    pub(crate) class_name: String,
+    pub(crate) method_name: String,
+    pub(crate) file_path: String,
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) return_type: String,
+    pub(crate) params: Vec<(String, String)>,
 }
 
 #[derive(Serialize, Clone)]
@@ -479,6 +485,7 @@ struct ReverseCallSiteOut {
 #[derive(Serialize)]
 struct IndexRepoResp {
     files_indexed: usize,
+    tree_sitter_files: usize,
     class_parents: HashMap<String, Vec<String>>,
     class_fields: HashMap<String, HashMap<String, String>>,
     methods: Vec<MethodOut>,
@@ -488,15 +495,24 @@ struct IndexRepoResp {
     reverse_callsites: HashMap<String, Vec<ReverseCallSiteOut>>,
 }
 
+struct MethodWorkItem {
+    meta: MethodOut,
+    body: String,
+    ast_local_vars: Option<HashMap<String, String>>,
+    ast_factory_assigns: Vec<(String, String)>,
+    ast_calls: Option<Vec<AstCallSite>>,
+}
+
 struct PerFileParsed {
+    used_tree_sitter: bool,
     class_parents: Vec<(String, Vec<String>)>,
     class_fields: Vec<(String, HashMap<String, String>)>,
-    methods: Vec<(MethodOut, String)>, // (meta, body)
+    methods: Vec<MethodWorkItem>,
     glue_edges: Vec<(String, Vec<String>)>,
     validators: Vec<String>,
 }
 
-fn build_line_offsets(s: &str) -> Vec<usize> {
+pub(crate) fn build_line_offsets(s: &str) -> Vec<usize> {
     let mut offs = vec![0usize];
     for (idx, b) in s.bytes().enumerate() {
         if b == b'\n' {
@@ -506,7 +522,7 @@ fn build_line_offsets(s: &str) -> Vec<usize> {
     offs
 }
 
-fn byte_to_line(offs: &[usize], byte_idx: usize) -> usize {
+pub(crate) fn byte_to_line(offs: &[usize], byte_idx: usize) -> usize {
     match offs.binary_search(&byte_idx) {
         Ok(i) => i + 1,
         Err(i) => i,
@@ -738,10 +754,39 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
             }
             let raw_bytes = fs::read(&fpath).ok()?;
             let raw_text = String::from_utf8_lossy(&raw_bytes);
-            let clean_text = strip_comments_preserve_lines(&raw_text);
+            let norm_text = normalize_newlines(&raw_text);
+
+            // Fast & exact path: true tree-sitter AST indexing (Java, C, C++, JS, TS, PHP)
+            if let Some(ast_lang) = AstLang::from_path(rel, &norm_text) {
+                if let Some(indexed) = index_file_ast(&norm_text, rel, ast_lang) {
+                    let methods = indexed
+                        .methods
+                        .into_iter()
+                        .map(|m| MethodWorkItem {
+                            meta: m.meta,
+                            body: m.body,
+                            ast_local_vars: Some(m.local_vars),
+                            ast_factory_assigns: m.factory_assigns,
+                            ast_calls: Some(m.calls),
+                        })
+                        .collect();
+                    return Some(PerFileParsed {
+                        used_tree_sitter: true,
+                        class_parents: indexed.class_parents,
+                        class_fields: indexed.class_fields,
+                        methods,
+                        glue_edges: indexed.glue_edges,
+                        validators: indexed.validators,
+                    });
+                }
+            }
+
+            // Fallback path (e.g. Kotlin .kt or grammar-less extensions)
+            let clean_text = strip_comments_preserve_lines(&norm_text);
             let line_offs = build_line_offsets(&clean_text);
 
             let mut pf = PerFileParsed {
+                used_tree_sitter: false,
                 class_parents: Vec::new(),
                 class_fields: Vec::new(),
                 methods: Vec::new(),
@@ -750,14 +795,14 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
             };
 
             // Validators (CEGAR Channel C)
-            for vm in pats.validator_def.captures_iter(&raw_text) {
+            for vm in pats.validator_def.captures_iter(&norm_text) {
                 let vname = vm[1].to_string();
                 let start = vm.get(0).unwrap().start();
-                let mut end = raw_text.len().min(start + 900);
-                while end > start && !raw_text.is_char_boundary(end) {
+                let mut end = norm_text.len().min(start + 900);
+                while end > start && !norm_text.is_char_boundary(end) {
                     end -= 1;
                 }
-                if pats.validator_evidence.is_match(&raw_text[start..end]) {
+                if pats.validator_evidence.is_match(&norm_text[start..end]) {
                     pf.validators.push(vname);
                 }
             }
@@ -873,8 +918,8 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
                 } else {
                     mname.clone()
                 };
-                pf.methods.push((
-                    MethodOut {
+                pf.methods.push(MethodWorkItem {
+                    meta: MethodOut {
                         symbol: sym,
                         class_name: enclosing_cls,
                         method_name: mname,
@@ -885,7 +930,10 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
                         params,
                     },
                     body,
-                ));
+                    ast_local_vars: None,
+                    ast_factory_assigns: Vec::new(),
+                    ast_calls: None,
+                });
             }
             Some(pf)
         })
@@ -893,17 +941,21 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
 
     // Stage 2: Merge symbol tables
     let files_indexed = per_file.len();
+    let mut tree_sitter_files = 0usize;
     let mut class_parents: HashMap<String, Vec<String>> = HashMap::new();
     let mut class_subclasses: HashMap<String, HashSet<String>> = HashMap::new();
     let mut class_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut method_return_types: HashMap<String, String> = HashMap::new();
     let mut glue_sets: HashMap<String, HashSet<String>> = HashMap::new();
     let mut validator_set: HashSet<String> = HashSet::new();
-    let mut all_methods_with_bodies: Vec<(MethodOut, String)> = Vec::new();
+    let mut all_methods_with_bodies: Vec<MethodWorkItem> = Vec::new();
     let mut known_classes: HashSet<String> = HashSet::new();
     let mut known_methods: HashSet<String> = HashSet::new();
 
     for pf in per_file {
+        if pf.used_tree_sitter {
+            tree_sitter_files += 1;
+        }
         for (c, ps) in pf.class_parents {
             known_classes.insert(c.clone());
             let entry = class_parents.entry(c.clone()).or_default();
@@ -924,15 +976,18 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
         for v in pf.validators {
             validator_set.insert(v);
         }
-        for (m, body) in pf.methods {
-            if !m.class_name.is_empty() {
-                known_classes.insert(m.class_name.clone());
+        for item in pf.methods {
+            if !item.meta.class_name.is_empty() {
+                known_classes.insert(item.meta.class_name.clone());
             }
-            known_methods.insert(m.method_name.clone());
-            if !m.return_type.is_empty() && !method_return_types.contains_key(&m.method_name) {
-                method_return_types.insert(m.method_name.clone(), m.return_type.clone());
+            known_methods.insert(item.meta.method_name.clone());
+            if !item.meta.return_type.is_empty()
+                && !method_return_types.contains_key(&item.meta.method_name)
+            {
+                method_return_types
+                    .insert(item.meta.method_name.clone(), item.meta.return_type.clone());
             }
-            all_methods_with_bodies.push((m, body));
+            all_methods_with_bodies.push(item);
         }
     }
 
@@ -941,7 +996,7 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
         .map(|c| (c.to_ascii_lowercase(), c.clone()))
         .collect();
 
-    // Stage 3: 32-core parallel reverse typed call-site index!
+    // Stage 3: 32-core parallel reverse typed call-site index (true AST calls when available!)
     let mut reverse_callsites: HashMap<String, Vec<ReverseCallSiteOut>> = HashMap::new();
     if req.build_reverse_callsites {
         let resolver = TypeResolver {
@@ -954,16 +1009,79 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
         };
         let per_meth_sites: Vec<Vec<(String, ReverseCallSiteOut)>> = all_methods_with_bodies
             .par_iter()
-            .filter(|(m, body)| !m.class_name.ends_with("Proxy") && !body.is_empty())
-            .map(|(m, body)| {
+            .filter(|item| !item.meta.class_name.ends_with("Proxy") && !item.body.is_empty())
+            .map(|item| {
+                let m = &item.meta;
+                let lines: Vec<&str> = item.body.lines().collect();
+                let mut local_out = Vec::new();
+
+                if let (Some(ref base_lvars), Some(ref ast_calls)) =
+                    (&item.ast_local_vars, &item.ast_calls)
+                {
+                    let mut local_vars = base_lvars.clone();
+                    for (vn, fn_name) in &item.ast_factory_assigns {
+                        if !local_vars.contains_key(vn) {
+                            if let Some(rt) = method_return_types.get(fn_name) {
+                                if !rt.is_empty() && !is_primitive_type(rt) {
+                                    local_vars.insert(vn.clone(), rt.clone());
+                                }
+                            }
+                        }
+                    }
+                    for call in ast_calls {
+                        let mname = call.method_name.as_str();
+                        if is_call_ignore(mname)
+                            || is_primitive_type(mname)
+                            || !known_methods.contains(mname)
+                        {
+                            continue;
+                        }
+                        let recv = call.receiver.as_str();
+                        if mname == m.method_name
+                            && (recv.is_empty() || recv == "this" || recv == "self")
+                        {
+                            continue;
+                        }
+                        let rtypes =
+                            resolver.resolve_receiver(recv, &call.op, &m.class_name, &local_vars);
+                        if mname.len() < 4 && (recv.is_empty() || rtypes.is_empty()) {
+                            continue;
+                        }
+                        let rel_idx = call.line.saturating_sub(m.start_line);
+                        let win_end = rel_idx.min(lines.len());
+                        let win_start = win_end.saturating_sub(14);
+                        let mut prefix = lines[win_start..win_end].join("\n");
+                        if rel_idx < lines.len() {
+                            prefix.push('\n');
+                            prefix.push_str(lines[rel_idx]);
+                        }
+                        local_out.push((
+                            mname.to_string(),
+                            ReverseCallSiteOut {
+                                caller_symbol: m.symbol.clone(),
+                                caller_class: m.class_name.clone(),
+                                file_path: m.file_path.clone(),
+                                line: call.line,
+                                receiver: call.receiver.clone(),
+                                op: call.op.clone(),
+                                resolved_types: rtypes,
+                                method_name: mname.to_string(),
+                                arg_str: call.arg_str.clone(),
+                                args: call.args.clone(),
+                                prefix,
+                            },
+                        ));
+                    }
+                    return local_out;
+                }
+
+                // Regex fallback (Kotlin .kt etc.)
                 let local_vars = infer_local_var_types_fast(
-                    body,
+                    &item.body,
                     &m.class_name,
                     &m.params,
                     &method_return_types,
                 );
-                let lines: Vec<&str> = body.lines().collect();
-                let mut local_out = Vec::new();
                 for (idx, line) in lines.iter().enumerate() {
                     for cm in pats.qualified_call.captures_iter(line) {
                         let mname = &cm[3];
@@ -1022,7 +1140,10 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
         }
     }
 
-    let methods: Vec<MethodOut> = all_methods_with_bodies.into_iter().map(|(m, _)| m).collect();
+    let methods: Vec<MethodOut> = all_methods_with_bodies
+        .into_iter()
+        .map(|item| item.meta)
+        .collect();
     let glue_callees: HashMap<String, Vec<String>> = glue_sets
         .into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))
@@ -1032,6 +1153,7 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
 
     let resp = IndexRepoResp {
         files_indexed,
+        tree_sitter_files,
         class_parents,
         class_fields,
         methods,
@@ -1052,6 +1174,8 @@ struct NodeSnippetIn {
     node_id: String,
     class_name: String,
     snippet: String,
+    #[serde(default)]
+    language: String,
 }
 
 #[derive(Deserialize)]
@@ -1100,6 +1224,44 @@ pub extern "C" fn hnuhound_extract_typed_calls_json(req_ptr: *const c_char) -> *
         .nodes
         .par_iter()
         .map(|n| {
+            let mut m_map: HashMap<String, HashSet<String>> = HashMap::new();
+            // Prefer true tree-sitter AST typed call extraction when language grammar is available
+            if !n.language.is_empty() {
+                if let Some((local_vars, calls)) = extract_snippet_typed_info_ast(
+                    &n.snippet,
+                    &n.language,
+                    &n.class_name,
+                    &req.method_return_types,
+                ) {
+                    for call in calls {
+                        let mname = call.method_name.as_str();
+                        if is_call_ignore(mname) || is_primitive_type(mname) {
+                            continue;
+                        }
+                        let rtypes = resolver.resolve_receiver(
+                            &call.receiver,
+                            &call.op,
+                            &n.class_name,
+                            &local_vars,
+                        );
+                        if mname.len() < 4 && (call.receiver.is_empty() || rtypes.is_empty()) {
+                            continue;
+                        }
+                        if !rtypes.is_empty() {
+                            m_map.entry(mname.to_string()).or_default().extend(rtypes);
+                        } else {
+                            m_map.entry(mname.to_string()).or_default();
+                        }
+                    }
+                    let flat: HashMap<String, Vec<String>> = m_map
+                        .into_iter()
+                        .map(|(k, v)| (k, v.into_iter().collect()))
+                        .collect();
+                    return (n.node_id.clone(), flat);
+                }
+            }
+
+            // Fallback regex path (when language omitted or Kotlin)
             let first_brace = n.snippet.find('{').unwrap_or_else(|| n.snippet.len().min(260));
             let header = &n.snippet[..first_brace];
             let params = param_re
@@ -1112,7 +1274,6 @@ pub extern "C" fn hnuhound_extract_typed_calls_json(req_ptr: *const c_char) -> *
                 &params,
                 &req.method_return_types,
             );
-            let mut m_map: HashMap<String, HashSet<String>> = HashMap::new();
             for cm in pats.qualified_call.captures_iter(&n.snippet) {
                 let mname = &cm[3];
                 if is_call_ignore(mname) || is_primitive_type(mname) {
@@ -1195,6 +1356,8 @@ pub extern "C" fn hnuhound_scan_callsites_json(req_ptr: *const c_char) -> *mut c
 
     let pats = patterns();
     let root = Path::new(&req.source_root);
+    let cegar_set: HashSet<String> = req.cegar_methods.iter().cloned().collect();
+    let const_set: HashSet<String> = req.const_methods.iter().cloned().collect();
     let cegar_re = if !req.cegar_methods.is_empty() {
         let joined: Vec<String> = req.cegar_methods.iter().map(|m| regex::escape(m)).collect();
         Regex::new(&format!(r"\b({})\s*\(([^)\n]{{0,220}})\)", joined.join("|"))).ok()
@@ -1220,10 +1383,53 @@ pub extern "C" fn hnuhound_scan_callsites_json(req_ptr: *const c_char) -> *mut c
             let raw = fs::read(&fpath).ok()?;
             let text = String::from_utf8_lossy(&raw);
 
+            let has_cegar = cegar_re.as_ref().map(|r| r.is_match(&text)).unwrap_or(false);
+            let has_const = const_re.as_ref().map(|r| r.is_match(&text)).unwrap_or(false);
+            if !has_cegar && !has_const {
+                return Some((Vec::new(), HashMap::new()));
+            }
+
+            // True tree-sitter AST call-site scan (ignores comments, string literals & declarations!)
+            let norm = normalize_newlines(&text);
+            if let Some(ast_lang) = AstLang::from_path(rel, &norm) {
+                if let Some(ast_hits) = scan_file_callsites_ast(&norm, ast_lang, &cegar_set, &const_set) {
+                    let mut sites = Vec::new();
+                    let mut cstats: HashMap<String, ConstStatOut> = HashMap::new();
+                    for (call, prefix, scope_qual) in ast_hits {
+                        if has_cegar && cegar_set.contains(&call.method_name) {
+                            sites.push((
+                                call.method_name.clone(),
+                                CegarSiteOut {
+                                    file_path: rel.clone(),
+                                    line: call.line,
+                                    call_expr: call.call_expr.clone(),
+                                    arg_str: call.arg_str.clone(),
+                                    prefix,
+                                    scope_qual,
+                                },
+                            ));
+                        }
+                        if has_const && const_set.contains(&call.method_name) {
+                            let st = cstats.entry(call.method_name.clone()).or_default();
+                            if call.all_args_const {
+                                st.const_calls += 1;
+                                if st.samples.len() < 3 {
+                                    st.samples
+                                        .push(call.arg_str.trim().chars().take(80).collect());
+                                }
+                            } else {
+                                st.non_const_calls += 1;
+                            }
+                        }
+                    }
+                    return Some((sites, cstats));
+                }
+            }
+
             let mut sites = Vec::new();
-            if let Some(ref cre) = cegar_re {
-                if cre.is_match(&text) {
-                    let lines: Vec<&str> = text.lines().collect();
+            if has_cegar {
+                if let Some(ref cre) = cegar_re {
+                    let lines: Vec<&str> = norm.lines().collect();
                     for (idx, line) in lines.iter().enumerate() {
                         for cm in cre.captures_iter(line) {
                             let m0 = cm.get(0).unwrap();
@@ -1268,33 +1474,35 @@ pub extern "C" fn hnuhound_scan_callsites_json(req_ptr: *const c_char) -> *mut c
             }
 
             let mut cstats: HashMap<String, ConstStatOut> = HashMap::new();
-            if let Some(ref k_re) = const_re {
-                for cm in k_re.captures_iter(&text) {
-                    let m0 = cm.get(0).unwrap();
-                    let mut a_end = (m0.end() + 40).min(text.len());
-                    while a_end > m0.end() && !text.is_char_boundary(a_end) {
-                        a_end -= 1;
-                    }
-                    let after_chunk = text[m0.end()..a_end].trim_start();
-                    if after_chunk.starts_with('{') || after_chunk.starts_with("throws ") {
-                        continue;
-                    }
-                    let mut b_start = m0.start().saturating_sub(60);
-                    while b_start < m0.start() && !text.is_char_boundary(b_start) {
-                        b_start += 1;
-                    }
-                    if pats.def_prefix.is_match(&text[b_start..m0.start()]) {
-                        continue;
-                    }
-                    let st = cstats.entry(cm[1].to_string()).or_default();
-                    let args = &cm[2];
-                    if is_const_arg_list(args, &pats.const_arg_tok) {
-                        st.const_calls += 1;
-                        if st.samples.len() < 3 {
-                            st.samples.push(args.trim().chars().take(80).collect());
+            if has_const {
+                if let Some(ref k_re) = const_re {
+                    for cm in k_re.captures_iter(&norm) {
+                        let m0 = cm.get(0).unwrap();
+                        let mut a_end = (m0.end() + 40).min(norm.len());
+                        while a_end > m0.end() && !norm.is_char_boundary(a_end) {
+                            a_end -= 1;
                         }
-                    } else {
-                        st.non_const_calls += 1;
+                        let after_chunk = norm[m0.end()..a_end].trim_start();
+                        if after_chunk.starts_with('{') || after_chunk.starts_with("throws ") {
+                            continue;
+                        }
+                        let mut b_start = m0.start().saturating_sub(60);
+                        while b_start < m0.start() && !norm.is_char_boundary(b_start) {
+                            b_start += 1;
+                        }
+                        if pats.def_prefix.is_match(&norm[b_start..m0.start()]) {
+                            continue;
+                        }
+                        let st = cstats.entry(cm[1].to_string()).or_default();
+                        let args = &cm[2];
+                        if is_const_arg_list(args, &pats.const_arg_tok) {
+                            st.const_calls += 1;
+                            if st.samples.len() < 3 {
+                                st.samples.push(args.trim().chars().take(80).collect());
+                            }
+                        } else {
+                            st.non_const_calls += 1;
+                        }
                     }
                 }
             }
@@ -1768,6 +1976,109 @@ pub extern "C" fn hnuhound_prefilter_c_style_json(req_ptr: *const c_char) -> *mu
     let resp = PrefilterResp {
         scanned_files,
         skipped_clean_files,
+        kept_brace_maps,
+    };
+    to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))
+}
+
+// ============================================================================
+// 6. 32-CORE TREE-SITTER AST FILE EXTRACTION (EXACT FUNCTION/METHOD/ROUTE SPANS)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct AstExtractFilesReq {
+    source_root: String,
+    rel_files: Vec<String>,
+    language: String, // "java" | "cpp" | "js" | "php"
+    #[serde(default)]
+    force_keep_files: Vec<String>,
+    #[serde(default = "default_max_bytes")]
+    max_file_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct AstExtractFilesResp {
+    scanned_files: usize,
+    skipped_clean_files: usize,
+    ast_parsed_files: usize,
+    kept_ast_spans: HashMap<String, Vec<AstMethodSpanOut>>,
+    kept_brace_maps: HashMap<String, Vec<(usize, usize)>>,
+}
+
+#[no_mangle]
+pub extern "C" fn hnuhound_ast_extract_files_json(req_ptr: *const c_char) -> *mut c_char {
+    let req_str = match unsafe { from_c_str(req_ptr) } {
+        Ok(s) => s,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"{e}\"}}")),
+    };
+    let req: AstExtractFilesReq = match serde_json::from_str(req_str) {
+        Ok(r) => r,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"json_parse:{e}\"}}")),
+    };
+
+    let root = Path::new(&req.source_root);
+    let use_prefilter = matches!(req.language.as_str(), "java" | "cpp");
+    let sig_re = if use_prefilter {
+        Some(prefilter_signal_re(&req.language))
+    } else {
+        None
+    };
+    let force_set: HashSet<String> = req.force_keep_files.into_iter().collect();
+    let max_bytes = req.max_file_bytes;
+    let scanned_files = req.rel_files.len();
+
+    enum FileExtractRes {
+        Ast(String, Vec<AstMethodSpanOut>),
+        BraceMap(String, Vec<(usize, usize)>),
+    }
+
+    let kept_items: Vec<FileExtractRes> = req
+        .rel_files
+        .par_iter()
+        .filter_map(|rel| {
+            let fpath = root.join(rel);
+            let meta = fs::metadata(&fpath).ok()?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
+                return None;
+            }
+            let raw = fs::read(&fpath).ok()?;
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(re) = sig_re {
+                if !force_set.contains(rel) && !re.is_match(&text) {
+                    return None;
+                }
+            }
+            let norm = normalize_newlines(&text);
+            if let Some(ast_lang) = AstLang::from_path(rel, &norm) {
+                if let Some(spans) = extract_file_method_spans(&norm, rel, ast_lang) {
+                    return Some(FileExtractRes::Ast(rel.clone(), spans));
+                }
+            }
+            // Fallback for Kotlin (.kt) or unrecognized extension: exact O(N) char brace map
+            let pairs = compute_char_brace_pairs(&norm);
+            Some(FileExtractRes::BraceMap(rel.clone(), pairs))
+        })
+        .collect();
+
+    let kept_total = kept_items.len();
+    let mut kept_ast_spans: HashMap<String, Vec<AstMethodSpanOut>> = HashMap::new();
+    let mut kept_brace_maps: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for item in kept_items {
+        match item {
+            FileExtractRes::Ast(rel, spans) => {
+                kept_ast_spans.insert(rel, spans);
+            }
+            FileExtractRes::BraceMap(rel, pairs) => {
+                kept_brace_maps.insert(rel, pairs);
+            }
+        }
+    }
+
+    let resp = AstExtractFilesResp {
+        scanned_files,
+        skipped_clean_files: scanned_files.saturating_sub(kept_total),
+        ast_parsed_files: kept_ast_spans.len(),
+        kept_ast_spans,
         kept_brace_maps,
     };
     to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))

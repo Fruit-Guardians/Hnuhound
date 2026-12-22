@@ -10,8 +10,9 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from typing import Any
 
-from .java_parser import offset_to_line
+from .java_parser import mask_ast_noise_spans, offset_to_line
 from .models import SurfaceNode
 
 JS_CLASS_RE = re.compile(r"\bclass\s+([A-Za-z_$][\w$]*)\b")
@@ -310,8 +311,14 @@ def parse_js_file(
     *,
     min_func_lines: int = 1,
     max_file_bytes: int = 512_000,
+    rel_path: str | None = None,
+    ast_methods: list[dict[str, Any]] | None = None,
 ) -> list[SurfaceNode]:
-    """Parse a single JS/TS/JSX/TSX/ETS file and emit function/route `SurfaceNode` items."""
+    """Parse a single JS/TS/JSX/TSX/ETS file and emit function/route `SurfaceNode` items.
+
+    When `ast_methods` from the Rust `tree-sitter` engine is provided, exact AST spans
+    for functions, methods, arrow functions, and Express/Koa routes are used directly.
+    """
     try:
         size = file_path.stat().st_size
         if size == 0 or size > max_file_bytes:
@@ -320,67 +327,91 @@ def parse_js_file(
     except OSError:
         return []
 
-    try:
-        rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
-    except ValueError:
-        rel_path = file_path.as_posix()
+    if rel_path is None:
+        try:
+            rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
+        except ValueError:
+            rel_path = file_path.as_posix()
 
     lang = _detect_js_language(file_path)
     module_name = str(Path(rel_path).parent).replace("\\", "/")
     if module_name == ".":
         module_name = ""
     cls_m = JS_CLASS_RE.search(text)
-    class_name = cls_m.group(1) if cls_m else file_path.stem
-
-    candidates: list[tuple[int, int, str, dict[str, str]]] = []
-    for m in JS_ROUTE_RE.finditer(text):
-        http_verb = m.group(1).upper()
-        route_path = m.group(2)
-        open_brace = m.end() - 1
-        candidates.append(
-            (m.start(), open_brace, f"route_{http_verb}_{route_path}", {"http_method": http_verb, "route": route_path})
-        )
-    for m in JS_FUNC_DECL_RE.finditer(text):
-        name = m.group(1)
-        if name not in JS_KEYWORDS:
-            candidates.append((m.start(), m.end() - 1, name, {}))
-    for m in JS_ASSIGNED_FN_RE.finditer(text):
-        name = m.group(1) or m.group(2) or ""
-        if name and name not in JS_KEYWORDS:
-            candidates.append((m.start(), m.end() - 1, name, {}))
-    for m in JS_METHOD_RE.finditer(text):
-        name = m.group(1)
-        if name not in JS_KEYWORDS:
-            candidates.append((m.start(), m.end() - 1, name, {}))
-
-    candidates.sort(key=lambda item: item[0])
+    default_class_name = cls_m.group(1) if cls_m else file_path.stem
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
-    covered_ranges: list[tuple[int, int]] = []
 
-    for start_off, open_brace, method_name, extra_ctx in candidates:
-        close_brace = find_matching_brace_js(text, open_brace)
-        if close_brace == -1:
-            continue
-        start_line = offset_to_line(text, start_off)
-        end_line = offset_to_line(text, close_brace)
+    # Unified candidate list: (cls_name, method_name, start_line, end_line, body, match_body, extra_ctx)
+    parsed_items: list[tuple[str, str, int, int, str, str, dict[str, str]]] = []
+    if ast_methods is not None:
+        for am in ast_methods:
+            method_name = str(am.get("method_name") or "")
+            if not method_name or method_name in JS_KEYWORDS:
+                continue
+            sc = int(am["start_char"])
+            ec = int(am["end_char"])
+            start_line = int(am["start_line"])
+            end_line = int(am["end_line"])
+            if end_line - start_line + 1 < min_func_lines or ec <= sc:
+                continue
+            cls_name = str(am.get("class_name") or "") or default_class_name
+            extra_ctx: dict[str, str] = {}
+            if am.get("http_method"):
+                extra_ctx["http_method"] = str(am["http_method"])
+            if am.get("route"):
+                extra_ctx["route"] = str(am["route"])
+            body = text[sc:ec]
+            match_body = mask_ast_noise_spans(body, am.get("mask_spans"))
+            parsed_items.append((cls_name, method_name, start_line, end_line, body, match_body, extra_ctx))
+    else:
+        candidates: list[tuple[int, int, str, dict[str, str]]] = []
+        for m in JS_ROUTE_RE.finditer(text):
+            http_verb = m.group(1).upper()
+            route_path = m.group(2)
+            open_brace = m.end() - 1
+            candidates.append(
+                (m.start(), open_brace, f"route_{http_verb}_{route_path}", {"http_method": http_verb, "route": route_path})
+            )
+        for m in JS_FUNC_DECL_RE.finditer(text):
+            name = m.group(1)
+            if name not in JS_KEYWORDS:
+                candidates.append((m.start(), m.end() - 1, name, {}))
+        for m in JS_ASSIGNED_FN_RE.finditer(text):
+            name = m.group(1) or m.group(2) or ""
+            if name and name not in JS_KEYWORDS:
+                candidates.append((m.start(), m.end() - 1, name, {}))
+        for m in JS_METHOD_RE.finditer(text):
+            name = m.group(1)
+            if name not in JS_KEYWORDS:
+                candidates.append((m.start(), m.end() - 1, name, {}))
+
+        candidates.sort(key=lambda item: item[0])
+        for start_off, open_brace, method_name, extra_ctx in candidates:
+            close_brace = find_matching_brace_js(text, open_brace)
+            if close_brace == -1:
+                continue
+            start_line = offset_to_line(text, start_off)
+            end_line = offset_to_line(text, close_brace)
+            if end_line - start_line + 1 < min_func_lines:
+                continue
+            body = text[start_off : close_brace + 1]
+            parsed_items.append((default_class_name, method_name, start_line, end_line, body, body, extra_ctx))
+
+    for class_name, method_name, start_line, end_line, body, match_body, extra_ctx in parsed_items:
         line_count = end_line - start_line + 1
-        if line_count < min_func_lines:
-            continue
         span = (start_line, end_line)
         if span in seen_spans:
             continue
         seen_spans.add(span)
-        covered_ranges.append((start_off, close_brace + 1))
 
-        body = text[start_off : close_brace + 1]
-        signals, base_score = _score_js_body(body)
+        signals, base_score = _score_js_body(match_body)
         if not signals:
             continue
 
         route_bonus = 10.0 if extra_ctx.get("route") else 0.0
-        has_guard = bool(JS_GUARD_CHECK_RE.search(body))
+        has_guard = bool(JS_GUARD_CHECK_RE.search(match_body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
         priority = round(base_score + route_bonus + combo_bonus, 2)
 
@@ -421,7 +452,7 @@ def parse_js_file(
                     language=lang,
                     file_path=rel_path,
                     module_name=module_name,
-                    class_name=class_name,
+                    class_name=default_class_name,
                     method_name="<top-level>",
                     start_line=1,
                     end_line=total_lines,

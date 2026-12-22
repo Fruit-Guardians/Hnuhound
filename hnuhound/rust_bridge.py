@@ -82,6 +82,12 @@ def _load_lib() -> Any | None:
                 fn.argtypes = [ctypes.c_char_p]
                 fn.restype = ctypes.c_void_p
 
+            # Optional v2.0.0 Tree-sitter AST file extractor (gracefully absent on older DLLs)
+            ast_fn = getattr(lib, "hnuhound_ast_extract_files_json", None)
+            if ast_fn is not None:
+                ast_fn.argtypes = [ctypes.c_char_p]
+                ast_fn.restype = ctypes.c_void_p
+
             # Smoke test version call
             vptr = lib.hnuhound_version()
             if not vptr:
@@ -228,6 +234,47 @@ def rust_prefilter_c_style(
     for rel, pairs in (res.get("kept_brace_maps") or {}).items():
         out[rel] = {int(o): int(c) for o, c in pairs}
     return out
+
+
+def rust_ast_extract_files(
+    source_root: Path,
+    rel_files: list[str],
+    language: str,
+    *,
+    force_keep_files: list[str] | None = None,
+    max_file_bytes: int = 512_000,
+) -> dict[str, Any] | None:
+    """32-core Rust + Tree-sitter AST file extractor returning exact method/class/route spans.
+
+    Returns `{"ast_spans": {rel: [...]}, "brace_maps": {rel: {o: c}}, "ast_parsed_files": int}`
+    or `None` when the v2.0.0 native library is unavailable.
+    """
+    if not rel_files:
+        return {"ast_spans": {}, "brace_maps": {}, "ast_parsed_files": 0}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_ast_extract_files_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_ast_extract_files_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "language": language,
+            "force_keep_files": list(force_keep_files or ()),
+            "max_file_bytes": max_file_bytes,
+        },
+    )
+    if not isinstance(res, dict) or "kept_ast_spans" not in res:
+        return None
+    bmaps: dict[str, dict[int, int]] = {}
+    for rel, pairs in (res.get("kept_brace_maps") or {}).items():
+        bmaps[rel] = {int(o): int(c) for o, c in pairs}
+    return {
+        "ast_spans": res.get("kept_ast_spans") or {},
+        "brace_maps": bmaps,
+        "ast_parsed_files": int(res.get("ast_parsed_files", 0)),
+        "skipped_clean_files": int(res.get("skipped_clean_files", 0)),
+    }
 
 
 def build_rust_core(*, release: bool = True) -> Path:

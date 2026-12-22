@@ -21,7 +21,7 @@ from .manifest_parser import ManifestInfo, parse_android_manifest
 from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .ranking import rank_and_enrich_nodes
-from .rust_bridge import rust_prefilter_c_style
+from .rust_bridge import rust_ast_extract_files, rust_prefilter_c_style
 
 
 def _merge_manifest_with_host(plugin_mf: ManifestInfo, host_mf: ManifestInfo) -> ManifestInfo:
@@ -231,8 +231,7 @@ def run_preprocess(
             except ValueError:
                 return p.resolve().as_posix()
 
-        # Optional 32-core Rust prefilter: skips clean files & pre-computes char-index brace maps
-        # Parse both .java and .kt files cleanly
+        # Optional 32-core Rust + Tree-sitter AST extractor (falls back cleanly to brace-map / pure Python)
         java_kt_files = [*idx.java_files, *idx.kotlin_files]
         java_local_list = [_rel_local(fp) for fp in java_kt_files]
         java_global_list = [_rel_global(fp) for fp in java_kt_files]
@@ -251,8 +250,8 @@ def run_preprocess(
                 java_force_keep = [
                     rl for fp, rl in zip(java_kt_files, java_local_list) if fp.stem in exp_stems
                 ]
-        java_bmaps = (
-            rust_prefilter_c_style(
+        java_ast_res = (
+            rust_ast_extract_files(
                 idx.source_root,
                 java_local_list,
                 "java",
@@ -261,10 +260,32 @@ def run_preprocess(
             if java_kt_files
             else None
         )
+        java_bmaps = (
+            None
+            if java_ast_res is not None
+            else (
+                rust_prefilter_c_style(
+                    idx.source_root,
+                    java_local_list,
+                    "java",
+                    force_keep_files=java_force_keep,
+                )
+                if java_kt_files
+                else None
+            )
+        )
         for fpath, r_local, r_global in zip(java_kt_files, java_local_list, java_global_list):
             rel_files.append(r_global)
-            if java_bmaps is not None and r_local not in java_bmaps:
-                continue
+            if java_ast_res is not None:
+                ast_m = java_ast_res["ast_spans"].get(r_local)
+                bmap = java_ast_res["brace_maps"].get(r_local)
+                if ast_m is None and bmap is None:
+                    continue
+            else:
+                if java_bmaps is not None and r_local not in java_bmaps:
+                    continue
+                ast_m = None
+                bmap = java_bmaps.get(r_local) if java_bmaps is not None else None
             eff_mf = _resolve_manifest_for_file(
                 fpath,
                 root_manifest,
@@ -276,49 +297,82 @@ def run_preprocess(
                 idx.source_root,
                 manifest=eff_mf,
                 rel_path=r_global,
-                brace_map=java_bmaps.get(r_local) if java_bmaps is not None else None,
+                brace_map=bmap,
+                ast_methods=ast_m,
             )
             all_nodes.extend(parsed)
 
         cpp_local_list = [_rel_local(fp) for fp in idx.all_c_cpp_files]
         cpp_global_list = [_rel_global(fp) for fp in idx.all_c_cpp_files]
-        cpp_bmaps = (
-            rust_prefilter_c_style(
-                idx.source_root,
-                cpp_local_list,
-                "cpp",
-            )
+        cpp_ast_res = (
+            rust_ast_extract_files(idx.source_root, cpp_local_list, "cpp")
             if idx.all_c_cpp_files
             else None
         )
+        cpp_bmaps = (
+            None
+            if cpp_ast_res is not None
+            else (
+                rust_prefilter_c_style(idx.source_root, cpp_local_list, "cpp")
+                if idx.all_c_cpp_files
+                else None
+            )
+        )
         for fpath, r_local, r_global in zip(idx.all_c_cpp_files, cpp_local_list, cpp_global_list):
             rel_files.append(r_global)
-            if cpp_bmaps is not None and r_local not in cpp_bmaps:
-                continue
+            if cpp_ast_res is not None:
+                ast_m = cpp_ast_res["ast_spans"].get(r_local)
+                bmap = cpp_ast_res["brace_maps"].get(r_local)
+                if ast_m is None and bmap is None:
+                    continue
+            else:
+                if cpp_bmaps is not None and r_local not in cpp_bmaps:
+                    continue
+                ast_m = None
+                bmap = cpp_bmaps.get(r_local) if cpp_bmaps is not None else None
             parsed = parse_cpp_file(
                 fpath,
                 idx.source_root,
                 rel_path=r_global,
-                brace_map=cpp_bmaps.get(r_local) if cpp_bmaps is not None else None,
+                brace_map=bmap,
+                ast_methods=ast_m,
             )
             all_nodes.extend(parsed)
 
-        for fpath in idx.js_ts_files:
-            r_global = _rel_global(fpath)
+        js_local_list = [_rel_local(fp) for fp in idx.js_ts_files]
+        js_global_list = [_rel_global(fp) for fp in idx.js_ts_files]
+        js_ast_res = (
+            rust_ast_extract_files(idx.source_root, js_local_list, "js")
+            if idx.js_ts_files
+            else None
+        )
+        for fpath, r_local, r_global in zip(idx.js_ts_files, js_local_list, js_global_list):
             rel_files.append(r_global)
-            parsed = parse_js_file(fpath, idx.source_root)
-            if len(indices) > 1:
-                for n in parsed:
-                    n.file_path = r_global
+            ast_m = js_ast_res["ast_spans"].get(r_local) if js_ast_res is not None else None
+            parsed = parse_js_file(
+                fpath,
+                idx.source_root,
+                rel_path=r_global,
+                ast_methods=ast_m,
+            )
             all_nodes.extend(parsed)
 
-        for fpath in idx.php_files:
-            r_global = _rel_global(fpath)
+        php_local_list = [_rel_local(fp) for fp in idx.php_files]
+        php_global_list = [_rel_global(fp) for fp in idx.php_files]
+        php_ast_res = (
+            rust_ast_extract_files(idx.source_root, php_local_list, "php")
+            if idx.php_files
+            else None
+        )
+        for fpath, r_local, r_global in zip(idx.php_files, php_local_list, php_global_list):
             rel_files.append(r_global)
-            parsed = parse_php_file(fpath, idx.source_root)
-            if len(indices) > 1:
-                for n in parsed:
-                    n.file_path = r_global
+            ast_m = php_ast_res["ast_spans"].get(r_local) if php_ast_res is not None else None
+            parsed = parse_php_file(
+                fpath,
+                idx.source_root,
+                rel_path=r_global,
+                ast_methods=ast_m,
+            )
             all_nodes.extend(parsed)
 
     total_before_selection = len(all_nodes)

@@ -51,9 +51,10 @@
     - **非代码信任边界元数据注入（默认开启，`--no-metadata` 可关）**：自动解析 OpenHarmony `*.idl` 远程 IPC 方法、`sa_profile/*.json`（`foundation`/`distributed`）与 `*.cfg`（`uid`/`caps`/特权权限）、Android `*file_paths*.xml`（宽泛 FileProvider 路径暴露）与 `network_security_config.xml`，以及 Web 全局鉴权中间件，向卡尔曼闭环注入源码之外的新安全上下文。
     - **全仓跨文件按需 Mini-CEGAR 深层精化（默认 `--cegar-rounds 3 --cegar-probes 60`，`--deep` 模式一键提升至 `6 轮 × 80 探针`）**：单遍全仓索引跨文件调用点（含通用短方法名防撞名、类作用域校验与客户端代理排除）和跨文件 `Check*`/`Verify*`/`Validate*`/`Safe*`/`Canonical*` 自定义校验函数体，向卡尔曼闭环注入精确跨过程证据，并将具体调用点 `file:line` 与实参来源写入 `cegar_call_sites`。
     - **全上下文自包含调用链包（`chains.json`，默认 Top-50，`--deep` 模式 Top-80）**：自动附带每个节点的 `deep_context`（CEGAR 精确调用点、4-hop 污点链、反证/防护详情、元数据命中、控制论修正轨迹）及 Top-2 上游调用者/下游被调者的 16 行紧凑代码片段（`snippet_excerpt`），让人工或下游模型无需反复跳转文件即可直接核验漏洞。
-13. **双模 AST 符号表、类型/接口多态解析与多维污点链引擎（`hnuhound/symbol_table.py` + `hnuhound/ast_backend.py`，`v1.14.0`）**：
-    - **双模解析 + 10 万文件规模无截断**：安装 `tree-sitter` 时自动启用 C 原生语法树提取，配合 32 核 Rust/Rayon 加速内核（`rust_core/`）支持高达 `100,000` 文件全仓单遍索引（含截断显式统计）、类继承/接口实现图、智能指针/泛型字段解包及全仓方法签名表。
-    - **类型感知调用图（含 ProGuard/R8 短混淆名 `a()`/`b()` 解析）**：调用图建边优先按接收者类型和继承树解析具体实现类（自动排除 `*Proxy`），在接收者类型明确时可安全穿透 1~3 字符混淆方法名建边。
+13. **原生多核 Rust + `tree-sitter` 真实 AST 解析引擎、类型/接口多态解析与多维污点链（`rust_core/src/ast_engine.rs` + `hnuhound/symbol_table.py`，`v2.0.0`）**：
+    - **六语言官方 `tree-sitter` 语法静态内嵌（Python 端依然 0 第三方依赖）**：在可选 Rust/Rayon 加速内核中静态编译 `tree-sitter-java`、`tree-sitter-c`、`tree-sitter-cpp`、`tree-sitter-javascript`、`tree-sitter-typescript`、`tree-sitter-php` 六套官方语法，通过线程局部解析器池在多核并行执行真实 AST 函数/类/匿名类/Lambda/路由切窗、注释与 C++ 原始字符串（`R"(...)"`）噪声精准屏蔽、AST 调用表达式提取与常量实参判定；未编译 DLL 或设置 `HNUHOUND_DISABLE_RUST=1` 时透明回退至纯 Python 零依赖模式。
+    - **10 万文件规模无截断 + OpenHarmony/Android CRTP IPC 继承解析**：单遍全仓索引高达 `100,000` 文件的类继承/接口实现图（自动解包 `IRemoteStub<T>` / `IRemoteProxy<T>` / `BnInterface<T>` / `BpInterface<T>` 与智能指针/泛型字段）及全仓方法签名表。
+    - **类型感知调用图（含 ProGuard/R8 短混淆名 `a()`/`b()` 解析）**：调用图建边基于 AST 调用节点与接收者类型/继承树解析具体实现类（自动排除 `*Proxy` 并免疫注释/字符串中的伪调用），在接收者类型明确时可安全穿透 1~3 字符混淆方法名建边。
     - **4-hop 反向污点链 + 跨方法成员字段流 + 返回值辅助传播**：不仅穿透中间无风险胶水函数与结构体字段传递，还自动追踪**同对象成员字段跨生命周期中转**（如 `onCreate` 写 `this.mUrl` → `initWebView` 读 `mUrl` 进 `loadUrl`）与**返回值辅助函数污点传递**，并完整导出至 `chains.json` 的 `deep_context`（`cegar_taint_chains` & `field_taint_flow`）。
 
 ## 单文件、多文件与多源根模式
@@ -120,7 +121,7 @@ python -m hnuhound --sources /path/to/cpp_src --cegar-rounds 3 --cegar-probes 60
 # 精度与信息量优先深度预设（自动提升至 >=6 轮 × 80 探针、Top-80 增强 chains.json、140 行 2-hop IB 切片、Top-300 节点）
 python -m hnuhound --sources /path/to/cpp_src --deep --out-dir ./deep_out
 
-# （可选）一键编译启用多核 Rust/Rayon 加速内核（通过 Python 标准库 ctypes 加载，无需 PyO3/maturin；未编译时自动回退纯 Python）
+# （可选，推荐）一键编译启用多核 Rust + Tree-sitter AST 原生内核（静态内嵌 Java/C/C++/JS/TS/PHP 语法，通过标准库 ctypes 加载，无需 pip 安装任何依赖；未编译时自动回退纯 Python）
 python -m hnuhound.rust_bridge --build
 ```
 

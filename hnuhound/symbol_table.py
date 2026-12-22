@@ -862,7 +862,12 @@ def build_repo_symbol_table(
             build_reverse_callsites=True,
         )
         if r_data is not None and "methods" in r_data:
-            table.engine = f"rust-rayon({rust_info.get('threads', 1)}t)"
+            threads = rust_info.get("threads", 1)
+            table.tree_sitter_files = int(r_data.get("tree_sitter_files", 0))
+            if rust_info.get("ast") == "tree-sitter" or table.tree_sitter_files > 0:
+                table.engine = f"rust-tree-sitter-rayon({threads}t)"
+            else:
+                table.engine = f"rust-rayon({threads}t)"
             table.total_files_indexed = int(r_data.get("files_indexed", 0))
             for cname, ps in (r_data.get("class_parents") or {}).items():
                 table.class_parents[cname] = list(ps)

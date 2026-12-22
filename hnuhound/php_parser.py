@@ -9,8 +9,9 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from typing import Any
 
-from .java_parser import offset_to_line
+from .java_parser import mask_ast_noise_spans, offset_to_line
 from .models import SurfaceNode
 
 PHP_NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w\\]*)\s*[;{]", re.MULTILINE)
@@ -213,8 +214,14 @@ def parse_php_file(
     *,
     min_func_lines: int = 1,
     max_file_bytes: int = 512_000,
+    rel_path: str | None = None,
+    ast_methods: list[dict[str, Any]] | None = None,
 ) -> list[SurfaceNode]:
-    """Parse a single PHP file into function/method nodes plus procedural top-level node if needed."""
+    """Parse a single PHP file into function/method nodes plus procedural top-level node if needed.
+
+    When `ast_methods` from the Rust `tree-sitter` engine is provided, exact AST spans
+    and enclosing classes are used directly instead of regex + brace-stack scanning.
+    """
     try:
         size = file_path.stat().st_size
         if size == 0 or size > max_file_bytes:
@@ -223,47 +230,70 @@ def parse_php_file(
     except OSError:
         return []
 
-    try:
-        rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
-    except ValueError:
-        rel_path = file_path.as_posix()
+    if rel_path is None:
+        try:
+            rel_path = file_path.resolve().relative_to(source_root.resolve()).as_posix()
+        except ValueError:
+            rel_path = file_path.as_posix()
 
     ns_m = PHP_NAMESPACE_RE.search(text)
     module_name = ns_m.group(1).replace("\\", "/") if ns_m else str(Path(rel_path).parent).replace("\\", "/")
     if module_name == ".":
         module_name = ""
     cls_m = PHP_CLASS_RE.search(text)
-    class_name = cls_m.group(1) if cls_m else file_path.stem
+    default_class_name = cls_m.group(1) if cls_m else file_path.stem
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
     func_byte_spans: list[tuple[int, int]] = []
 
-    for m in PHP_FUNC_RE.finditer(text):
-        func_name = m.group(1)
-        open_brace = m.end() - 1
-        close_brace = find_matching_brace_php(text, open_brace)
-        if close_brace == -1:
-            continue
+    # Unified candidate list: (class_name, func_name, start_char, end_char, start_line, end_line, body, match_body)
+    parsed_items: list[tuple[str, str, int, int, int, int, str, str]] = []
+    if ast_methods is not None:
+        for am in ast_methods:
+            func_name = str(am.get("method_name") or "")
+            if not func_name:
+                continue
+            sc = int(am["start_char"])
+            ec = int(am["end_char"])
+            start_line = int(am["start_line"])
+            end_line = int(am["end_line"])
+            if end_line - start_line + 1 < min_func_lines or ec <= sc:
+                continue
+            cls_name = str(am.get("class_name") or "") or default_class_name
+            body = text[sc:ec]
+            match_body = mask_ast_noise_spans(body, am.get("mask_spans"))
+            parsed_items.append((cls_name, func_name, sc, ec, start_line, end_line, body, match_body))
+    else:
+        for m in PHP_FUNC_RE.finditer(text):
+            func_name = m.group(1)
+            open_brace = m.end() - 1
+            close_brace = find_matching_brace_php(text, open_brace)
+            if close_brace == -1:
+                continue
 
-        start_line = offset_to_line(text, m.start())
-        end_line = offset_to_line(text, close_brace)
+            start_line = offset_to_line(text, m.start())
+            end_line = offset_to_line(text, close_brace)
+            if end_line - start_line + 1 < min_func_lines:
+                continue
+            body = text[m.start() : close_brace + 1]
+            parsed_items.append(
+                (default_class_name, func_name, m.start(), close_brace + 1, start_line, end_line, body, body)
+            )
+
+    for class_name, func_name, sc, ec, start_line, end_line, body, match_body in parsed_items:
         line_count = end_line - start_line + 1
-        if line_count < min_func_lines:
-            continue
-
         span = (start_line, end_line)
         if span in seen_spans:
             continue
         seen_spans.add(span)
-        func_byte_spans.append((m.start(), close_brace + 1))
+        func_byte_spans.append((sc, ec))
 
-        body = text[m.start() : close_brace + 1]
-        signals, base_score = _score_php_body(body)
+        signals, base_score = _score_php_body(match_body)
         if not signals:
             continue
 
-        has_guard = bool(PHP_GUARD_CHECK_RE.search(body))
+        has_guard = bool(PHP_GUARD_CHECK_RE.search(match_body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
         priority = round(base_score + combo_bonus, 2)
 

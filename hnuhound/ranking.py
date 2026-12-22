@@ -1058,6 +1058,14 @@ def rank_and_enrich_nodes(
     k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)
     nonzero_ace = sum(1 for n in nodes if abs(float(n.causal_analysis.get("ace", 0.0))) > 1e-6)
     ast_langs = get_available_ast_languages()
+    rust_info = get_rust_backend_info()
+    if rust_info and rust_info.get("ast") == "tree-sitter":
+        r_langs = ",".join(rust_info.get("languages") or ["java", "c", "cpp", "js", "ts", "php"])
+        parser_backend_label = f"rust_tree_sitter({r_langs})"
+    elif ast_langs:
+        parser_backend_label = f"tree_sitter({','.join(ast_langs)})"
+    else:
+        parser_backend_label = "regex_brace_zero_dep"
     theory_meta = {
         "scoring_model": "bayesian_log_odds_bounded_0_100",
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
@@ -1101,8 +1109,8 @@ def rank_and_enrich_nodes(
         "symbol_table": {**symbol_table.summary_dict(), "class_field_taint_links": len(field_taint_links)},
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
-        "parser_backend": f"tree_sitter({','.join(ast_langs)})" if ast_langs else "regex_brace_zero_dep",
-        "native_accelerator": get_rust_backend_info() or {"enabled": False},
+        "parser_backend": parser_backend_label,
+        "native_accelerator": rust_info or {"enabled": False},
         "selection_algorithm": "stackelberg_celf_submodular" if use_submodular_selection else "linear_sort",
         "stackelberg_total_budget": round(stackelberg_budget, 3),
         "top_files": [fr.to_dict() for fr in file_rankings],

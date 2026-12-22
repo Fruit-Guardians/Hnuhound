@@ -347,6 +347,22 @@ def offset_to_line(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def mask_ast_noise_spans(body: str, mask_spans: list[Any] | None) -> str:
+    """Replace AST-identified comment / raw-string spans with spaces (preserving newlines) for signal matching."""
+    if not mask_spans:
+        return body
+    chars = list(body)
+    n = len(chars)
+    for sp in mask_spans:
+        s, e = int(sp[0]), int(sp[1])
+        s = max(0, min(s, n))
+        e = max(s, min(e, n))
+        for i in range(s, e):
+            if chars[i] != "\n":
+                chars[i] = " "
+    return "".join(chars)
+
+
 def _preceding_annotation_start(text: str, match_start: int) -> int:
     line_start = text.rfind("\n", 0, match_start) + 1
     cur = line_start
@@ -421,8 +437,14 @@ def parse_java_file(
     include_untagged_exported: bool = True,
     rel_path: str | None = None,
     brace_map: dict[int, int] | None = None,
+    ast_methods: list[dict[str, Any]] | None = None,
 ) -> list[SurfaceNode]:
-    """Parse a single `.java` file and extract method-level `SurfaceNode` items."""
+    """Parse a single `.java` / `.kt` file and extract method-level `SurfaceNode` items.
+
+    When `ast_methods` from the Rust `tree-sitter` engine is provided, exact AST spans,
+    enclosing inner/anonymous classes, annotations, and comment masks are used directly
+    instead of regex method-header matching and brace-stack scanning.
+    """
     try:
         size = file_path.stat().st_size
         if size == 0 or size > max_file_bytes:
@@ -444,7 +466,7 @@ def parse_java_file(
     package_name = pkg_m.group(1) if pkg_m else ""
     cls_m = CLASS_DECL_RE.search(text)
     outer_class_name = cls_m.group(1) if cls_m else file_path.stem
-    class_spans = _extract_java_class_spans(text, brace_map)
+    class_spans = [] if ast_methods is not None else _extract_java_class_spans(text, brace_map)
     outer_comp = _lookup_manifest_component(manifest, package_name, outer_class_name)
 
     manifest_is_debuggable = bool(manifest is not None and manifest.debuggable is True)
@@ -474,36 +496,64 @@ def parse_java_file(
     seen_spans: set[tuple[int, int]] = set()
 
     is_kotlin = file_path.suffix.lower() == ".kt"
-    method_iter = KOTLIN_FUN_RE.finditer(text) if is_kotlin else JAVA_METHOD_RE.finditer(text)
-    for m in method_iter:
-        method_name = m.group(1)
-        if method_name in JAVA_CONTROL_KEYWORDS:
-            continue
 
-        open_brace = m.end() - 1
-        if brace_map is not None:
-            close_brace = brace_map.get(open_brace, -1)
-            if close_brace == -1:
+    # Build unified method candidate tuples:
+    # (method_name, class_name, start_line, end_line, body, match_body, annotations, route_str)
+    candidates: list[tuple[str, str, int, int, str, str, list[str], str | None]] = []
+    if ast_methods is not None and not is_kotlin:
+        for am in ast_methods:
+            method_name = str(am.get("method_name") or "")
+            if not method_name or method_name in JAVA_CONTROL_KEYWORDS:
+                continue
+            sc = int(am["start_char"])
+            ec = int(am["end_char"])
+            start_line = int(am["start_line"])
+            end_line = int(am["end_line"])
+            if end_line - start_line + 1 < min_method_lines or ec <= sc:
+                continue
+            body = text[sc:ec]
+            match_body = mask_ast_noise_spans(body, am.get("mask_spans"))
+            cls_name = str(am.get("class_name") or "") or outer_class_name
+            anns = [str(a) for a in (am.get("annotations") or [])]
+            route_str = am.get("route")
+            candidates.append((method_name, cls_name, start_line, end_line, body, match_body, anns, route_str))
+    else:
+        method_iter = KOTLIN_FUN_RE.finditer(text) if is_kotlin else JAVA_METHOD_RE.finditer(text)
+        for m in method_iter:
+            method_name = m.group(1)
+            if method_name in JAVA_CONTROL_KEYWORDS:
+                continue
+
+            open_brace = m.end() - 1
+            if brace_map is not None:
+                close_brace = brace_map.get(open_brace, -1)
+                if close_brace == -1:
+                    close_brace = find_matching_brace_c_style(text, open_brace)
+            else:
                 close_brace = find_matching_brace_c_style(text, open_brace)
-        else:
-            close_brace = find_matching_brace_c_style(text, open_brace)
-        if close_brace == -1:
-            continue
+            if close_brace == -1:
+                continue
 
-        win_start = _preceding_annotation_start(text, m.start())
-        start_line = offset_to_line(text, win_start)
-        end_line = offset_to_line(text, close_brace)
+            win_start = _preceding_annotation_start(text, m.start())
+            start_line = offset_to_line(text, win_start)
+            end_line = offset_to_line(text, close_brace)
+            if end_line - start_line + 1 < min_method_lines:
+                continue
+            cls_name = _resolve_enclosing_class_name(m.start(), class_spans, outer_class_name)
+            body = text[win_start : close_brace + 1]
+            ann_header = text[win_start : m.start()]
+            anns = [am.group(1) for am in _ANNOTATION_NAME_RE.finditer(ann_header)]
+            srm = _SPRING_ROUTE_ANN_RE.search(ann_header)
+            route_str = srm.group(0) if srm else None
+            candidates.append((method_name, cls_name, start_line, end_line, body, body, anns, route_str))
+
+    for method_name, class_name, start_line, end_line, body, match_body, method_annotations, route_str in candidates:
         line_count = end_line - start_line + 1
-        if line_count < min_method_lines:
-            continue
-
         span = (start_line, end_line)
         if span in seen_spans:
             continue
         seen_spans.add(span)
 
-        # Resolve exact innermost enclosing class (`Outer$Inner` / `Outer$WebViewClient`)
-        class_name = _resolve_enclosing_class_name(m.start(), class_spans, outer_class_name)
         comp = _lookup_manifest_component(manifest, package_name, class_name) or outer_comp
         is_unexported_provider_class = bool(
             (is_provider_file or class_name.endswith("Provider"))
@@ -533,10 +583,6 @@ def parse_java_file(
             if comp.deeplinks:
                 manifest_bonus += 15.0
 
-        body = text[win_start : close_brace + 1]
-        ann_header = text[win_start : m.start()]
-        method_annotations = [am.group(1) for am in _ANNOTATION_NAME_RE.finditer(ann_header)]
-        spring_route_m = _SPRING_ROUTE_ANN_RE.search(ann_header)
         signals: list[str] = []
         base_score = 0.0
         dummy_js_bridge_ignored = False
@@ -544,16 +590,16 @@ def parse_java_file(
             file_uses_local_broadcast
             and not file_has_external_broadcast_reg
             and not (comp is not None and comp.exported and comp.component_type == "receiver")
-            and (method_name == "onReceive" or _LOCAL_BROADCAST_RE.search(body))
+            and (method_name == "onReceive" or _LOCAL_BROADCAST_RE.search(match_body))
         )
         for sig_name, weight, pat in JAVA_SIGNAL_RULES:
-            if pat.search(body):
-                if sig_name == "webview_js_bridge" and _DUMMY_JS_BRIDGE_RE.search(body) and not _REAL_JS_BRIDGE_CALL_RE.search(body):
+            if pat.search(match_body):
+                if sig_name == "webview_js_bridge" and _DUMMY_JS_BRIDGE_RE.search(match_body) and not _REAL_JS_BRIDGE_CALL_RE.search(match_body):
                     dummy_js_bridge_ignored = True
                     continue
                 if sig_name == "dynamic_ipc_receiver" and is_local_broadcast_only:
                     continue
-                if sig_name == "mutable_pending_intent" and "FLAG_IMMUTABLE" in body and "FLAG_MUTABLE" not in body:
+                if sig_name == "mutable_pending_intent" and "FLAG_IMMUTABLE" in match_body and "FLAG_MUTABLE" not in match_body:
                     continue
                 signals.append(sig_name)
                 base_score += weight
@@ -585,14 +631,14 @@ def parse_java_file(
         is_debug_gated_method = bool(
             not manifest_is_debuggable
             and (
-                _DEBUG_BUILD_GATE_RE.search(body)
-                or ("getApplicationInfo" in body and _JADX_FLAGS_AND_2_RE.search(body))
+                _DEBUG_BUILD_GATE_RE.search(match_body)
+                or ("getApplicationInfo" in match_body and _JADX_FLAGS_AND_2_RE.search(match_body))
                 or (file_has_debug_gate and (is_exported_lifecycle or method_name in _ALL_COMPONENT_LIFECYCLES))
             )
         )
         is_aidl_proxy_class = bool(class_name.endswith("Proxy") or "$Proxy" in class_name)
         is_generated_aidl_stub = bool(
-            method_name == "onTransact" and _GENERATED_AIDL_DISPATCH_RE.search(body)
+            method_name == "onTransact" and _GENERATED_AIDL_DISPATCH_RE.search(match_body)
         )
 
         if not signals and not is_exported_lifecycle:
@@ -635,8 +681,8 @@ def parse_java_file(
             node_ctx["dummy_js_bridge_ignored"] = True
         if method_annotations:
             node_ctx["annotations"] = method_annotations[:8]
-        if spring_route_m is not None or "http_route_entry" in signals:
-            node_ctx["route"] = spring_route_m.group(0) if spring_route_m else method_name
+        if route_str or "http_route_entry" in signals:
+            node_ctx["route"] = route_str if route_str else method_name
         if is_local_broadcast_only:
             node_ctx["local_broadcast_only"] = True
         if is_debug_gated_method:
@@ -649,7 +695,7 @@ def parse_java_file(
             node_ctx["unexported_provider"] = True
             node_ctx["provider_declared_in_manifest"] = comp is not None
 
-        has_guard = bool(JAVA_GUARD_CHECK_RE.search(body))
+        has_guard = bool(JAVA_GUARD_CHECK_RE.search(match_body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
         priority = round(base_score + eff_manifest_bonus + combo_bonus, 2)
 
