@@ -9,6 +9,7 @@ venv/
 preprocess_out/
 .pytest_cache/
 rust_core/target/
+rust_core/Cargo.lock
 hnuhound/_native/*.dll
 hnuhound/_native/*.so
 hnuhound/_native/*.dylib

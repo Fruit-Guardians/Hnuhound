@@ -1332,6 +1332,8 @@ pub extern "C" fn hnuhound_scan_callsites_json(req_ptr: *const c_char) -> *mut c
 struct ClusterNodeIn {
     node_id: String,
     language: String,
+    #[serde(default)]
+    method_name: String,
     priority_score: f64,
     signals: Vec<String>,
     snippet: String,
@@ -1439,7 +1441,7 @@ pub extern "C" fn hnuhound_cluster_skeletons_json(req_ptr: *const c_char) -> *mu
         Err(e) => return to_c_string_ptr(format!("{{\"error\":\"json_parse:{e}\"}}")),
     };
 
-    // Parallel skeleton + shingle hashing
+    // Parallel skeleton + shingle hashing (bucket by language + full sorted unique signal set, matching Python)
     let mut items: Vec<(usize, u64, HashSet<u64>, String)> = req
         .nodes
         .par_iter()
@@ -1448,7 +1450,8 @@ pub extern "C" fn hnuhound_cluster_skeletons_json(req_ptr: *const c_char) -> *mu
             let (shash, shingles) = normalize_and_shingle(&n.snippet);
             let mut sigs = n.signals.clone();
             sigs.sort();
-            let bucket = format!("{}|{}", n.language, sigs.first().cloned().unwrap_or_default());
+            sigs.dedup();
+            let bucket = format!("{}|{}", n.language, sigs.join(","));
             (idx, shash, shingles, bucket)
         })
         .collect();
@@ -1461,28 +1464,56 @@ pub extern "C" fn hnuhound_cluster_skeletons_json(req_ptr: *const c_char) -> *mu
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Greedy clustering inside (language, primary_signal) buckets
-    let mut clusters: Vec<(String, u64, HashSet<u64>, String, Vec<ClusterMemberOut>)> = Vec::new();
+    // Greedy clustering inside (language, full_signal_tuple) buckets with stub-template parity
+    let mut clusters: Vec<(String, u64, HashSet<u64>, String, String, Vec<ClusterMemberOut>)> = Vec::new();
     let mut bucket_to_cidxs: HashMap<String, Vec<usize>> = HashMap::new();
     let thr = req.jaccard_threshold;
 
     for (idx, shash, shingles, bucket) in items {
         let nid = req.nodes[idx].node_id.clone();
+        let mname = req.nodes[idx].method_name.clone();
+        let n_len = shingles.len();
         let mut best_ci: Option<usize> = None;
         let mut best_sim: f64 = 0.0;
         if let Some(cidxs) = bucket_to_cidxs.get(&bucket) {
-            for &ci in cidxs {
-                let (_, rep_hash, ref rep_shingles, _, _) = clusters[ci];
+            for &ci in cidxs.iter().take(40) {
+                let (_, rep_hash, ref rep_shingles, _, ref rep_mname, _) = clusters[ci];
                 if shash == rep_hash {
                     best_ci = Some(ci);
                     best_sim = 1.0;
                     break;
                 }
+                let r_len = rep_shingles.len();
+                let max_len = n_len.max(r_len);
+                let min_len = n_len.min(r_len);
+                if max_len == 0 {
+                    continue;
+                }
+                let len_ratio = (min_len as f64) / (max_len as f64);
+                let is_common_stub = !mname.is_empty()
+                    && mname == *rep_mname
+                    && matches!(
+                        mname.as_str(),
+                        "OnRemoteRequest" | "Unmarshalling" | "ReadFromParcel" | "OnReceive" | "onCreate"
+                    );
+                if is_common_stub && len_ratio >= 0.45 {
+                    let inter = shingles.intersection(rep_shingles).count() as f64;
+                    let union = (n_len + r_len) as f64 - inter;
+                    let sim = if union > 0.0 { inter / union } else { 0.0 };
+                    if sim >= 0.45 {
+                        best_ci = Some(ci);
+                        best_sim = sim.max(0.90);
+                        break;
+                    }
+                }
+                if len_ratio < thr {
+                    continue;
+                }
                 let inter = shingles.intersection(rep_shingles).count() as f64;
                 if inter == 0.0 {
                     continue;
                 }
-                let union = (shingles.len() + rep_shingles.len()) as f64 - inter;
+                let union = (n_len + r_len) as f64 - inter;
                 let sim = if union > 0.0 { inter / union } else { 0.0 };
                 if sim >= thr && sim > best_sim {
                     best_sim = sim;
@@ -1491,7 +1522,7 @@ pub extern "C" fn hnuhound_cluster_skeletons_json(req_ptr: *const c_char) -> *mu
             }
         }
         if let Some(ci) = best_ci {
-            clusters[ci].4.push(ClusterMemberOut {
+            clusters[ci].5.push(ClusterMemberOut {
                 node_id: nid,
                 similarity: (best_sim * 1000.0).round() / 1000.0,
             });
@@ -1504,6 +1535,7 @@ pub extern "C" fn hnuhound_cluster_skeletons_json(req_ptr: *const c_char) -> *mu
                 shash,
                 shingles,
                 nid.clone(),
+                mname,
                 vec![ClusterMemberOut {
                     node_id: nid,
                     similarity: 1.0,
@@ -1514,7 +1546,7 @@ pub extern "C" fn hnuhound_cluster_skeletons_json(req_ptr: *const c_char) -> *mu
 
     let out: Vec<ClusterOut> = clusters
         .into_iter()
-        .map(|(cluster_id, _, _, representative_id, members)| ClusterOut {
+        .map(|(cluster_id, _, _, representative_id, _, members)| ClusterOut {
             cluster_id,
             representative_id,
             members,
@@ -1714,7 +1746,13 @@ pub extern "C" fn hnuhound_prefilter_c_style_json(req_ptr: *const c_char) -> *mu
             if !force_set.contains(rel) && !sig_re.is_match(&text) {
                 return None;
             }
-            let pairs = compute_char_brace_pairs(&text);
+            // Match Python's universal-newline read_text() char indices exactly on Windows CRLF files
+            let pairs = if text.contains('\r') {
+                let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+                compute_char_brace_pairs(&norm)
+            } else {
+                compute_char_brace_pairs(&text)
+            };
             Some((rel.clone(), pairs))
         })
         .collect();

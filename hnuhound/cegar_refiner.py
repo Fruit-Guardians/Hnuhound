@@ -781,23 +781,26 @@ def run_demand_driven_cegar(
     if pre_vals and not repo_validators:
         for vn in pre_vals:
             repo_validators[vn] = "<indexed>"
+    validators_already_indexed = bool(repo_validators) or str(
+        getattr(symbol_table, "engine", "")
+    ).startswith("rust-rayon")
     if rel_files:
         filtered_probe_names = sorted(
             m for m in probe_method_names if len(m) >= 6 and m not in _GENERIC_CROSS_FILE_METHODS
         )
         r_scan = (
             rust_scan_callsites(root, rel_files, cegar_methods=filtered_probe_names)
-            if (filtered_probe_names and bool(repo_validators))
+            if (filtered_probe_names and validators_already_indexed)
             else None
         )
         if r_scan is not None and "cegar_callsites" in r_scan:
             repo_call_sites = r_scan.get("cegar_callsites") or {}
-        else:
+        elif filtered_probe_names or not validators_already_indexed:
             cs_map, val_map = _build_repo_symbol_and_callsite_index(
                 root,
                 rel_files,
                 probe_method_names,
-                index_validators=not bool(repo_validators),
+                index_validators=not validators_already_indexed,
                 file_texts=getattr(symbol_table, "file_texts", None),
             )
             repo_call_sites = cs_map

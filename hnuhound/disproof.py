@@ -420,7 +420,7 @@ def compute_infeasibility_disproofs(
             and not causal.get("causal_path_linked")
             and (
                 _PRIVATE_OR_STATIC_HELPER_RE.search(n.snippet)
-                or int(cg.get("callers_count", 0)) == 0
+                or int(cg.get("fan_in", 0)) == 0
             )
         ):
             disproof_llrs.setdefault(n.node_id, {})["internal_unreachable_no_source"] = -0.55

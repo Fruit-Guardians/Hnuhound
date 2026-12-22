@@ -36,6 +36,12 @@ JAVA_METHOD_RE = re.compile(
     r"(?:throws\s+[\w$.,\s]+)?\s*\{",
     re.MULTILINE,
 )
+KOTLIN_FUN_RE = re.compile(
+    r"^[ \t]*(?:(?:public|protected|private|internal|override|open|final|suspend|inline|operator|infix|tailrec)\s+)*"
+    r"fun\s+(?:<[^<>;{}\r\n]{1,80}>\s+)?(?:[A-Za-z_][\w.]*\.)?([A-Za-z_]\w*)\s*"
+    r"\(([^;{}]{0,600})\)[^{;]{0,120}\{",
+    re.MULTILINE,
+)
 
 JAVA_CONTROL_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -450,9 +456,13 @@ def parse_java_file(
         )
     )
     file_uses_local_broadcast = bool(_LOCAL_BROADCAST_RE.search(text))
-    file_has_external_broadcast_reg = bool(
-        re.search(r"\b(?:Context|getContext\s*\(\s*\)|getApplicationContext\s*\(\s*\)|this)\.registerReceiver\s*\(", text)
-    )
+    file_has_external_broadcast_reg = False
+    if file_uses_local_broadcast:
+        for rm in re.finditer(r"\bregisterReceiver\s*\(", text):
+            before_reg = text[max(0, rm.start() - 60) : rm.start()]
+            if not re.search(r"(?:LocalBroadcastManager|localBroadcastManager)", before_reg):
+                file_has_external_broadcast_reg = True
+                break
     is_provider_file = bool(
         _CONTENT_PROVIDER_CLASS_RE.search(text)
         or (outer_comp is not None and outer_comp.component_type == "provider")
@@ -463,7 +473,9 @@ def parse_java_file(
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
 
-    for m in JAVA_METHOD_RE.finditer(text):
+    is_kotlin = file_path.suffix.lower() == ".kt"
+    method_iter = KOTLIN_FUN_RE.finditer(text) if is_kotlin else JAVA_METHOD_RE.finditer(text)
+    for m in method_iter:
         method_name = m.group(1)
         if method_name in JAVA_CONTROL_KEYWORDS:
             continue
@@ -605,6 +617,8 @@ def parse_java_file(
                 "exported": False,
                 "manifest_explicitly_unexported": True,
             }
+        if is_kotlin:
+            node_ctx["is_kotlin"] = True
         if dummy_js_bridge_ignored:
             node_ctx["dummy_js_bridge_ignored"] = True
         if method_annotations:

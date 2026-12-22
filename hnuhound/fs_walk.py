@@ -441,9 +441,12 @@ def index_sources(
     )
     mod_manifests = (
         discover_module_manifests(resolved_root)
-        if want_java and explicit_manifest is None
+        if want_java
         else {}
     )
+    if explicit_manifest is not None and mod_manifests:
+        exp_res = explicit_manifest.resolve()
+        mod_manifests = {k: v for k, v in mod_manifests.items() if v.resolve() != exp_res}
     if mf_path is None and mod_manifests:
         mf_scope = "multi_module_in_root"
 

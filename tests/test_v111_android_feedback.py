@@ -570,6 +570,146 @@ public class PluginUrlLoader {
             self.assertTrue(p_by_sym["DiscoveryWebFragment.initWebView"].context["call_graph"]["entry_reachable"])
             self.assertTrue(p_by_sym["PluginUrlLoader.openPage"].context["call_graph"]["entry_reachable"])
 
+    def test_v1131_audit_hardening_all_seven_fixes(self) -> None:
+        # 1. Host + plugin manifest merge (no TypeError) & Windows CRLF brace_map parity & Kotlin .kt parsing & ctx.registerReceiver
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host_mf = root / "HostManifest.xml"
+            host_mf.write_text(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.host.app"><application>'
+                '<activity android:name=".HostBridgeActivity" android:exported="true" />'
+                "</application></manifest>",
+                encoding="utf-8",
+            )
+            plugins_dir = root / "plugins"
+            plug = plugins_dir / "plugA"
+            pkg_dir = plug / "com" / "host" / "app"
+            pkg_dir.mkdir(parents=True)
+            (plug / "AndroidManifest.xml").write_text(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.host.app"><application>'
+                '<activity android:name=".PlugExportedActivity" android:exported="true" />'
+                "</application></manifest>",
+                encoding="utf-8",
+            )
+            # Write with explicit Windows CRLF (\r\n) line endings!
+            crlf_java = (
+                "package com.host.app;\r\n"
+                "import android.app.Activity;\r\n"
+                "import android.webkit.WebView;\r\n"
+                "public class HostBridgeActivity extends Activity {\r\n"
+                "    public void helperBefore() {\r\n"
+                "        int x = 1;\r\n"
+                "    }\r\n"
+                "    protected void onCreate(Object b) {\r\n"
+                "        String u = getIntent().getStringExtra(\"url\");\r\n"
+                "        webView.loadUrl(u);\r\n"
+                "    }\r\n"
+                "}\r\n"
+            )
+            (pkg_dir / "HostBridgeActivity.java").write_bytes(crlf_java.encode("utf-8"))
+            (pkg_dir / "PlugExportedActivity.java").write_text(
+                """package com.host.app;
+import android.app.Activity;
+public class PlugExportedActivity extends Activity {
+    protected void onCreate(Object b) {
+        String u = getIntent().getStringExtra("u");
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            # Uses BOTH LocalBroadcastManager and external ctx.registerReceiver -> must NOT be local_broadcast_only!
+            (pkg_dir / "MixedReceiver.java").write_text(
+                """package com.host.app;
+import android.content.Context;
+import android.content.Intent;
+import androidx.localbroadcastmanager.content.LocalBroadcastManager;
+public class MixedReceiver {
+    public void init(Context ctx) {
+        LocalBroadcastManager.getInstance(ctx).registerReceiver(localR, f1);
+        ctx.registerReceiver(extR, f2);
+    }
+    public void onReceive(Context ctx, Intent intent) {
+        String s = intent.getStringExtra("k");
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            # Kotlin .kt file parsing
+            (pkg_dir / "KotlinWebViewHelper.kt").write_text(
+                """package com.host.app
+import android.webkit.WebView
+class KotlinWebViewHelper {
+    fun loadRemote(wv: WebView, url: String) {
+        wv.settings.setJavaScriptEnabled(true)
+        wv.loadUrl(url)
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(
+                plugins_dir,
+                languages="java",
+                manifest_path=host_mf,
+                use_git_churn=False,
+                cegar_rounds=1,
+            )
+            by_sym = {n.symbol: n for n in res["nodes"]}
+            # Host + plugin manifests merged cleanly without TypeError
+            self.assertIn("HostBridgeActivity.onCreate", by_sym)
+            self.assertTrue(by_sym["HostBridgeActivity.onCreate"].context.get("exported"))
+            self.assertIn("webView.loadUrl(u)", by_sym["HostBridgeActivity.onCreate"].snippet)
+            self.assertIn("PlugExportedActivity.onCreate", by_sym)
+            self.assertTrue(by_sym["PlugExportedActivity.onCreate"].context.get("exported"))
+            # Mixed local + external ctx.registerReceiver retains dynamic_ipc_receiver
+            self.assertIn("dynamic_ipc_receiver", by_sym["MixedReceiver.onReceive"].signals)
+            self.assertFalse(by_sym["MixedReceiver.onReceive"].context.get("local_broadcast_only"))
+            # Kotlin .kt file parsed
+            self.assertIn("KotlinWebViewHelper.loadRemote", by_sym)
+            self.assertTrue(by_sym["KotlinWebViewHelper.loadRemote"].context.get("is_kotlin"))
+
+        # 2. Multi-root mode (--sources rootA rootB) actually resolves cross-root files in symbol_table & CEGAR
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root_a = base / "modA"
+            root_b = base / "modB"
+            root_a.mkdir()
+            root_b.mkdir()
+            (root_a / "caller_a.cpp").write_text(
+                """
+int32_t HostA::OnRemoteRequest(uint32_t code, MessageParcel &data) {
+    std::string p = data.ReadString();
+    return WorkerB::OpenCrossRootPath(p);
+}
+""",
+                encoding="utf-8",
+            )
+            (root_b / "worker_b.cpp").write_text(
+                """
+int32_t WorkerB::OpenCrossRootPath(const std::string &path) {
+    return open(path.c_str(), O_RDWR);
+}
+""",
+                encoding="utf-8",
+            )
+            res_mr = run_preprocess(
+                [root_a, root_b],
+                languages="cpp",
+                use_git_churn=False,
+                cegar_rounds=1,
+            )
+            self.assertGreaterEqual(res_mr["theory"]["symbol_table"]["files_indexed"], 2)
+            self.assertGreaterEqual(res_mr["theory"]["symbol_table"]["methods_indexed"], 2)
+            mr_by_sym = {n.symbol: n for n in res_mr["nodes"]}
+            self.assertIn("WorkerB::OpenCrossRootPath", mr_by_sym)
+            self.assertIn(
+                "caller_tainted_arg",
+                mr_by_sym["WorkerB::OpenCrossRootPath"].context.get("cegar_refinement", []),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

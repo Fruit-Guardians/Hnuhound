@@ -134,6 +134,7 @@ def cluster_root_causes(
                 {
                     "node_id": n.node_id,
                     "language": n.language,
+                    "method_name": n.method_name,
                     "priority_score": float(n.priority_score),
                     "signals": list(n.signals),
                     "snippet": n.snippet,

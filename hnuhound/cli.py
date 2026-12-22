@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -32,11 +33,11 @@ def _merge_manifest_with_host(plugin_mf: ManifestInfo, host_mf: ManifestInfo) ->
     merged_idx = dict(host_mf.class_index)
     merged_idx.update(plugin_mf.class_index)
     return ManifestInfo(
-        manifest_path=plugin_mf.manifest_path or host_mf.manifest_path,
         package_name=plugin_mf.package_name or host_mf.package_name,
-        debuggable=plugin_mf.debuggable if plugin_mf.debuggable is not None else host_mf.debuggable,
+        debuggable=bool(plugin_mf.debuggable or host_mf.debuggable),
         allow_backup=plugin_mf.allow_backup if plugin_mf.allow_backup is not None else host_mf.allow_backup,
         uses_cleartext_traffic=plugin_mf.uses_cleartext_traffic if plugin_mf.uses_cleartext_traffic is not None else host_mf.uses_cleartext_traffic,
+        network_security_config=plugin_mf.network_security_config or host_mf.network_security_config,
         components=list(plugin_mf.components) + [c for c in host_mf.components if c.class_name not in plugin_mf.class_index],
         class_index=merged_idx,
     )
@@ -166,6 +167,16 @@ def run_preprocess(
 
     _collect_unexported(manifest)
 
+    # For multi-root scans (--sources dirA dirB), compute a shared common ancestor root so
+    # repo-wide cross-file modules (symbol_table, rust_core, CEGAR, disproof) resolve every file cleanly.
+    if len(indices) > 1:
+        try:
+            common_root = Path(os.path.commonpath([str(i.source_root.resolve()) for i in indices]))
+        except ValueError:
+            common_root = repo_index.source_root.resolve()
+    else:
+        common_root = repo_index.source_root.resolve()
+
     for root_idx, idx in enumerate(indices):
         total_java += len(idx.java_files)
         total_kt += len(idx.kotlin_files)
@@ -191,20 +202,38 @@ def run_preprocess(
         for _mr, _mfi in mod_mf_cache:
             _collect_unexported(_mfi)
 
-        prefix = f"{idx.source_root.name}/" if len(indices) > 1 else ""
         base_resolved = idx.source_root.resolve()
-
-        def _rel(p: Path, base: Path = base_resolved, pref: str = prefix) -> str:
+        if len(indices) > 1:
             try:
-                return pref + p.relative_to(base).as_posix()
+                rel_base = base_resolved.relative_to(common_root).as_posix()
+                prefix = f"{rel_base}/" if rel_base and rel_base != "." else ""
+            except ValueError:
+                prefix = ""
+        else:
+            prefix = ""
+
+        def _rel_local(p: Path, base: Path = base_resolved) -> str:
+            try:
+                return p.relative_to(base).as_posix()
             except ValueError:
                 try:
-                    return pref + p.resolve().relative_to(base).as_posix()
+                    return p.resolve().relative_to(base).as_posix()
                 except ValueError:
                     return p.as_posix()
 
+        def _rel_global(p: Path, croot: Path = common_root, pref: str = prefix) -> str:
+            if len(indices) == 1:
+                return _rel_local(p)
+            try:
+                return p.resolve().relative_to(croot).as_posix()
+            except ValueError:
+                return p.resolve().as_posix()
+
         # Optional 32-core Rust prefilter: skips clean files & pre-computes char-index brace maps
-        java_rel_list = [_rel(fp) for fp in idx.java_files]
+        # Parse both .java and .kt files cleanly
+        java_kt_files = [*idx.java_files, *idx.kotlin_files]
+        java_local_list = [_rel_local(fp) for fp in java_kt_files]
+        java_global_list = [_rel_global(fp) for fp in java_kt_files]
         java_force_keep: list[str] = []
         if root_manifest.exported_components or mod_mf_cache:
             exp_stems = {
@@ -218,21 +247,20 @@ def run_preprocess(
                         exp_stems.add(c.class_name.rsplit(".", 1)[-1])
             if exp_stems:
                 java_force_keep = [
-                    r for fp, r in zip(idx.java_files, java_rel_list) if fp.stem in exp_stems
+                    rl for fp, rl in zip(java_kt_files, java_local_list) if fp.stem in exp_stems
                 ]
         java_bmaps = (
             rust_prefilter_c_style(
                 idx.source_root,
-                [r[len(prefix) :] if prefix else r for r in java_rel_list],
+                java_local_list,
                 "java",
-                force_keep_files=[r[len(prefix) :] if prefix else r for r in java_force_keep],
+                force_keep_files=java_force_keep,
             )
-            if java_rel_list
+            if java_kt_files
             else None
         )
-        for fpath, r_full in zip(idx.java_files, java_rel_list):
-            rel_files.append(r_full)
-            r_local = r_full[len(prefix) :] if prefix else r_full
+        for fpath, r_local, r_global in zip(java_kt_files, java_local_list, java_global_list):
+            rel_files.append(r_global)
             if java_bmaps is not None and r_local not in java_bmaps:
                 continue
             eff_mf = _resolve_manifest_for_file(
@@ -245,54 +273,50 @@ def run_preprocess(
                 fpath,
                 idx.source_root,
                 manifest=eff_mf,
-                rel_path=r_local,
+                rel_path=r_global,
                 brace_map=java_bmaps.get(r_local) if java_bmaps is not None else None,
             )
-            if prefix:
-                for n in parsed:
-                    n.file_path = prefix + n.file_path
             all_nodes.extend(parsed)
 
-        cpp_rel_list = [_rel(fp) for fp in idx.all_c_cpp_files]
+        cpp_local_list = [_rel_local(fp) for fp in idx.all_c_cpp_files]
+        cpp_global_list = [_rel_global(fp) for fp in idx.all_c_cpp_files]
         cpp_bmaps = (
             rust_prefilter_c_style(
                 idx.source_root,
-                [r[len(prefix) :] if prefix else r for r in cpp_rel_list],
+                cpp_local_list,
                 "cpp",
             )
-            if cpp_rel_list
+            if idx.all_c_cpp_files
             else None
         )
-        for fpath, r_full in zip(idx.all_c_cpp_files, cpp_rel_list):
-            rel_files.append(r_full)
-            r_local = r_full[len(prefix) :] if prefix else r_full
+        for fpath, r_local, r_global in zip(idx.all_c_cpp_files, cpp_local_list, cpp_global_list):
+            rel_files.append(r_global)
             if cpp_bmaps is not None and r_local not in cpp_bmaps:
                 continue
             parsed = parse_cpp_file(
                 fpath,
                 idx.source_root,
-                rel_path=r_local,
+                rel_path=r_global,
                 brace_map=cpp_bmaps.get(r_local) if cpp_bmaps is not None else None,
             )
-            if prefix:
-                for n in parsed:
-                    n.file_path = prefix + n.file_path
             all_nodes.extend(parsed)
 
         for fpath in idx.js_ts_files:
-            rel_files.append(_rel(fpath))
+            r_global = _rel_global(fpath)
+            rel_files.append(r_global)
             parsed = parse_js_file(fpath, idx.source_root)
-            if prefix:
+            if len(indices) > 1:
                 for n in parsed:
-                    n.file_path = prefix + n.file_path
+                    n.file_path = r_global
             all_nodes.extend(parsed)
 
         for fpath in idx.php_files:
-            rel_files.append(_rel(fpath))
+            r_global = _rel_global(fpath)
+            rel_files.append(r_global)
             parsed = parse_php_file(fpath, idx.source_root)
-            if prefix:
+            if len(indices) > 1:
                 for n in parsed:
-                    n.file_path = prefix + n.file_path
+                    n.file_path = r_global
             all_nodes.extend(parsed)
 
     total_before_selection = len(all_nodes)
@@ -300,7 +324,7 @@ def run_preprocess(
     runtime_obs = load_runtime_observations(runtime_traces)
     prior_state = load_belief_state(state_path)
     ranked_nodes, shards, theory_meta = rank_and_enrich_nodes(
-        repo_index.source_root,
+        common_root,
         all_nodes,
         rel_files,
         top_k=top_k,
