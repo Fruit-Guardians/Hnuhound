@@ -17,6 +17,7 @@ from .android_flows import (
     analyze_indirect_js_bridges,
     analyze_shared_preferences_flows,
 )
+from .api_surface import extract_api_surface
 from .ast_backend import get_available_ast_languages
 from .rust_bridge import get_rust_backend_info
 from .symbol_table import build_repo_symbol_table
@@ -684,6 +685,18 @@ def rank_and_enrich_nodes(
     # Build dual-mode AST / Structural Symbol, Inheritance & Type Table (single pass, shared file cache)
     symbol_table = build_repo_symbol_table(source_root, rel_files)
 
+    # Client-to-server business API & dynamic-testing attack-surface map (IDOR / State Machine / Signing / Device Sharing)
+    api_surface_full = extract_api_surface(
+        source_root, rel_files, file_texts=symbol_table.file_texts
+    )
+    api_surface_summary = {
+        "files_with_api_surface": api_surface_full.get("files_with_api_surface", 0),
+        "total_endpoints": api_surface_full.get("total_endpoints", 0),
+        "by_category": api_surface_full.get("by_category", {}),
+        "rn_native_bridges_count": api_surface_full.get("rn_native_bridges_count", 0),
+        "signing_sites_count": api_surface_full.get("signing_sites_count", 0),
+    }
+
     # Cross-method member-field taint flow (`onCreate` writes `this.mUrl` -> `initWebView` reads `mUrl`)
     field_taint_links = symbol_table.find_class_field_taint_links(
         nodes, entry_node_ids, eff_non_exported
@@ -1169,6 +1182,8 @@ def rank_and_enrich_nodes(
             "shared_preferences_flows": shared_prefs_meta,
             "reachable_only_filter": reachable_filter_meta,
         },
+        "api_surface": api_surface_summary,
+        "api_surface_full": api_surface_full,
         "call_graph": cg_stats,
         "git_churn_nodes_enriched": churn_files_hit,
         "parser_backend": parser_backend_label,

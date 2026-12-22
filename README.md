@@ -79,10 +79,11 @@ python -m hnuhound --sources /path/to/repo --sort-by impact --out-dir ./preproce
 
 ## 支持语言与过滤特性
 
-- **Java / Kotlin & Android**：支持内部类与匿名回调类精准归属（`Outer$Inner` / `Outer$WebViewClient`）、行内类型注解（`@Nullable`）与多行注解解析（`@JavascriptInterface` / Spring `@GetMapping`/`@PreAuthorize`）；支持**跨方法 `addJavascriptInterface` 封装追踪**（1~2 跳包装类间接注册自动发现桥类并连通调用图）与**跨组件 `SharedPreferences`/MMKV 共享 Key 写→读状态流关联**；覆盖 Android 导出组件/DeepLink/Intent 重定向/ZipSlip/可变 `PendingIntent`/Binder `onTransact` 以及企业级 Java（Spring 路由、XXE、SpEL/JNDI/Fastjson/SnakeYAML、SSRF、SQL 注入）的 $K_3$ 显式违背识别；自动过滤与降权**空实现 JS 桥**、FastJSON `TypeReference`/具体 Bean `.class`、常量与 `Class<?>` 非字符串反射、默认 `false` 静态特性开关门禁、非导出 `Serializable`-only、`FLAG_DEBUGGABLE` 门控、`LocalBroadcastManager`、未导出不可达组件与 MD5/SharedPreferences 噪音；未提供 `AndroidManifest.xml` 时在报告顶部显式提示，支持 `--reachable-only` 严格门禁过滤。
+- **Java / Kotlin & Android**：支持内部类与匿名回调类精准归属（`Outer$Inner` / `Outer$WebViewClient`）、行内类型注解（`@Nullable`）与多行注解解析（`@JavascriptInterface` / Spring `@GetMapping`/`@PreAuthorize`）；支持**跨方法 `addJavascriptInterface` 封装追踪**（1~2 跳包装类间接注册自动发现桥类并连通调用图）与**跨组件 `SharedPreferences`/MMKV 共享 Key 写→读状态流关联**；剥离日历/定位/相机/`onPermissionRequest` 等 Android 运行时权限噪音，仅保留真实业务/IPC 授权校验进入 `access_control_gate` 与 RoleCast；自动过滤与降权空实现 JS 桥、FastJSON `TypeReference`/具体 Bean `.class`、常量与 `Class<?>` 非字符串反射、默认 `false` 静态特性开关门禁、非导出 `Serializable`-only、`FLAG_DEBUGGABLE` 门控、`LocalBroadcastManager` 与未导出不可达组件；未提供 `AndroidManifest.xml` 时在报告顶部显式提示，支持 `--reachable-only` 严格门禁过滤。
 - **C / C++**：支持 K&R/Allman/模板类方法切窗、IPC/Parcel、内存/并发、驱动 I/O 与 JNI 桥接。
-- **JavaScript / TypeScript / ArkTS**：支持函数声明、箭头函数、类方法、Express/Koa/Fastify 路由处理器及顶层脚本兜底，默认跳过 `node_modules`、`dist` 与 `*.min.js`/`*.bundle.js`。
+- **JavaScript / TypeScript / ArkTS & React Native Bundle**：支持函数声明、箭头函数、类方法、Express/Koa/Fastify 路由处理器、顶层脚本兜底，以及**最大 25 MB 的 RN / Metro / Webpack 压缩 JS Bundle（`.bundle` / `.jsbundle` / `*.bundle.js`）专项解析**（自动提取 `NativeModules`/`TurboModuleRegistry` 原生桥接、新功能 API 端点与客户端签名/鉴权点，设备缓存纯 bundle 目录无需手传参数即可自动识别）。
 - **PHP**：同时支持 OOP 类/魔术方法与过程式顶层脚本（`<top-level>`），默认跳过 `vendor`。
+- **面向动态测试的业务攻击面测绘（`api_surface.json`，`v2.2.0`）**：自动从 Java（Retrofit/Spring/OkHttp）与 RN JS Bundle 中提取全部客户端→服务端 API 路径、敏感对象 ID、客户端签名/硬编码密钥与可篡改字段，按 **IDOR 越权 / 状态机迁移 / 接口签名鉴权 / 设备共享权限边界** 四类归档并输出动态测试提示，直接接力双账号/抓包/乱序并发验证。
 
 ## 快速开始
 
@@ -143,6 +144,7 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 - `learned_priors.json`（启用 `--mine-git-features` 时生成）：反事实 Git 修复特征挖掘结果与经验 LLR 先验表。
 - `fp_diagnosis.json`（启用 `--diagnose-fp` 或 `--feedback` 含 `fp` 标注时生成）：Top-40 精确率/误报风险健康体检与监督式误报根因归因报告。
 - `next_probes.json`：按期望信息增益（EIG）排序的 Top-20 主动动态探测目标清单（指导下一轮 Hook / Fuzz / 覆盖验证）。
+- `api_surface.json`（发现 HTTP API、RN `NativeModules` 或客户端签名点时生成）：按 **IDOR 越权 / 状态机 / 签名鉴权 / 设备共享 ACL** 四类归档的客户端→服务端业务攻击面清单，直接用于双账号/抓包/乱序动态验证。
 - `cybernetic_state.json`（或 `--state` 指定路径）：跨轮次持久化的卡尔曼节点信念状态 $(\hat{\theta}_i, \sigma_i^2)$。
 - `report.md`：包含分片博弈配额表、根因聚类表、反证与误报分析段、控制论主动探测表、Pairwise LTR 评估摘要、文件级风险表与 Top 节点可解释归因表（**同表并行展示 `Score(P)` 存在概率与运行时修正 $\Delta$、`Impact` 潜在危害及 `Risk` 期望风险**）的 Markdown 汇总报告。
 

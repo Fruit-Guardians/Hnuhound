@@ -15,7 +15,8 @@ C_SRC_EXTS: frozenset[str] = frozenset({".c"})
 CPP_SRC_EXTS: frozenset[str] = frozenset({".cc", ".cpp", ".cxx"})
 HEADER_EXTS: frozenset[str] = frozenset({".h", ".hpp", ".hh", ".hxx"})
 ALL_C_CPP_EXTS: frozenset[str] = C_SRC_EXTS | CPP_SRC_EXTS | HEADER_EXTS
-JS_TS_EXTS: frozenset[str] = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".ets"})
+JS_BUNDLE_EXTS: frozenset[str] = frozenset({".bundle", ".jsbundle"})
+JS_TS_EXTS: frozenset[str] = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".ets", ".bundle", ".jsbundle"})
 PHP_EXTS: frozenset[str] = frozenset({".php", ".phtml", ".inc"})
 
 ALWAYS_SKIP_DIRS: frozenset[str] = frozenset(
@@ -273,6 +274,11 @@ def _is_minified_js(filename: str) -> bool:
     return low.endswith((".min.js", ".min.mjs", ".min.cjs", ".bundle.js", ".d.ts"))
 
 
+def _is_rn_bundle_js_name(filename: str) -> bool:
+    low = filename.lower()
+    return low.endswith((".bundle", ".jsbundle", ".bundle.js"))
+
+
 @dataclass(slots=True)
 class MultiLangRepoIndex:
     """Categorized single-pass inventory of Java/Kotlin, C/C++, JS/TS, and PHP files."""
@@ -391,6 +397,7 @@ def index_sources(
     include_tests: bool = False,
     include_headers: bool = True,
     include_minified: bool = False,
+    include_bundles: bool = False,
     max_files: int | None = None,
     explicit_manifest: Path | None = None,
 ) -> MultiLangRepoIndex:
@@ -472,6 +479,8 @@ def index_sources(
     exc_prefixes = tuple(sorted(set(p for p in exc_set if p)))
 
     total = 0
+    has_unminified_js = False
+    deferred_bundle_js: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(resolved_root):
         cur_path = Path(dirpath)
         try:
@@ -521,10 +530,23 @@ def index_sources(
             elif want_cpp and include_headers and ext in HEADER_EXTS:
                 idx.header_files.append(fpath)
             elif want_js and ext in JS_TS_EXTS:
-                if not include_minified and _is_minified_js(fname):
-                    idx.skipped_minified_files += 1
-                    continue
-                idx.js_ts_files.append(fpath)
+                # Always keep `.bundle` / `.jsbundle` (React Native bundles); recover `*.bundle.js` if explicitly requested or directory is bundle-only
+                if ext in JS_BUNDLE_EXTS:
+                    idx.js_ts_files.append(fpath)
+                elif not include_minified and _is_minified_js(fname):
+                    if _is_rn_bundle_js_name(fname):
+                        if include_bundles:
+                            idx.js_ts_files.append(fpath)
+                        else:
+                            deferred_bundle_js.append(fpath)
+                            idx.skipped_minified_files += 1
+                            continue
+                    else:
+                        idx.skipped_minified_files += 1
+                        continue
+                else:
+                    has_unminified_js = True
+                    idx.js_ts_files.append(fpath)
             elif want_php and ext in PHP_EXTS:
                 idx.php_files.append(fpath)
             else:
@@ -533,5 +555,10 @@ def index_sources(
             total += 1
             if max_files is not None and total >= max_files:
                 return idx
+
+    # Auto-recover `*.bundle.js` when a target directory contains ONLY RN/Webpack bundles (no normal JS sources)
+    if want_js and not has_unminified_js and deferred_bundle_js:
+        idx.js_ts_files.extend(deferred_bundle_js)
+        idx.skipped_minified_files = max(0, idx.skipped_minified_files - len(deferred_bundle_js))
 
     return idx

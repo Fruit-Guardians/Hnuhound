@@ -16,7 +16,7 @@ from .cybernetics import load_belief_state, load_runtime_observations, save_beli
 from .data_pipeline import load_exclude_patterns
 from .fs_walk import index_sources
 from .java_parser import parse_java_file
-from .js_parser import parse_js_file
+from .js_parser import is_js_bundle_file, parse_js_file
 from .manifest_parser import ManifestInfo, parse_android_manifest
 from .models import SurfaceNode
 from .php_parser import parse_php_file
@@ -77,6 +77,7 @@ def run_preprocess(
     include_tests: bool = False,
     include_headers: bool = True,
     include_minified: bool = False,
+    include_bundles: bool = False,
     max_files: int | None = None,
     top_k: int = 200,
     compress_snippets: bool = True,
@@ -122,6 +123,7 @@ def run_preprocess(
             include_tests=include_tests,
             include_headers=include_headers,
             include_minified=include_minified,
+            include_bundles=include_bundles,
             max_files=max_files,
             explicit_manifest=manifest_path,
         )
@@ -141,6 +143,7 @@ def run_preprocess(
                 include_tests=include_tests,
                 include_headers=include_headers,
                 include_minified=include_minified,
+                include_bundles=include_bundles,
                 max_files=max_files,
                 explicit_manifest=manifest_path,
             )
@@ -342,9 +345,13 @@ def run_preprocess(
 
         js_local_list = [_rel_local(fp) for fp in idx.js_ts_files]
         js_global_list = [_rel_global(fp) for fp in idx.js_ts_files]
+        # Only send normal source JS/TS files to Rust tree-sitter; large/minified RN bundles use dedicated bundle analyzer
+        js_ast_candidates = [
+            rl for fp, rl in zip(idx.js_ts_files, js_local_list) if not is_js_bundle_file(fp)
+        ]
         js_ast_res = (
-            rust_ast_extract_files(idx.source_root, js_local_list, "js")
-            if idx.js_ts_files
+            rust_ast_extract_files(idx.source_root, js_ast_candidates, "js")
+            if js_ast_candidates
             else None
         )
         for fpath, r_local, r_global in zip(idx.js_ts_files, js_local_list, js_global_list):
@@ -460,12 +467,13 @@ def run_preprocess(
         "theory": {
             k: v
             for k, v in theory_meta.items()
-            if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples", "fp_diagnosis_full", "next_probes", "cybernetic_state"}
+            if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples", "fp_diagnosis_full", "api_surface_full", "next_probes", "cybernetic_state"}
         },
         "chains": theory_meta.get("call_chain_bundles", []),
         "clusters": theory_meta.get("root_cause_clusters", []),
         "paired_samples": theory_meta.get("paired_samples", []),
         "fp_diagnosis_full": theory_meta.get("fp_diagnosis_full", {}),
+        "api_surface": theory_meta.get("api_surface_full", {}),
         "next_probes": theory_meta.get("next_probes", []),
         "cybernetic_state": theory_meta.get("cybernetic_state", {}),
         "manifest": manifest.to_dict(),
@@ -549,6 +557,12 @@ def render_markdown_report(
             f"empty_bridges=`{((th.get('android_flows') or {}).get('indirect_js_bridges') or {}).get('empty_bridge_nodes', 0)}`) | "
             f"shared_prefs_keys=`{((th.get('android_flows') or {}).get('shared_preferences_flows') or {}).get('shared_keys_linked', 0)}` "
             f"(flows=`{((th.get('android_flows') or {}).get('shared_preferences_flows') or {}).get('flows_linked', 0)}`)"
+        ),
+        (
+            f"- **Business API & Dynamic-Testing Surface**: endpoints=`{(th.get('api_surface') or {}).get('total_endpoints', 0)}` "
+            f"(by_cat=`{(th.get('api_surface') or {}).get('by_category', {})}`) | "
+            f"rn_native_bridges=`{(th.get('api_surface') or {}).get('rn_native_bridges_count', 0)}` | "
+            f"signing_sites=`{(th.get('api_surface') or {}).get('signing_sites_count', 0)}`"
         ),
         (
             f"- **Mini-CEGAR & Security Metadata**: cegar_rounds=`{(th.get('mini_cegar') or {}).get('rounds_executed', 0)}` "
@@ -721,6 +735,55 @@ def render_markdown_report(
                     lines.append(f"| `{rec['root_cause']}` | {rec['affected_fps']} | {rec['action']} |")
         lines.append("")
 
+    api_surf = result.get("api_surface") or {}
+    if (
+        api_surf.get("total_endpoints", 0) > 0
+        or api_surf.get("rn_native_bridges_count", 0) > 0
+        or api_surf.get("signing_sites_count", 0) > 0
+    ):
+        lines.append("## Business API & Dynamic-Testing Surface (IDOR / State Machine / Signing / Device Sharing)")
+        lines.append(
+            "> Static reconnaissance map of client-to-server endpoints, RN `NativeModules` bridges, and signing points. "
+            "Server-side ACL / state-machine enforcement must be verified dynamically (dual-account / replay / race)."
+        )
+        lines.append(
+            f"- **Endpoints discovered**: `{api_surf.get('total_endpoints', 0)}` "
+            f"(categories: `{api_surf.get('by_category', {})}`) | "
+            f"**RN NativeModules**: `{api_surf.get('rn_native_bridges_count', 0)}` | "
+            f"**Signing/Auth points**: `{api_surf.get('signing_sites_count', 0)}`"
+        )
+        eps = api_surf.get("endpoints") or []
+        if eps:
+            lines.append("| Method | Endpoint | Categories | IDOR / Trust Params | Source |")
+            lines.append("| :---: | --- | --- | --- | --- |")
+            for ep in eps[:25]:
+                cats_s = ", ".join(ep.get("categories") or [])
+                p_list = (ep.get("idor_id_params") or []) + [
+                    f"!{tp}" for tp in (ep.get("client_trust_params") or [])
+                ]
+                p_s = ", ".join(p_list[:6]) or "-"
+                lines.append(
+                    f"| `{ep['http_method']}` | `{ep['endpoint']}` | `{cats_s}` | `{p_s}` | `{ep['file_path']}:{ep['line']}` |"
+                )
+        rnb = api_surf.get("rn_native_bridges") or []
+        if rnb:
+            lines.append("")
+            lines.append(
+                "- **RN NativeModules Bridges (sample)**: "
+                + ", ".join(f"`{b['bridge']}`" for b in rnb[:15])
+            )
+        ssites = api_surf.get("signing_and_auth_sites") or []
+        if ssites:
+            lines.append("")
+            lines.append("| Signing / Secret Site | Kind | Risk Flags | Location |")
+            lines.append("| --- | --- | --- | --- |")
+            for ss in ssites[:12]:
+                fl_s = ", ".join(ss.get("flags") or []) or "-"
+                lines.append(
+                    f"| `{ss['symbol']}` | `{ss['kind']}` | `{fl_s}` | `{ss['file_path']}:{ss['line']}` |"
+                )
+        lines.append("")
+
     probes = result.get("next_probes") or []
     if probes:
         lines.append("## Cybernetic Active Probes (Next Highest-EIG Dynamic Targets)")
@@ -870,6 +933,16 @@ def write_outputs(
             json.dumps(fpd_full, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+    api_surf = result.get("api_surface") or {}
+    if (
+        api_surf.get("total_endpoints", 0) > 0
+        or api_surf.get("rn_native_bridges_count", 0) > 0
+        or api_surf.get("signing_sites_count", 0) > 0
+    ):
+        (out_dir / "api_surface.json").write_text(
+            json.dumps(api_surf, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     (out_dir / "report.md").write_text(
         render_markdown_report(result, collapse_clusters=collapse_clusters),
         encoding="utf-8",
@@ -927,7 +1000,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--include-tests", action="store_true", help="Include test/mock directories")
     p.add_argument("--no-headers", action="store_true", help="Skip C/C++ header files (.h/.hpp)")
-    p.add_argument("--include-minified", action="store_true", help="Include minified/bundled JS files (*.min.js)")
+    p.add_argument("--include-minified", action="store_true", help="Include minified/bundled JS files (*.min.js, *.bundle.js)")
+    p.add_argument("--include-bundles", action="store_true", help="Include React Native / Webpack JS bundles (*.bundle.js, *.bundle, *.jsbundle) even alongside unminified JS")
     p.add_argument("--max-files", type=int, default=None, help="Optional cap on scanned files")
     p.add_argument("--top-k", type=int, default=200, help="Max ranked nodes to export (0 = all)")
     p.add_argument(
@@ -1089,6 +1163,7 @@ def main(argv: list[str] | None = None) -> int:
         include_tests=args.include_tests,
         include_headers=not args.no_headers,
         include_minified=args.include_minified,
+        include_bundles=args.include_bundles,
         max_files=args.max_files,
         top_k=eff_top_k,
         compress_snippets=not args.no_compress,
@@ -1129,6 +1204,9 @@ def main(argv: list[str] | None = None) -> int:
         f"K3={th['logic_k3_distribution']}) across {st['shards_count']} shards."
     )
     written_files = ["summary.json", "nodes.json", "chains.json", "clusters.json", "next_probes.json", "report.md"]
+    api_s = res.get("api_surface") or {}
+    if api_s.get("total_endpoints", 0) > 0 or api_s.get("rn_native_bridges_count", 0) > 0 or api_s.get("signing_sites_count", 0) > 0:
+        written_files.append("api_surface.json")
     if res.get("paired_samples"):
         written_files.append("paired_dataset.jsonl")
     if (th.get("git_counterfactual_mining") or {}).get("enabled"):

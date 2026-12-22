@@ -1822,7 +1822,9 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     onReceive|onHandleIntent|onBind|onTransact|readStrongBinder|readFileDescriptor|enforceInterface|
                     RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|doGet|doPost|doPut|doDelete|
                     checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|
-                    enforceCallingOrSelfPermission|hasPermission|isAdmin|checkRole|authorize|
+                    enforceCallingOrSelfPermission|checkUidPermission|hasPermission|isAdmin|checkRole|
+                    hasRole|authorize|isOwner|checkOwner|verifyOwner|checkAuth|verifyToken|checkSign|verifySign|
+                    PreAuthorize|RolesAllowed|Secured|
                     MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory
                 )\b|new\s+File\s*\(|\bquery\s*\(|\bRequest\.Builder\b|@Path\b
                 "

@@ -201,8 +201,10 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "access_control_gate",
         14.0,
         re.compile(
+            r"(?:@(?:PreAuthorize|Secured|RolesAllowed)\b|"
             r"\b(?:checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|"
-            r"enforceCallingOrSelfPermission|hasPermission|isAdmin|checkRole|authorize)\s*\("
+            r"enforceCallingOrSelfPermission|checkUidPermission|hasPermission|isAdmin|checkRole|"
+            r"hasRole|authorize|isOwner|checkOwner|verifyOwner|checkAuth|verifyToken|checkSign|verifySign)\s*\()"
         ),
     ),
     (
@@ -263,6 +265,25 @@ _OTHER_INTENT_INPUT_RE = re.compile(
     r"getStringExtra\s*\(|getParcelableExtra\s*\(|getBundleExtra\s*\(|"
     r"getByteArrayExtra\s*\(|getExtras\s*\(\s*\)|getQueryParameter\s*\(|"
     r"getQueryParameters\s*\(|Intent\.parseUri\s*\()"
+)
+_ANDROID_RUNTIME_PERM_RE = re.compile(
+    r"\b(?:Manifest\.permission\.(?:ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|ACCESS_BACKGROUND_LOCATION|"
+    r"READ_CALENDAR|WRITE_CALENDAR|CAMERA|RECORD_AUDIO|READ_CONTACTS|WRITE_CONTACTS|"
+    r"READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|READ_MEDIA_\w+|POST_NOTIFICATIONS|"
+    r"BLUETOOTH\w*|CALL_PHONE|READ_PHONE_STATE|BODY_SENSORS|SEND_SMS|READ_SMS)|"
+    r"checkSelfPermission\s*\(|requestPermissions\s*\(|shouldShowRequestPermissionRationale\s*\(|"
+    r"onRequestPermissionsResult\s*\(|onPermissionRequest\s*\(|PermissionRequest\b|"
+    r"CalendarContract\b|LocationManager\b|FusedLocationProvider\b)"
+)
+_ANDROID_RUNTIME_PERM_METHOD_RE = re.compile(
+    r"(?:onPermissionRequest|Calendar|Location|Camera|Audio|Contact|Storage|Bluetooth|Notification|Gps)",
+    re.IGNORECASE,
+)
+_TRUE_SECURITY_AUTHZ_RE = re.compile(
+    r"(?:@(?:PreAuthorize|Secured|RolesAllowed)\b|"
+    r"\b(?:checkCallingPermission|checkCallingOrSelfPermission|enforceCallingPermission|"
+    r"enforceCallingOrSelfPermission|checkUidPermission|getCallingUid|isAdmin|checkRole|"
+    r"hasRole|authorize|isOwner|checkOwner|verifyOwner|checkAuth|verifyToken|checkSign|verifySign)\s*\()"
 )
 
 
@@ -693,6 +714,7 @@ def parse_java_file(
         empty_js_bridge_method = False
         fastjson_typed_parse_ignored = False
         non_string_reflection_ignored = False
+        android_runtime_perm_ignored = False
         is_local_broadcast_only = bool(
             file_uses_local_broadcast
             and not file_has_external_broadcast_reg
@@ -718,6 +740,16 @@ def parse_java_file(
                         continue
                     if _is_non_string_or_const_class_forname_only(match_body):
                         non_string_reflection_ignored = True
+                        continue
+                if sig_name == "access_control_gate":
+                    if (
+                        (
+                            _ANDROID_RUNTIME_PERM_RE.search(match_body)
+                            or _ANDROID_RUNTIME_PERM_METHOD_RE.search(method_name)
+                        )
+                        and not _TRUE_SECURITY_AUTHZ_RE.search(match_body)
+                    ):
+                        android_runtime_perm_ignored = True
                         continue
                 if sig_name == "dynamic_ipc_receiver" and is_local_broadcast_only:
                     continue
@@ -815,6 +847,8 @@ def parse_java_file(
             node_ctx["fastjson_typed_parse_ignored"] = True
         if non_string_reflection_ignored:
             node_ctx["non_string_reflection_ignored"] = True
+        if android_runtime_perm_ignored:
+            node_ctx["android_runtime_permission_ignored"] = True
         if const_false_gate:
             node_ctx["const_false_feature_gate"] = const_false_gate
         if is_serializable_only_input:

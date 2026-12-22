@@ -282,6 +282,229 @@ _JS_REAL_FS_CALL_RE = re.compile(
 _JS_PATH_JOIN_CALL_RE = re.compile(r"\bpath\.join\s*\(([^)\n]{1,200})\)")
 _JS_STATIC_PATH_ARG_RE = re.compile(r"""^\s*(?:__dirname|__filename|['"][^'"$]+['"])\s*$""")
 
+# ---------------------------------------------------------------------------
+# React Native / Metro / Webpack Minified JS Bundle Dedicated Scanner (v2.2.0)
+# ---------------------------------------------------------------------------
+
+_RN_BUNDLE_MARKER_RE = re.compile(
+    r"(?:\b__d\s*\(\s*function\b|\b__r\s*\(\s*\d+\s*\)|\bNativeModules\b|"
+    r"\bTurboModuleRegistry\b|\bwebpackChunk\w*|\b__webpack_require__\b)"
+)
+_RN_NATIVE_MOD_CALL_RE = re.compile(
+    r"\b(?:NativeModules(?:\.[A-Za-z_$][\w$]*|\s*\[\s*['\"]([A-Za-z_$][\w$]*)['\"]\s*\])"
+    r"(?:\.([A-Za-z_$][\w$]*))?\s*\(|"
+    r"TurboModuleRegistry\.get(?:Enforcing)?\s*\(\s*['\"]([A-Za-z_$][\w$]*)['\"]\s*\)|"
+    r"ReactNativeWebView\.postMessage\s*\()"
+)
+_RN_API_URL_RE = re.compile(
+    r"""['"]((?:https?://[A-Za-z0-9._-]+)?/(?:api|v\d+|app|mishop|mihome|miot|aiguide|shop|user|order|pay|coupon|device|home|family|share|auth|account|rpc|graphql|gateway)[A-Za-z0-9_./:-]{2,120})['"]""",
+    re.IGNORECASE,
+)
+_RN_AUTH_SIGN_CTX_RE = re.compile(
+    r"\b(?:Authorization|X-Sign|X-Signature|signature|HmacSHA256|HmacSHA1|CryptoJS|"
+    r"appSecret|signKey|secretKey|nonce|timestamp|accessToken|serviceToken|cUserId|passToken)\b",
+    re.IGNORECASE,
+)
+_RN_BIZ_PARAM_CTX_RE = re.compile(
+    r"\b(?:userId|uid|orderId|deviceId|did|homeId|familyId|shareId|couponId|addressId|"
+    r"memberId|ownerId|guest|owner|revoke|share|refund|cancel|confirm|redeem|claim|"
+    r"payStatus|orderStatus|isAdmin|role|price|amount|discount)\b",
+    re.IGNORECASE,
+)
+_RN_DANGEROUS_SINK_RE = re.compile(
+    r"\b(?:eval\s*\(|new\s+Function\s*\(|dangerouslySetInnerHTML|innerHTML\s*=|"
+    r"document\.write\s*\(|loadUrl\s*\(|runJavaScript\s*\(|postMessage\s*\()"
+)
+
+
+def is_js_bundle_file(file_path: Path, text: str | None = None) -> bool:
+    """Detect React Native / Metro / Webpack minified JS bundles."""
+    low = file_path.name.lower()
+    if low.endswith((".bundle", ".jsbundle", ".bundle.js")):
+        return True
+    if text is None:
+        try:
+            if file_path.stat().st_size > 512_000:
+                return True
+        except OSError:
+            return False
+        return False
+    if len(text) > 512_000:
+        return True
+    lines = text.splitlines()
+    if lines and (len(text) / max(1, len(lines))) > 350.0 and _RN_BUNDLE_MARKER_RE.search(text[:65536]):
+        return True
+    return False
+
+
+def _extract_bundle_window(text: str, start: int, end: int, radius: int = 240) -> tuple[str, int, int]:
+    ws = max(0, start - radius)
+    we = min(len(text), end + radius)
+    chunk = text[ws:we].replace("\r\n", "\n").replace("\r", "\n")
+    # Pretty-break long single-line bundle chunks for readable snippets
+    if "\n" not in chunk and len(chunk) > 140:
+        chunk = re.sub(r"([;{}])", r"\1\n", chunk)
+    s_line = offset_to_line(text, ws)
+    e_line = offset_to_line(text, we)
+    return chunk.strip(), s_line, e_line
+
+
+def _parse_js_bundle_content(
+    text: str,
+    rel_path: str,
+    lang: str,
+    module_name: str,
+    default_class: str,
+) -> list[SurfaceNode]:
+    """Extract high-signal RN NativeModules bridges, API endpoints, auth/sign & sink nodes from a JS bundle."""
+    nodes: list[SurfaceNode] = []
+    seen_keys: set[str] = set()
+    max_nodes_per_bundle = 80
+
+    # 1. React Native NativeModules / TurboModule bridge calls
+    native_hits: dict[str, tuple[int, int, str]] = {}
+    for m in _RN_NATIVE_MOD_CALL_RE.finditer(text):
+        raw_call = m.group(0)
+        if "NativeModules" in raw_call:
+            mod_name = m.group(1) or ""
+            meth_name = m.group(2) or ""
+            if not mod_name:
+                dm = re.search(r"NativeModules\.([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?", raw_call)
+                if dm:
+                    mod_name = dm.group(1)
+                    meth_name = dm.group(2) or ""
+            key = f"NativeModules.{mod_name}.{meth_name}" if meth_name else f"NativeModules.{mod_name}"
+        elif "TurboModuleRegistry" in raw_call:
+            key = f"TurboModule.{m.group(3) or 'unknown'}"
+        else:
+            key = "ReactNativeWebView.postMessage"
+        if key not in native_hits:
+            native_hits[key] = (m.start(), m.end(), raw_call)
+        if len(native_hits) >= 30:
+            break
+
+    for key, (ms, me, _raw) in native_hits.items():
+        if key in seen_keys or len(nodes) >= max_nodes_per_bundle:
+            continue
+        seen_keys.add(key)
+        excerpt, s_line, e_line = _extract_bundle_window(text, ms, me)
+        signals = ["rn_native_bridge"]
+        base_score = 22.0
+        if _RN_AUTH_SIGN_CTX_RE.search(excerpt):
+            signals.append("api_auth_sign")
+            base_score += 14.0
+        if _RN_BIZ_PARAM_CTX_RE.search(excerpt):
+            signals.append("business_api_surface")
+            base_score += 10.0
+        node_id = hashlib.sha1(f"{lang}:{rel_path}:bundle:{key}".encode("utf-8")).hexdigest()[:12]
+        nodes.append(
+            SurfaceNode(
+                node_id=node_id,
+                language=lang,
+                file_path=rel_path,
+                module_name=module_name,
+                class_name=default_class,
+                method_name=key,
+                start_line=s_line,
+                end_line=e_line,
+                line_count=max(1, excerpt.count("\n") + 1),
+                signals=signals,
+                has_guard_check=bool(JS_GUARD_CHECK_RE.search(excerpt)),
+                priority_score=round(base_score + min(15.0, max(0, len(signals) - 1) * 5.0), 2),
+                context={"is_rn_bundle": True, "rn_native_bridge": key},
+                snippet=excerpt,
+            )
+        )
+
+    # 2. Business / New-Feature API Endpoints + Auth/Sign contexts inside the bundle
+    api_hits: dict[str, tuple[int, int]] = {}
+    for m in _RN_API_URL_RE.finditer(text):
+        ep = m.group(1)
+        # Skip pure static asset paths
+        if re.search(r"\.(?:png|jpg|jpeg|gif|svg|webp|woff2?|ttf|css|ico|mp4|mp3)$", ep, re.I):
+            continue
+        if ep not in api_hits:
+            api_hits[ep] = (m.start(), m.end())
+        if len(api_hits) >= 40:
+            break
+
+    for ep, (ms, me) in api_hits.items():
+        mkey = f"api:{ep}"
+        if mkey in seen_keys or len(nodes) >= max_nodes_per_bundle:
+            continue
+        seen_keys.add(mkey)
+        excerpt, s_line, e_line = _extract_bundle_window(text, ms, me)
+        signals = ["business_api_surface"]
+        base_score = 16.0
+        auth_hit = bool(_RN_AUTH_SIGN_CTX_RE.search(excerpt))
+        biz_params = sorted(set(_RN_BIZ_PARAM_CTX_RE.findall(excerpt)))[:8]
+        if auth_hit:
+            signals.append("api_auth_sign")
+            base_score += 14.0
+        if biz_params:
+            base_score += 6.0
+        node_id = hashlib.sha1(f"{lang}:{rel_path}:bundle:{mkey}".encode("utf-8")).hexdigest()[:12]
+        nodes.append(
+            SurfaceNode(
+                node_id=node_id,
+                language=lang,
+                file_path=rel_path,
+                module_name=module_name,
+                class_name=default_class,
+                method_name=f"bundle_api_{ep}",
+                start_line=s_line,
+                end_line=e_line,
+                line_count=max(1, excerpt.count("\n") + 1),
+                signals=signals,
+                has_guard_check=bool(JS_GUARD_CHECK_RE.search(excerpt)),
+                priority_score=round(base_score + min(15.0, max(0, len(signals) - 1) * 5.0), 2),
+                context={
+                    "is_rn_bundle": True,
+                    "route": ep,
+                    "bundle_api_endpoint": ep,
+                    "business_params": biz_params,
+                },
+                snippet=excerpt,
+            )
+        )
+
+    # 3. Direct JS security sinks (eval / innerHTML / postMessage / loadUrl) inside bundle
+    sink_count = 0
+    for m in _RN_DANGEROUS_SINK_RE.finditer(text):
+        if len(nodes) >= max_nodes_per_bundle or sink_count >= 12:
+            break
+        excerpt, s_line, e_line = _extract_bundle_window(text, m.start(), m.end(), radius=180)
+        sigs, bscore = _score_js_body(excerpt)
+        if not sigs:
+            continue
+        tok = re.sub(r"\W+", "_", m.group(0)).strip("_")
+        skey = f"sink_{tok}_L{s_line}_{m.start() // 500}"
+        if skey in seen_keys:
+            continue
+        seen_keys.add(skey)
+        sink_count += 1
+        node_id = hashlib.sha1(f"{lang}:{rel_path}:bundle:{skey}".encode("utf-8")).hexdigest()[:12]
+        nodes.append(
+            SurfaceNode(
+                node_id=node_id,
+                language=lang,
+                file_path=rel_path,
+                module_name=module_name,
+                class_name=default_class,
+                method_name=f"bundle_{tok}",
+                start_line=s_line,
+                end_line=e_line,
+                line_count=max(1, excerpt.count("\n") + 1),
+                signals=sigs,
+                has_guard_check=bool(JS_GUARD_CHECK_RE.search(excerpt)),
+                priority_score=round(bscore + min(15.0, max(0, len(sigs) - 1) * 5.0), 2),
+                context={"is_rn_bundle": True},
+                snippet=excerpt,
+            )
+        )
+
+    return nodes
+
 
 def _has_dynamic_path_join(body: str) -> bool:
     for m in _JS_PATH_JOIN_CALL_RE.finditer(body):
@@ -311,17 +534,22 @@ def parse_js_file(
     *,
     min_func_lines: int = 1,
     max_file_bytes: int = 512_000,
+    max_bundle_bytes: int = 25_000_000,
     rel_path: str | None = None,
     ast_methods: list[dict[str, Any]] | None = None,
 ) -> list[SurfaceNode]:
-    """Parse a single JS/TS/JSX/TSX/ETS file and emit function/route `SurfaceNode` items.
+    """Parse a single JS/TS/JSX/TSX/ETS or RN JS bundle file and emit `SurfaceNode` items.
 
     When `ast_methods` from the Rust `tree-sitter` engine is provided, exact AST spans
     for functions, methods, arrow functions, and Express/Koa routes are used directly.
+    Minified / large React Native Metro / Webpack bundles (up to 25 MB) are routed to
+    the dedicated bundle analyzer extracting NativeModules, API endpoints & auth/sign clues.
     """
     try:
         size = file_path.stat().st_size
-        if size == 0 or size > max_file_bytes:
+        is_bundle_hint = is_js_bundle_file(file_path)
+        cap = max_bundle_bytes if is_bundle_hint else max_file_bytes
+        if size == 0 or size > cap:
             return []
         text = file_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -337,8 +565,16 @@ def parse_js_file(
     module_name = str(Path(rel_path).parent).replace("\\", "/")
     if module_name == ".":
         module_name = ""
-    cls_m = JS_CLASS_RE.search(text)
+    cls_m = JS_CLASS_RE.search(text[:65536])
     default_class_name = cls_m.group(1) if cls_m else file_path.stem
+
+    if is_bundle_hint or is_js_bundle_file(file_path, text):
+        bundle_nodes = _parse_js_bundle_content(text, rel_path, lang, module_name, default_class_name)
+        if bundle_nodes:
+            return bundle_nodes
+        # Fall through to standard parser only for small non-minified files
+        if size > max_file_bytes:
+            return []
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
