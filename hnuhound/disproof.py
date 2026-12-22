@@ -422,6 +422,11 @@ def compute_infeasibility_disproofs(
             disproof_llrs.setdefault(n.node_id, {})["serializable_only_input"] = -1.25
             counts["serializable_only_input"] += 1
 
+        # 2e-ii. Non-exported benign UI/navigation extra read with no dangerous sink
+        if n.context.get("ui_navigation_extra_only") and not n.context.get("exported"):
+            disproof_llrs.setdefault(n.node_id, {})["ui_navigation_extra_only"] = -1.05
+            counts["ui_navigation_extra_only"] += 1
+
         cg = n.context.get("call_graph") or {}
         # 2f. Manifest-declared `exported="false"` component unreachable from any exported entry
         if (
@@ -520,6 +525,8 @@ def attach_evidence_balance(nodes: list[SurfaceNode]) -> dict[str, Any]:
             disproofs.append("empty_js_bridge_impl")
         if n.context.get("serializable_only_input") and not n.context.get("exported"):
             disproofs.append("serializable_only_input")
+        if n.context.get("ui_navigation_extra_only") and not n.context.get("exported"):
+            disproofs.append("ui_navigation_extra_only")
         if (
             n.context.get("manifest_explicitly_unexported")
             and not n.context.get("exported")

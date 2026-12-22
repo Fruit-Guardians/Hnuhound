@@ -1808,9 +1808,10 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     addJavascriptInterface|JavascriptInterface|
                     getCanonicalPath|ZipInputStream|ZipFile|ZipEntry|getNextEntry|FileProvider|
                     openFile|openAssetFile|openFileOutput|ParcelFileDescriptor|Paths\.get|Path\.of|Files\.|FileUtils\.|
-                    createTempFile|FileOutputStream|FileInputStream|
+                    createTempFile|FileOutputStream|FileInputStream|FileWriter|RandomAccessFile|
                     rawQuery|execSQL|executeQuery|createStatement|createNativeQuery|jdbcTemplate|
                     ObjectInputStream|readObject|Class\.forName|DexClassLoader|PathClassLoader|InMemoryDexClassLoader|
+                    Fragment\.instantiate|getFragmentFactory|
                     Runtime\.getRuntime|ProcessBuilder|SpelExpressionParser|parseExpression|Ognl|
                     ScriptEngineManager|InitialContext|lookup|JSON\.parseObject|Yaml|XMLDecoder|XStream|
                     enableDefaultTyping|activateDefaultTyping|

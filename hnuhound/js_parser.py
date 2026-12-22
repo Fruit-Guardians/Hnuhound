@@ -288,12 +288,15 @@ _JS_STATIC_PATH_ARG_RE = re.compile(r"""^\s*(?:__dirname|__filename|['"][^'"$]+[
 
 _RN_BUNDLE_MARKER_RE = re.compile(
     r"(?:\b__d\s*\(\s*function\b|\b__r\s*\(\s*\d+\s*\)|\bNativeModules\b|"
-    r"\bTurboModuleRegistry\b|\bwebpackChunk\w*|\b__webpack_require__\b)"
+    r"\bTurboModuleRegistry\b|\bwebpackChunk\w*|\b__webpack_require__\b|"
+    r"\bMiRN\w*|\bcallSmartHomeAPI\b|\bHost\.api\b)"
 )
 _RN_NATIVE_MOD_CALL_RE = re.compile(
     r"\b(?:NativeModules(?:\.[A-Za-z_$][\w$]*|\s*\[\s*['\"]([A-Za-z_$][\w$]*)['\"]\s*\])"
     r"(?:\.([A-Za-z_$][\w$]*))?\s*\(|"
     r"TurboModuleRegistry\.get(?:Enforcing)?\s*\(\s*['\"]([A-Za-z_$][\w$]*)['\"]\s*\)|"
+    r"(?:MiRNBridge|Host\.api|Host\.ui|Service)\.([A-Za-z_$][\w$]*)\s*\(|"
+    r"(?:callNative|invokeNative)\s*\(\s*['\"]([A-Za-z0-9_./:-]{2,64})['\"]|"
     r"ReactNativeWebView\.postMessage\s*\()"
 )
 _RN_API_URL_RE = re.compile(
@@ -376,6 +379,11 @@ def _parse_js_bundle_content(
             key = f"NativeModules.{mod_name}.{meth_name}" if meth_name else f"NativeModules.{mod_name}"
         elif "TurboModuleRegistry" in raw_call:
             key = f"TurboModule.{m.group(3) or 'unknown'}"
+        elif m.group(4):
+            prefix = raw_call.split("(", 1)[0].strip()
+            key = prefix
+        elif m.group(5):
+            key = f"callNative.{m.group(5)}"
         else:
             key = "ReactNativeWebView.postMessage"
         if key not in native_hits:

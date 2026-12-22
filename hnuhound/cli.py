@@ -589,6 +589,12 @@ def render_markdown_report(
             "> [!WARNING] 未检测到 `AndroidManifest.xml`：组件导出状态与不可达过滤未生效，Top-K 可能包含不可从外部触达的内部组件；建议传入 `--manifest <path>`（并可配合 `--reachable-only`）进行门禁过滤。",
         )
         lines.insert(-1, "")
+    elif st.get("module_manifests_discovered", 0) > 0 and st.get("manifest_scope") == "multi_module_in_root":
+        lines.insert(
+            -1,
+            f"> [!TIP] 已自动发现 `{st['module_manifests_discovered']}` 个模块/插件 Manifest，但未传入主 APK 宿主 Manifest；如需合并宿主导出入口与跨模块可达性，建议追加 `--manifest <host_AndroidManifest.xml>`。",
+        )
+        lines.insert(-1, "")
 
     fb = th.get("feedback_rerank") or {}
     if fb.get("enabled"):

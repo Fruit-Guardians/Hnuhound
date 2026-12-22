@@ -31,6 +31,7 @@ _FILE_API_OR_SIGN_HINT_RE = re.compile(
     r"(?:@(?:GET|POST|PUT|DELETE|PATCH|HTTP|RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping)\b|"
     r"\b(?:Request\.Builder|HttpURLConnection|openConnection|OkHttpClient|Retrofit|Volley|"
     r"addQueryParameter|addHeader|HmacSHA\d+|Mac\.getInstance|NativeModules|TurboModuleRegistry|"
+    r"MiRNBridge|callSmartHomeAPI|Host\.api|callNative|invokeNative|"
     r"fetch\s*\(|axios|XMLHttpRequest|APP_SECRET|SIGN_KEY|API_SECRET|HMAC_KEY)\b|"
     r"""['"](?:https?://[^'"]+)?/(?:api|v\d+|app|mishop|mihome|miot|aiguide|shop|order|pay|coupon|device|home|family|share|auth|rpc|graphql)/)""",
     re.IGNORECASE,
@@ -66,7 +67,9 @@ _JS_HTTP_METHOD_NEAR_RE = re.compile(
 _JS_OBJ_KEY_RE = re.compile(r"""(?:['"]|\b)([A-Za-z_][A-Za-z0-9_]{2,40})['"]?\s*:""")
 _RN_NATIVE_MOD_RE = re.compile(
     r"\b(?:NativeModules(?:\.([A-Za-z_$][\w$]*)|\[\s*['\"]([A-Za-z_$][\w$]*)['\"]\s*\])(?:\.([A-Za-z_$][\w$]*))?|"
-    r"TurboModuleRegistry\.get(?:Enforcing)?\s*\(\s*['\"]([A-Za-z_$][\w$]*)['\"]\s*\))"
+    r"TurboModuleRegistry\.get(?:Enforcing)?\s*\(\s*['\"]([A-Za-z_$][\w$]*)['\"]\s*\)|"
+    r"(MiRNBridge|Host\.api|Host\.ui|Service)\.([A-Za-z_$][\w$]*)\s*\(|"
+    r"(callNative|invokeNative)\s*\(\s*['\"]([A-Za-z0-9_./:-]{2,64})['\"])"
 )
 
 # 3. Client-side signing, auth headers & hardcoded secret clues
@@ -340,11 +343,26 @@ def extract_api_surface(
             stem = Path(rel).stem
             src_kind = "rn_js_bundle" if (is_bundle or is_js_bundle_file(fp, text)) else "js_ts"
 
-            # 1. RN NativeModules / TurboModuleRegistry inventory
-            if "NativeModules" in text or "TurboModuleRegistry" in text:
+            # 1. RN / MiRN NativeModules / TurboModuleRegistry / Host.api inventory
+            if (
+                "NativeModules" in text
+                or "TurboModuleRegistry" in text
+                or "MiRNBridge" in text
+                or "Host.api" in text
+                or "callSmartHomeAPI" in text
+                or "callNative" in text
+                or "invokeNative" in text
+            ):
                 for nm in _RN_NATIVE_MOD_RE.finditer(text):
-                    mod = nm.group(1) or nm.group(2) or nm.group(4) or ""
-                    meth = nm.group(3) or ""
+                    if nm.group(5):
+                        mod = nm.group(5)
+                        meth = nm.group(6) or ""
+                    elif nm.group(7):
+                        mod = nm.group(7)
+                        meth = nm.group(8) or ""
+                    else:
+                        mod = nm.group(1) or nm.group(2) or nm.group(4) or ""
+                        meth = nm.group(3) or ""
                     if not mod:
                         continue
                     key = f"{mod}.{meth}" if meth else mod

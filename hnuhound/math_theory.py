@@ -571,7 +571,8 @@ _SINK_CALL_RE = re.compile(
     r"\b(?:loadUrl|loadDataWithBaseURL|evaluateJavascript|exec|execSync|spawn|spawnSync|"
     r"system|shell_exec|passthru|popen|proc_open|dlopen|eval|assert|unserialize|rawQuery|execSQL|"
     r"executeQuery|createNativeQuery|readObject|parseExpression|lookup|openConnection|"
-    r"startActivity|startActivityForResult|startService|setResult|FileOutputStream|"
+    r"forName|instantiate|startActivity|startActivityForResult|startService|setResult|"
+    r"FileOutputStream|FileWriter|RandomAccessFile|"
     r"mysqli?_query|query|include|include_once|require|require_once|readFile|readFileSync|"
     r"file_get_contents|file_put_contents|openFile|memcpy|memmove|strcpy|strncpy|sprintf|vsprintf|"
     r"malloc|calloc|realloc|ioctl|mmap|inflate|write|fwrite|fread|open|fopen|unlink|"
@@ -951,6 +952,68 @@ class LogicVerdict:
         }
 
 
+_JAVA_FILE_WRITE_SINK_RE = re.compile(
+    r"\b(?:new\s+FileOutputStream\s*\(|new\s+FileWriter\s*\(|new\s+RandomAccessFile\s*\(|"
+    r"Files\.write\s*\(|FileUtils\.write(?:StringToFile|ByteArrayToFile)\s*\(|openFileOutput\s*\()"
+)
+_JAVA_FILE_WRITE_GUARD_RE = re.compile(
+    r"(?:\bgetCanonicalPath\s*\(|\bnormalize\s*\(\s*\)|\.contains\s*\(\s*\"\.\.\"\s*\)|"
+    r"\.replace\s*\(\s*\"\.\.\"\s*,|\bFilenameUtils\.getName\s*\(|"
+    r"\bDIRECTORY_DCIM\b|\bDIRECTORY_PICTURES\b|\bMediaStore\.Images\b|\bcreateTempFile\s*\()"
+)
+_JAVA_HEADER_STR_PARAM_RE = re.compile(r"\bString\s+([A-Za-z_$][\w$]*)\b")
+_JAVA_FILE_CONSTRUCT_RE = re.compile(
+    r"(?:\bFile\s+([A-Za-z_$][\w$]*)\s*=\s*)?new\s+File\s*\(([^;\n]{1,180})\)"
+)
+
+
+def _has_arbitrary_file_write_flow(code: str) -> bool:
+    """Data-flow verified Java arbitrary file write (e.g. `Storage.saveFile(String fileName, byte[] data)`).
+
+    Fires when a dynamic `String` parameter (or untrusted Intent/bridge string) flows directly into
+    `new File(...)` / `FileOutputStream` / `FileWriter` / `Files.write` / `openFileOutput` without
+    canonical-path confinement or `..` traversal filtering, excluding ZipSlip & fixed DCIM saves.
+    """
+    if not _JAVA_FILE_WRITE_SINK_RE.search(code):
+        return False
+    if _JAVA_FILE_WRITE_GUARD_RE.search(code):
+        return False
+    if _ZIP_SLIP_ENTRY_RE.search(code):
+        return False  # Handled by zip_slip_unvalidated_entry
+
+    header = code[: code.find("{")] if "{" in code else code[:240]
+    tainted: set[str] = set(_JAVA_HEADER_STR_PARAM_RE.findall(header))
+    for m in re.finditer(
+        r"\b(?:String\s+)?([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*(?:getStringExtra|getQueryParameter|getDataString|optString|getString)\s*\(",
+        code,
+    ):
+        tainted.add(m.group(1))
+    if not tainted:
+        return False
+
+    file_vars: set[str] = set()
+    for fm in _JAVA_FILE_CONSTRUCT_RE.finditer(code):
+        fvar = fm.group(1) or ""
+        fargs = fm.group(2)
+        if any(re.search(rf"\b{re.escape(tv)}\b", fargs) for tv in tainted):
+            if not re.search(r"new\s+File\s*\(\s*[^;\n]*\)\s*\.getName\s*\(", code):
+                if fvar:
+                    file_vars.add(fvar)
+                else:
+                    return True
+
+    all_tainted_targets = tainted | file_vars
+    for sm in re.finditer(
+        r"\b(?:new\s+FileOutputStream|new\s+FileWriter|new\s+RandomAccessFile|Files\.write|"
+        r"FileUtils\.write(?:StringToFile|ByteArrayToFile)|openFileOutput)\s*\(([^;\n]{1,180})\)",
+        code,
+    ):
+        sargs = sm.group(1)
+        if any(re.search(rf"\b{re.escape(tv)}\b", sargs) for tv in all_tainted_targets):
+            return True
+    return False
+
+
 def evaluate_hoare_k3_logic(
     code: str,
     signals: list[str],
@@ -991,6 +1054,10 @@ def evaluate_hoare_k3_logic(
     # Java/Android ZipSlip: data-flow verified ZipEntry.getName() -> File/FileOutputStream without canonical guard
     if _has_zip_slip_entry_name_flow(code):
         explicit_violations.append("zip_slip_unvalidated_entry")
+
+    # Java/Android Arbitrary File Write: dynamic String path/filename -> File/FileOutputStream without canonical guard
+    if _has_arbitrary_file_write_flow(code):
+        explicit_violations.append("java_arbitrary_file_write")
 
     # Android Intent Redirection + FLAG_GRANT_READ/WRITE_URI_PERMISSION without caller verification
     if _GRANT_URI_FLAG_RE.search(code) and _INTENT_REDIRECT_SRC_RE.search(code) and not _CALLER_VERIFY_RE.search(code):

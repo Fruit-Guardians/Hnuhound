@@ -105,8 +105,10 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"openFile\s*\(|openAssetFile\s*\(|openFileOutput\s*\(|"
             r"FileProvider|ParcelFileDescriptor\.open\s*\(|"
             r"Paths\.get\s*\(|Path\.of\s*\(|Files\.(?:readAllBytes|write|copy|newInputStream|newOutputStream)\s*\(|"
-            r"FileUtils\.(?:readFileToString|writeStringToFile|copyFile)\s*\(|"
-            r"new\s+File\s*\([^;\n]{1,120}\+)"
+            r"FileUtils\.(?:readFileToString|writeStringToFile|writeByteArrayToFile|copyFile)\s*\(|"
+            r"new\s+FileOutputStream\s*\(|new\s+FileWriter\s*\(|new\s+RandomAccessFile\s*\(|"
+            r"new\s+File\s*\([^;\n]{1,120}\+|"
+            r"new\s+File\s*\([^;\n,]{1,80},\s*(?![\"'])[A-Za-z_$][\w$.]*\s*\))"
         ),
     ),
     (
@@ -128,6 +130,7 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"ProcessBuilder\s*\(|SpelExpressionParser|parseExpression\s*\(|"
             r"Ognl\.getValue\s*\(|ScriptEngineManager|InitialContext|(?:\w+Context|ctx)\.lookup\s*\(|"
             r"JSON\.parseObject\s*\(|new\s+Yaml\s*\(|XMLDecoder|XStream|"
+            r"Fragment\.instantiate\s*\(|getFragmentFactory\s*\(\s*\)\s*\.instantiate\s*\(|"
             r"enableDefaultTyping\s*\(|activateDefaultTyping\s*\()"
         ),
     ),
@@ -266,6 +269,67 @@ _OTHER_INTENT_INPUT_RE = re.compile(
     r"getByteArrayExtra\s*\(|getExtras\s*\(\s*\)|getQueryParameter\s*\(|"
     r"getQueryParameters\s*\(|Intent\.parseUri\s*\()"
 )
+_FIXED_MEDIA_DCIM_RE = re.compile(
+    r"\b(?:DIRECTORY_DCIM|DIRECTORY_PICTURES|DIRECTORY_MOVIES|DIRECTORY_SCREENSHOTS|"
+    r"MediaStore\.Images|MediaStore\.Video|MediaScannerConnection|ACTION_MEDIA_SCANNER_SCAN_FILE|"
+    r"Bitmap\.CompressFormat|\.compress\s*\(\s*Bitmap\.CompressFormat)\b"
+)
+_GENERATED_FILENAME_RE = re.compile(
+    r"\b(?:System\.currentTimeMillis\s*\(|UUID\.randomUUID\s*\(|SimpleDateFormat|createTempFile\s*\()"
+)
+_ZIP_OR_PROVIDER_FILE_RE = re.compile(
+    r"\b(?:ZipInputStream|ZipFile|ZipEntry|getNextEntry|FileProvider|openFile\s*\(|openAssetFile\s*\()"
+)
+_JAVA_STRING_PATH_PARAM_RE = re.compile(
+    r"\bString\s+([A-Za-z_]\w*(?:path|file|name|dir|uri|key|dest|target|out)\w*)\b",
+    re.IGNORECASE,
+)
+_UI_EXTRA_KEY_CALL_RE = re.compile(
+    r"""\bget(?:String|Int|Boolean|Long)Extra\s*\(\s*"([^"\r\n]{1,64})" """.strip()
+)
+_UI_BENIGN_EXTRA_KEY_RE = re.compile(
+    r"^(?:title|sub_?title|from|source|src_?page|tab|tab_?index|index|position|pos|"
+    r"page|page_?name|name|type|flag|tag|refer|referer|spm|track|channel|scene|"
+    r"show_\w+|is_\w+|has_\w+|need_\w+|enable_\w+|from_\w+)$",
+    re.IGNORECASE,
+)
+_UI_WIDGET_OR_EXPLICIT_INTENT_RE = re.compile(
+    r"\b(?:setText\s*\(|setTitle\s*\(|setVisibility\s*\(|new\s+Intent\s*\([^;\n]{1,80}\.class\s*\))"
+)
+
+
+def _is_fixed_media_dcim_save(match_body: str) -> bool:
+    """Return True iff `path_file_zip` is only a fixed DCIM/MediaStore image/video save."""
+    if _ZIP_OR_PROVIDER_FILE_RE.search(match_body):
+        return False
+    if not _FIXED_MEDIA_DCIM_RE.search(match_body):
+        return False
+    # If a dynamic String path/filename parameter flows into File/FileOutputStream, do NOT suppress!
+    header = match_body[: match_body.find("{")] if "{" in match_body else match_body[:240]
+    for pm in _JAVA_STRING_PATH_PARAM_RE.finditer(header):
+        pname = pm.group(1)
+        if re.search(rf"\bnew\s+File(?:OutputStream|Writer)?\s*\([^;\n]*\b{re.escape(pname)}\b", match_body):
+            return False
+    return bool(
+        _GENERATED_FILENAME_RE.search(match_body)
+        or re.search(r"""\.(?:jpg|jpeg|png|webp|mp4|gif)["']""", match_body, re.IGNORECASE)
+    )
+
+
+def _is_ui_navigation_extra_only(signals: list[str], match_body: str) -> bool:
+    """Return True iff a method only reads benign UI/navigation extras with no dangerous sink."""
+    if signals != ["intent_deeplink_input"]:
+        return False
+    if re.search(r"\b(?:getData\s*\(|getDataString\s*\(|getQueryParameter\s*\(|Intent\.parseUri\s*\(|getParcelableExtra\s*\()", match_body):
+        return False
+    keys = _UI_EXTRA_KEY_CALL_RE.findall(match_body)
+    if keys and all(_UI_BENIGN_EXTRA_KEY_RE.match(k) for k in keys):
+        return True
+    if _UI_WIDGET_OR_EXPLICIT_INTENT_RE.search(match_body) and not re.search(
+        r"\b(?:url|link|path|file|cmd|sql|host|redirect|script|html)\b", match_body, re.IGNORECASE
+    ):
+        return True
+    return False
 _ANDROID_RUNTIME_PERM_RE = re.compile(
     r"\b(?:Manifest\.permission\.(?:ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|ACCESS_BACKGROUND_LOCATION|"
     r"READ_CALENDAR|WRITE_CALENDAR|CAMERA|RECORD_AUDIO|READ_CONTACTS|WRITE_CONTACTS|"
@@ -715,6 +779,7 @@ def parse_java_file(
         fastjson_typed_parse_ignored = False
         non_string_reflection_ignored = False
         android_runtime_perm_ignored = False
+        fixed_media_dcim_ignored = False
         is_local_broadcast_only = bool(
             file_uses_local_broadcast
             and not file_has_external_broadcast_reg
@@ -733,6 +798,10 @@ def parse_java_file(
                         and is_empty_or_noop_java_method(match_body)
                     ):
                         empty_js_bridge_method = True
+                        continue
+                if sig_name == "path_file_zip":
+                    if _is_fixed_media_dcim_save(match_body):
+                        fixed_media_dcim_ignored = True
                         continue
                 if sig_name == "deserialization_reflect":
                     if _is_safe_typed_fastjson_only(match_body):
@@ -765,6 +834,7 @@ def parse_java_file(
             and not _OTHER_INTENT_INPUT_RE.search(match_body)
             and "deserialization_reflect" not in signals
         )
+        is_ui_nav_extra_only = _is_ui_navigation_extra_only(signals, match_body)
 
         valid_lifecycles = (
             _LIFECYCLE_BY_COMPONENT_TYPE.get(comp.component_type, _ALL_COMPONENT_LIFECYCLES)
@@ -849,6 +919,10 @@ def parse_java_file(
             node_ctx["non_string_reflection_ignored"] = True
         if android_runtime_perm_ignored:
             node_ctx["android_runtime_permission_ignored"] = True
+        if fixed_media_dcim_ignored:
+            node_ctx["fixed_media_dcim_ignored"] = True
+        if is_ui_nav_extra_only:
+            node_ctx["ui_navigation_extra_only"] = True
         if const_false_gate:
             node_ctx["const_false_feature_gate"] = const_false_gate
         if is_serializable_only_input:
