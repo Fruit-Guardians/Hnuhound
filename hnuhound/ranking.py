@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .android_flows import (
+    analyze_cross_component_intent_and_webview_flows,
     analyze_indirect_js_bridges,
     analyze_shared_preferences_flows,
 )
@@ -741,7 +742,23 @@ def rank_and_enrich_nodes(
         if nid in llr_by_node:
             llr_by_node[nid]["shared_prefs_taint_flow"] = round(pllr, 4)
 
-    extra_flow_edges = [*field_taint_edges, *bridge_edges, *prefs_edges]
+    # v2.6.0 Cross-component Intent / DeepLink router -> target WebView & @JavascriptInterface sink flows
+    intent_edges, intent_llrs, intent_flow_meta = analyze_cross_component_intent_and_webview_flows(
+        source_root, rel_files, nodes, entry_node_ids, eff_non_exported, symbol_table
+    )
+    node_by_id_tmp = {n.node_id: n for n in nodes}
+    for nid, illr in intent_llrs.items():
+        if nid in llr_by_node:
+            llr_by_node[nid]["cross_component_intent_flow"] = round(illr, 4)
+            _nd = node_by_id_tmp.get(nid)
+            if _nd is not None and _nd.logic_verdict.get("status") == "VIOLATED":
+                llr_by_node[nid]["hoare_k3"] = 1.65
+
+    for n in nodes:
+        if n.context.get("minified_third_party_sdk") and not n.context.get("reachable_via_unvalidated_intent_router"):
+            llr_by_node[n.node_id]["minified_third_party_sdk"] = -1.35
+
+    extra_flow_edges = [*field_taint_edges, *bridge_edges, *prefs_edges, *intent_edges]
 
     # Type- & topology-disambiguated bidirectional call graph + 4-hop full-repo glue reachability
     glue_dist = build_glue_symbol_reachability(
@@ -1214,6 +1231,7 @@ def rank_and_enrich_nodes(
         "android_flows": {
             "indirect_js_bridges": indirect_bridge_meta,
             "shared_preferences_flows": shared_prefs_meta,
+            "cross_component_intent_flows": intent_flow_meta,
             "reachable_only_filter": reachable_filter_meta,
         },
         "api_surface": api_surface_summary,

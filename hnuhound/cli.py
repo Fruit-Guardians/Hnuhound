@@ -17,6 +17,7 @@ from .cybernetics import load_belief_state, load_runtime_observations, save_beli
 from .data_pipeline import load_exclude_patterns
 from .fs_walk import index_sources
 from .java_parser import parse_java_file
+from .smali_parser import parse_smali_batch
 from .js_parser import is_js_bundle_file, parse_js_file
 from .manifest_parser import ManifestInfo, parse_android_manifest
 from .models import SurfaceNode
@@ -157,6 +158,7 @@ def run_preprocess(
     indexed_file_entries: list[tuple[Path, str]] = []
     total_java = 0
     total_kt = 0
+    total_smali = 0
     total_c = 0
     total_cpp = 0
     total_h = 0
@@ -188,6 +190,7 @@ def run_preprocess(
     for root_idx, idx in enumerate(indices):
         total_java += len(idx.java_files)
         total_kt += len(idx.kotlin_files)
+        total_smali += len(idx.smali_files)
         total_c += len(idx.c_files)
         total_cpp += len(idx.cpp_files)
         total_h += len(idx.header_files)
@@ -308,6 +311,21 @@ def run_preprocess(
                 ast_methods=ast_m,
             )
             all_nodes.extend(parsed)
+
+        if idx.smali_files:
+            smali_local_list = [_rel_local(fp) for fp in idx.smali_files]
+            smali_global_list = [_rel_global(fp) for fp in idx.smali_files]
+            for fp, r_global in zip(idx.smali_files, smali_global_list):
+                rel_files.append(r_global)
+                indexed_file_entries.append((fp, r_global))
+            all_nodes.extend(
+                parse_smali_batch(
+                    idx.source_root,
+                    smali_local_list,
+                    smali_global_list,
+                    manifest=root_manifest,
+                )
+            )
 
         cpp_local_list = [_rel_local(fp) for fp in idx.all_c_cpp_files]
         cpp_global_list = [_rel_global(fp) for fp in idx.all_c_cpp_files]
@@ -457,6 +475,7 @@ def run_preprocess(
             "module_manifests_discovered": all_module_manifests_count,
             "java_files_scanned": total_java,
             "kotlin_files_found": total_kt,
+        "smali_files_scanned": total_smali,
             "c_files_scanned": total_c,
             "cpp_files_scanned": total_cpp,
             "header_files_scanned": total_h,

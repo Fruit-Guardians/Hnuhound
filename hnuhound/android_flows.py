@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import SurfaceNode
+from .rust_bridge import rust_analyze_android_flows
 from .symbol_table import RepoSymbolTable, _parse_params, _split_args, _strip_comments_preserve_lines
 
 # ---------------------------------------------------------------------------
@@ -71,7 +72,7 @@ _JAVA_METHOD_HDR_RE = re.compile(
     r"([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,400})\)[^{;]{0,80}\{",
     re.MULTILINE,
 )
-_NEW_OBJ_EXPR_RE = re.compile(r"\bnew\s+(?:[\w.]+\.)?([A-Za-z_$][\w$]*)\s*(?:<[^>]{0,60}>)?\s*\(")
+_NEW_OBJ_EXPR_RE = re.compile(r"(?:\bnew\s+|^(?:[\w.]+\.)?)([A-Z][A-Za-z0-9_$]*)\s*(?:<[^>]{0,60}>)?\s*\(")
 _IDENT_EXPR_RE = re.compile(r"^(?:this\s*\.\s*)?([A-Za-z_$][\w$]*)$")
 _DUMMY_BRIDGE_NAMES: frozenset[str] = frozenset({"Object", "java.lang.Object", "null"})
 
@@ -160,6 +161,20 @@ def _read_java_file_cached(
         return fp.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return None
+
+
+
+def _get_or_run_rust_android_flows(
+    source_root: Path,
+    java_rels: list[str],
+    symbol_table: RepoSymbolTable,
+) -> dict[str, Any] | None:
+    if symbol_table._rust_android_flows_cache is not None:
+        return symbol_table._rust_android_flows_cache
+    res = rust_analyze_android_flows(source_root, java_rels)
+    if res is not None:
+        symbol_table._rust_android_flows_cache = res
+    return res
 
 
 def analyze_indirect_js_bridges(
@@ -566,16 +581,66 @@ def analyze_shared_preferences_flows(
     writers_by_key: dict[str, list[dict[str, Any]]] = {}
     readers_by_key: dict[str, list[dict[str, Any]]] = {}
 
-    # Global map of static final String CONST = "key" across touched files
-    const_str_map: dict[str, str] = {}
-    candidate_files: list[tuple[str, str]] = []
-    for rel in java_rels:
-        text = _read_java_file_cached(root, rel, ftexts)
-        if not text or not _PREFS_FILE_HINT_RE.search(text):
-            continue
-        candidate_files.append((rel, text))
-        for cm in _PREFS_CONST_STR_RE.finditer(text):
-            const_str_map[cm.group(1)] = cm.group(2)
+    rust_scan = _get_or_run_rust_android_flows(root, java_rels, symbol_table)
+    if rust_scan is not None:
+        const_str_map = dict(rust_scan.get("const_strings") or {})
+        for w in rust_scan.get("prefs_writes") or ():
+            rel = str(w["rel_path"])
+            key = str(w["raw_key"]) or const_str_map.get(str(w["const_ref"]), "")
+            if not key or len(key) < 4 or key.lower() in _PREFS_NOISE_KEYS:
+                continue
+            line_no = int(w["line"])
+            file_nodes = nodes_by_file.get(rel, [])
+            enode = next((fn for fn in file_nodes if fn.start_line <= line_no <= fn.end_line), None)
+            w_cls = enode.class_name.split("$", 1)[0] if enode and enode.class_name else (file_nodes[0].class_name.split("$", 1)[0] if file_nodes else Path(rel).stem)
+            w_sym = enode.symbol if enode else f"{w_cls}.<L{line_no}>"
+            w_exported = bool(enode and (enode.node_id in entry_node_ids or enode.context.get("exported")))
+            rhs_dyn = bool(w["rhs_dynamic"])
+            rhs_tainted = bool(rhs_dyn and (w_exported or w["untrusted_window"]))
+            writers_by_key.setdefault(key, []).append(
+                {
+                    "class": w_cls,
+                    "symbol": w_sym,
+                    "file": rel,
+                    "line": line_no,
+                    "node": enode,
+                    "rhs_dynamic": rhs_dyn,
+                    "writer_tainted": rhs_tainted,
+                    "writer_exported": w_exported,
+                }
+            )
+        for r in rust_scan.get("prefs_reads") or ():
+            rel = str(r["rel_path"])
+            key = str(r["raw_key"]) or const_str_map.get(str(r["const_ref"]), "")
+            if not key or len(key) < 4 or key.lower() in _PREFS_NOISE_KEYS:
+                continue
+            line_no = int(r["line"])
+            file_nodes = nodes_by_file.get(rel, [])
+            enode = next((fn for fn in file_nodes if fn.start_line <= line_no <= fn.end_line), None)
+            if enode is None:
+                continue
+            r_cls = enode.class_name.split("$", 1)[0] if enode.class_name else Path(rel).stem
+            readers_by_key.setdefault(key, []).append(
+                {
+                    "class": r_cls,
+                    "symbol": enode.symbol,
+                    "file": rel,
+                    "line": line_no,
+                    "node": enode,
+                }
+            )
+        candidate_files = []
+    else:
+        # Global map of static final String CONST = "key" across touched files (pure-Python fallback)
+        const_str_map = {}
+        candidate_files = []
+        for rel in java_rels:
+            text = _read_java_file_cached(root, rel, ftexts)
+            if not text or not _PREFS_FILE_HINT_RE.search(text):
+                continue
+            candidate_files.append((rel, text))
+            for cm in _PREFS_CONST_STR_RE.finditer(text):
+                const_str_map[cm.group(1)] = cm.group(2)
 
     for rel, text in candidate_files:
         clean = _strip_comments_preserve_lines(text)
@@ -714,5 +779,388 @@ def analyze_shared_preferences_flows(
         "sample_keys": sorted(linked_keys)[:10],
         "flows_linked": flows_linked,
         "state_edges_added": len(extra_edges),
+    }
+    return extra_edges, llr_adj, meta
+
+
+# ---------------------------------------------------------------------------
+# 3. Cross-Component Intent / DeepLink Router -> Target WebView & JSBridge Flow Analyzer (v2.6.0)
+# ---------------------------------------------------------------------------
+
+_PY_EXPLICIT_INTENT_RE = re.compile(
+    r"""(?:\b(?:new\s+)?Intent\s*\([^;\n]{0,80}?,\s*(?:[\w.]+\.)?([A-Z][A-Za-z0-9_$]*)\s*(?:::class\.java|\.class)\b|\bsetClassName\s*\([^;\n,]{1,80},\s*"(?:[\w.]+\.)?([A-Z][A-Za-z0-9_$]*)"\s*\))"""
+)
+_PY_FACTORY_INTENT_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9_$]*)\s*\.\s*(?:newInstance|newIntent|createIntent|buildIntent)\s*\(([^;]{1,240})\)"
+)
+_PY_PUT_EXTRA_RE = re.compile(
+    r"""\b(?:putExtra|putString|putParcelable)\s*\(\s*(?:"([A-Za-z0-9_.:/-]{2,80})"|(?:[A-Za-z0-9_$]+\.)?([A-Za-z_$][A-Za-z0-9_$]{2,64}))\s*,\s*([^)\n;]{1,120})\)"""
+)
+_PY_STRONG_HOST_GUARD_RE = re.compile(
+    r"""\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|validateHost)\s*\(|\b(?:host|authority)\s*(?:==|!=)\s*"[A-Za-z0-9.-]+"|\b"[A-Za-z0-9.-]+"\s*\.equals(?:IgnoreCase)?\s*\([^;\n]{0,60}\b(?:getHost|getAuthority|host|authority)\b|\.endsWith\s*\(\s*"\.[A-Za-z0-9.-]+"|\.endsWith\s*\(\s*"\.\$\{"""
+)
+_PY_WEAK_HOST_GUARD_RE = re.compile(
+    r"""\b(?:host|authority|domain|domainSpec)\b[^\n;]{0,60}?\.(?:endsWith|contains)\s*\(\s*(?:"[^".][^"]*"|[A-Za-z_][\w.]*)\s*\)"""
+)
+
+
+def _python_collect_intent_and_bridge_flows(
+    root: Path,
+    java_rels: list[str],
+    ftexts: dict[str, str],
+) -> dict[str, Any]:
+    """Pure-Python fallback for `hnuhound_analyze_android_flows_json` Intent & JSBridge fields."""
+    consts: dict[str, str] = {}
+    launches: list[dict[str, Any]] = []
+    bridge_methods: list[dict[str, Any]] = []
+    for rel in java_rels:
+        text = _read_java_file_cached(root, rel, ftexts)
+        if not text:
+            continue
+        clean = _strip_comments_preserve_lines(text)
+        for cm in re.finditer(
+            r'''(?:\b(?:static\s+)?(?:final\s+)?String|\b(?:const\s+)?val)\s+([A-Za-z_$][\w$]*)\s*=\s*"([A-Za-z0-9_.:/-]{2,96})"''',
+            clean,
+        ):
+            consts.setdefault(cm.group(1), cm.group(2))
+        if "JavascriptInterface" in clean:
+            for jm in re.finditer(
+                r"@(?:[\w.]+\.)?JavascriptInterface\b[\s\S]{0,220}?(?:\bfun\s+|\b[\w$.<>\[\]]+\s+)([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,320})\)[^{;]{0,80}\{",
+                clean,
+            ):
+                ob = jm.end() - 1
+                cb = _find_brace_end(clean, ob, max_scan=16_000)
+                if cb == -1:
+                    continue
+                mbody = clean[jm.start() : cb + 1]
+                empty = is_empty_or_noop_java_method(mbody)
+                eval_js = not empty and bool(
+                    re.search(r'\bevaluateJavascript\s*\(|\bloadUrl\s*\(\s*"javascript:|onGetExternalAuth\s*\(|onRevokeExternalAuth\s*\(|callbackScript\s*=', mbody)
+                )
+                danger = not empty and bool(
+                    re.search(r"\b(?:FileUtils\.readFileToString|FileInputStream|FileOutputStream|openInputStream|RandomAccessFile|Runtime\.getRuntime|ProcessBuilder|Intent\.parseUri|DexClassLoader|PathClassLoader|InMemoryDexClassLoader|execSQL|rawQuery|getLoginData|getAuthToken|retrieveExternalAuthentication)\b|\b(?:new\s+)?File\s*\(", mbody)
+                )
+                bridge_methods.append(
+                    {
+                        "rel_path": rel,
+                        "class_name": Path(rel).stem,
+                        "method_name": jm.group(1),
+                        "line": clean.count("\n", 0, jm.start()) + 1,
+                        "is_empty": empty,
+                        "reaches_eval_js": eval_js,
+                        "reaches_dangerous_sink": danger,
+                    }
+                )
+        if "Intent" in clean or "startActivity" in clean or "newInstance" in clean or "newIntent" in clean:
+            is_kt_file = rel.endswith(".kt")
+            py_m_spans: list[tuple[int, int]] = []
+            py_hdr_re = (
+                r"(?m)^[ \t]*(?:(?:public|protected|private|internal|open|override|final|suspend)\s+)*fun\s+(?:<[^<>;{}\r\n]{1,80}>\s+)?([A-Za-z_$][\w$]*)\s*\([^;{}]{0,360}\)[^{;]{0,80}\{"
+                if is_kt_file
+                else r"(?m)^[ \t]*(?:(?:public|protected|private|static|final|synchronized|default)\s+)*[\w$.<>\[\]]+\s+([A-Za-z_$][\w$]*)\s*\([^;{}]{0,360}\)[^{;]{0,80}\{"
+            )
+            for mm in re.finditer(py_hdr_re, clean):
+                if mm.group(1) in {"if", "for", "while", "switch", "catch", "when", "synchronized"}:
+                    continue
+                cb = _find_brace_end(clean, mm.end() - 1, max_scan=28_000)
+                if cb != -1:
+                    py_m_spans.append((mm.start(), cb))
+
+            def _py_m_start(pos: int, fb: int) -> int:
+                best_s = None
+                best_l = 10**9
+                for ms, me in py_m_spans:
+                    if ms <= pos <= me and (me - ms) < best_l:
+                        best_l = me - ms
+                        best_s = ms
+                return max(best_s, pos - 12_000) if best_s is not None else max(0, pos - fb)
+
+            for em in _PY_EXPLICIT_INTENT_RE.finditer(clean):
+                tcls = em.group(1) or em.group(2) or ""
+                if not tcls:
+                    continue
+                end_p = min(len(clean), em.end() + 420)
+                win = clean[max(0, em.start() - 480) : end_p]
+                after_s = clean[em.start() : end_p]
+                if not any(k in win for k in ("startActivity", "startService", "putExtra", "setData")):
+                    continue
+                m_scope = clean[_py_m_start(em.start(), 480) : end_p]
+                ekeys = [pm.group(1) for pm in _PY_PUT_EXTRA_RE.finditer(after_s) if pm.group(1)]
+                crefs = [pm.group(2) for pm in _PY_PUT_EXTRA_RE.finditer(after_s) if pm.group(2)]
+                strong = bool(_PY_STRONG_HOST_GUARD_RE.search(m_scope))
+                weak = not strong and bool(_PY_WEAK_HOST_GUARD_RE.search(m_scope))
+                launches.append(
+                    {
+                        "rel_path": rel,
+                        "line": clean.count("\n", 0, em.start()) + 1,
+                        "target_class": tcls,
+                        "extra_keys": ekeys,
+                        "const_refs": crefs,
+                        "passes_data_uri": bool(re.search(r"\bsetData\s*\(|\bdata\s*=", after_s)),
+                        "via_factory": False,
+                        "tainted_source": bool(_PREFS_UNTRUSTED_WRITER_RE.search(m_scope) or "intent.data" in m_scope or "request?.url" in m_scope),
+                        "strong_host_guard": strong,
+                        "weak_host_guard": weak,
+                    }
+                )
+            for fm in _PY_FACTORY_INTENT_RE.finditer(clean):
+                end_p = min(len(clean), fm.end() + 220)
+                win = clean[max(0, fm.start() - 520) : end_p]
+                if "startActivity" not in win:
+                    continue
+                m_scope = clean[_py_m_start(fm.start(), 520) : end_p]
+                fargs = fm.group(2) or ""
+                strong = bool(_PY_STRONG_HOST_GUARD_RE.search(m_scope))
+                weak = not strong and bool(_PY_WEAK_HOST_GUARD_RE.search(m_scope))
+                launches.append(
+                    {
+                        "rel_path": rel,
+                        "line": clean.count("\n", 0, fm.start()) + 1,
+                        "target_class": fm.group(1),
+                        "extra_keys": [],
+                        "const_refs": [],
+                        "passes_data_uri": True,
+                        "via_factory": True,
+                        "tainted_source": bool("getString(" not in fargs and any(t in fargs for t in ("uri", "url", "path", "removePrefix", "getIntent", "getData")) and (_PREFS_UNTRUSTED_WRITER_RE.search(m_scope) or "intent.data" in m_scope or "removePrefix" in fargs)),
+                        "strong_host_guard": strong,
+                        "weak_host_guard": weak,
+                    }
+                )
+    return {"const_strings": consts, "intent_launches": launches, "bridge_methods": bridge_methods}
+
+
+def analyze_cross_component_intent_and_webview_flows(
+    source_root: Path,
+    rel_files: list[str],
+    nodes: list[SurfaceNode],
+    entry_node_ids: set[str],
+    non_exported_classes: set[str],
+    symbol_table: RepoSymbolTable,
+    *,
+    max_files_scan: int = 100_000,
+) -> tuple[list[tuple[str, str]], dict[str, float], dict[str, Any]]:
+    """Link exported DeepLink/Intent routers -> target WebView/sink components & classify `@JavascriptInterface` sinks.
+
+    Powered by single-pass multi-core Rust (`hnuhound_analyze_android_flows_json`) with pure-Python fallback.
+    """
+    from .math_theory import analyze_intra_procedural_causality, evaluate_hoare_k3_logic
+    java_rels = [r for r in rel_files[:max_files_scan] if r.endswith((".java", ".kt"))]
+    if not java_rels or not nodes:
+        return [], {}, {"intent_routes_linked": 0, "unexported_targets_pierced": 0, "risky_js_bridges": 0}
+
+    root = source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()
+    scan = _get_or_run_rust_android_flows(root, java_rels, symbol_table)
+    if scan is None:
+        scan = _python_collect_intent_and_bridge_flows(root, java_rels, symbol_table.file_texts)
+
+    consts = dict(scan.get("const_strings") or {})
+    nodes_by_file: dict[str, list[SurfaceNode]] = {}
+    nodes_by_cls: dict[str, list[SurfaceNode]] = {}
+    for n in nodes:
+        if n.language != "java":
+            continue
+        nodes_by_file.setdefault(n.file_path, []).append(n)
+        if n.class_name:
+            outer = n.class_name.split("$", 1)[0]
+            nodes_by_cls.setdefault(outer, []).append(n)
+            if outer != n.class_name:
+                nodes_by_cls.setdefault(n.class_name, []).append(n)
+
+    extra_edges: list[tuple[str, str]] = []
+    seen_edges: set[tuple[str, str]] = set()
+    llr_adj: dict[str, float] = {}
+    routes_linked = 0
+    pierced_count = 0
+    risky_bridges = 0
+
+    def _add_edge(u: str, v: str) -> None:
+        if u != v and (u, v) not in seen_edges:
+            seen_edges.add((u, v))
+            extra_edges.append((u, v))
+
+    # 1. Enrich `@JavascriptInterface` bridge nodes with `reaches_eval_js` / `reaches_dangerous_sink`
+    for bm in scan.get("bridge_methods") or ():
+        if bm.get("is_empty"):
+            continue
+        rel = str(bm["rel_path"])
+        line_no = int(bm["line"])
+        mname = str(bm["method_name"])
+        fnodes = nodes_by_file.get(rel, [])
+        target_bn = next(
+            (fn for fn in fnodes if fn.method_name == mname or (fn.start_line <= line_no <= fn.end_line)),
+            None,
+        )
+        if target_bn is None:
+            continue
+        changed = False
+        if bm.get("reaches_eval_js"):
+            target_bn.context["jsbridge_reaches_eval_js"] = True
+            llr_adj[target_bn.node_id] = max(llr_adj.get(target_bn.node_id, 0.0), 1.35)
+            risky_bridges += 1
+            changed = True
+        if bm.get("reaches_dangerous_sink"):
+            target_bn.context["jsbridge_reaches_dangerous_sink"] = True
+            llr_adj[target_bn.node_id] = max(llr_adj.get(target_bn.node_id, 0.0), 1.35)
+            risky_bridges += 1
+            changed = True
+        if changed:
+            entry_node_ids.add(target_bn.node_id)
+            _c = analyze_intra_procedural_causality(target_bn.snippet, has_external_entry=True)
+            _v = evaluate_hoare_k3_logic(
+                target_bn.snippet,
+                target_bn.signals,
+                _c,
+                method_name=target_bn.method_name,
+                is_exposed_entry=True,
+                context=target_bn.context,
+            )
+            target_bn.logic_verdict = _v.to_dict()
+            target_bn.causal_analysis = _c.to_dict()
+
+    # 2. Link Cross-Component Intent / DeepLink Router Launches -> Target Component Nodes
+    for ln in scan.get("intent_launches") or ():
+        rel = str(ln["rel_path"])
+        line_no = int(ln["line"])
+        tcls = str(ln["target_class"])
+        target_nodes = nodes_by_cls.get(tcls, [])
+        if not target_nodes:
+            continue
+        fnodes = nodes_by_file.get(rel, [])
+        src_node = next((fn for fn in fnodes if fn.start_line <= line_no <= fn.end_line), None)
+        if src_node is None and fnodes:
+            src_node = fnodes[0]
+        src_cls = src_node.class_name.split("$", 1)[0] if src_node and src_node.class_name else Path(rel).stem
+        if src_cls == tcls:
+            continue
+
+        src_exported = bool(
+            src_node is not None
+            and (
+                src_node.node_id in entry_node_ids
+                or src_node.context.get("exported")
+                or src_node.context.get("component_class_exported")
+                or bool(src_node.context.get("deeplinks"))
+                or src_cls not in non_exported_classes
+            )
+        )
+        tainted = bool(ln.get("tainted_source"))
+        strong_guard = bool(ln.get("strong_host_guard"))
+        weak_guard = bool(ln.get("weak_host_guard"))
+        resolved_keys = list(ln.get("extra_keys") or []) + [
+            consts[c] for c in (ln.get("const_refs") or ()) if c in consts
+        ]
+
+        for tnode in target_nodes:
+            is_target_sink_or_entry = bool(
+                tnode.method_name in {"onCreate", "onNewIntent", "onStartCommand", "onReceive", "handleIntent", "onViewReady", "loadUrl"}
+                or "webview_config" in tnode.signals
+                or "intent_deeplink_input" in tnode.signals
+            )
+            if not is_target_sink_or_entry:
+                continue
+            if src_node is not None:
+                _add_edge(src_node.node_id, tnode.node_id)
+            routes_linked += 1
+
+            if src_exported and tainted and not strong_guard:
+                route_info = {
+                    "router_symbol": src_node.symbol if src_node else f"{src_cls}:L{line_no}",
+                    "router_file": f"{rel}:{line_no}",
+                    "extra_keys": resolved_keys[:6],
+                    "passes_data_uri": bool(ln.get("passes_data_uri")),
+                    "via_factory": bool(ln.get("via_factory")),
+                    "weak_host_guard": weak_guard,
+                }
+                tnode.context.setdefault("reachable_via_unvalidated_intent_router", []).append(route_info)
+                if tnode.context.pop("manifest_explicitly_unexported", None):
+                    pierced_count += 1
+                    non_exported_classes.discard(tcls)
+                entry_node_ids.add(tnode.node_id)
+                llr_adj[tnode.node_id] = max(llr_adj.get(tnode.node_id, 0.0), 1.25)
+                if src_node is not None and "webview_config" in tnode.signals:
+                    src_node.context["routes_unvalidated_uri_to_webview_target"] = tcls
+                    llr_adj[src_node.node_id] = max(llr_adj.get(src_node.node_id, 0.0), 1.25)
+                    _c = analyze_intra_procedural_causality(src_node.snippet, has_external_entry=True)
+                    _v = evaluate_hoare_k3_logic(
+                        src_node.snippet,
+                        src_node.signals,
+                        _c,
+                        method_name=src_node.method_name,
+                        is_exposed_entry=True,
+                        context=src_node.context,
+                    )
+                    src_node.logic_verdict = _v.to_dict()
+                    src_node.causal_analysis = _c.to_dict()
+                _c = analyze_intra_procedural_causality(tnode.snippet, has_external_entry=True)
+                _v = evaluate_hoare_k3_logic(
+                    tnode.snippet,
+                    tnode.signals,
+                    _c,
+                    method_name=tnode.method_name,
+                    is_exposed_entry=True,
+                    context=tnode.context,
+                )
+                tnode.logic_verdict = _v.to_dict()
+                tnode.causal_analysis = _c.to_dict()
+
+    # 3. Intra-package `android_intent_redirection` proxy -> unexported WebView Activities reading raw Intent extras
+    redirect_proxies = [
+        n for n in nodes
+        if n.language == "java"
+        and "android_intent_redirection" in ((n.logic_verdict or {}).get("explicit_violations") or ())
+        and (
+            n.node_id in entry_node_ids
+            or n.context.get("exported")
+            or n.context.get("component_class_exported")
+            or n.class_name.split("$", 1)[0] not in non_exported_classes
+        )
+    ]
+    if redirect_proxies:
+        pnode = redirect_proxies[0]
+        for tnode in nodes:
+            if (
+                tnode.language != "java"
+                or tnode.node_id == pnode.node_id
+                or "webview_config" not in tnode.signals
+                or "intent_deeplink_input" not in tnode.signals
+                or not tnode.context.get("manifest_explicitly_unexported")
+            ):
+                continue
+            if not re.search(r"\b(?:loadUrl|loadData|loadDataWithBaseURL)\s*\(", tnode.snippet):
+                continue
+            _add_edge(pnode.node_id, tnode.node_id)
+            routes_linked += 1
+            pierced_count += 1
+            tnode.context.pop("manifest_explicitly_unexported", None)
+            non_exported_classes.discard(tnode.class_name.split("$", 1)[0])
+            tnode.context.setdefault("reachable_via_unvalidated_intent_router", []).append(
+                {
+                    "router_symbol": pnode.symbol,
+                    "router_file": f"{pnode.file_path}:{pnode.start_line}",
+                    "extra_keys": ["<parcelable_intent_redirection>"],
+                    "passes_data_uri": True,
+                    "via_factory": False,
+                    "weak_host_guard": False,
+                }
+            )
+            entry_node_ids.add(tnode.node_id)
+            llr_adj[tnode.node_id] = max(llr_adj.get(tnode.node_id, 0.0), 1.25)
+            _c = analyze_intra_procedural_causality(tnode.snippet, has_external_entry=True)
+            _v = evaluate_hoare_k3_logic(
+                tnode.snippet,
+                tnode.signals,
+                _c,
+                method_name=tnode.method_name,
+                is_exposed_entry=True,
+                context=tnode.context,
+            )
+            tnode.logic_verdict = _v.to_dict()
+            tnode.causal_analysis = _c.to_dict()
+
+    meta = {
+        "intent_routes_linked": routes_linked,
+        "unexported_targets_pierced": pierced_count,
+        "risky_js_bridges": risky_bridges,
+        "intent_edges_added": len(extra_edges),
     }
     return extra_edges, llr_adj, meta

@@ -89,6 +89,8 @@ def _load_lib() -> Any | None:
                 "hnuhound_compress_slices_json",
                 "hnuhound_trace_taint_chains_json",
                 "hnuhound_scan_derived_sinks_json",
+                "hnuhound_analyze_android_flows_json",
+                "hnuhound_scan_smali_files_json",
             ):
                 opt_fn = getattr(lib, opt_name, None)
                 if opt_fn is not None:
@@ -472,6 +474,57 @@ def rust_scan_derived_sinks(
     if not isinstance(res, dict) or "hits" not in res:
         return None
     return res["hits"]
+
+
+
+def rust_analyze_android_flows(
+    source_root: Path,
+    rel_files: list[str],
+    *,
+    max_file_bytes: int = 512_000,
+) -> dict[str, Any] | None:
+    """Parallel Rayon single-pass Android cross-component Intent/DeepLink, JSBridge & SharedPreferences scanner."""
+    if not rel_files:
+        return None
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_analyze_android_flows_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_analyze_android_flows_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "max_file_bytes": max_file_bytes,
+        },
+    )
+    if not isinstance(res, dict) or "error" in res:
+        return None
+    return res
+
+
+def rust_scan_smali_files(
+    source_root: Path,
+    rel_files: list[str],
+    *,
+    max_file_bytes: int = 512_000,
+) -> list[dict[str, Any]] | None:
+    """Parallel Rayon Dalvik `.smali` bytecode method & register-taint scanner."""
+    if not rel_files:
+        return []
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_scan_smali_files_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_scan_smali_files_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "max_file_bytes": max_file_bytes,
+        },
+    )
+    if not isinstance(res, dict) or "methods" not in res:
+        return None
+    return res["methods"]
 
 
 def build_rust_core(*, release: bool = True) -> Path:

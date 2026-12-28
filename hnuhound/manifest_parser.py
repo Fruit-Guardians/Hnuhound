@@ -6,6 +6,7 @@ handles missing or partially malformed manifests.
 
 from __future__ import annotations
 
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +92,10 @@ class ManifestInfo:
     def exported_components(self) -> list[ManifestComponent]:
         return [c for c in self.components if c.exported]
 
+    @property
+    def has_grant_uri_provider(self) -> bool:
+        return any(c.component_type == "provider" and c.grant_uri_permissions for c in self.components)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "package_name": self.package_name,
@@ -129,6 +134,31 @@ def _resolve_class_name(raw_name: str, package_name: str) -> str:
     return raw_name
 
 
+_GRADLE_NAMESPACE_RE = re.compile(
+    r"""\b(?:namespace|applicationId)\s*(?:=\s*)?["']([A-Za-z_][A-Za-z0-9_.]*)["']"""
+)
+
+
+def _infer_gradle_namespace(manifest_path: Path) -> str:
+    """Resolve AGP 8.0+ `namespace` / `applicationId` from ancestor `build.gradle(.kts)` when Manifest omits `package`."""
+    cur = manifest_path.resolve().parent
+    for _ in range(4):
+        for gname in ("build.gradle.kts", "build.gradle"):
+            gp = cur / gname
+            if gp.is_file():
+                try:
+                    gtxt = gp.read_text(encoding="utf-8", errors="ignore")[:32_000]
+                except OSError:
+                    continue
+                m = _GRADLE_NAMESPACE_RE.search(gtxt)
+                if m:
+                    return m.group(1).strip()
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return ""
+
+
 def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
     """Parse AndroidManifest.xml into structured security & component metadata."""
     info = ManifestInfo()
@@ -141,7 +171,7 @@ def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
     except (ET.ParseError, OSError):
         return info
 
-    info.package_name = root.attrib.get("package", "").strip()
+    info.package_name = root.attrib.get("package", "").strip() or _infer_gradle_namespace(manifest_path)
     uses_sdk = root.find("uses-sdk")
     if uses_sdk is not None:
         tsdk = _attr(uses_sdk, "targetSdkVersion")
@@ -186,17 +216,46 @@ def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
                     aname = _attr(act, "name")
                     if aname and aname not in actions:
                         actions.append(aname)
+                flt_schemes: list[str] = []
+                flt_auths: list[tuple[str, str]] = []
+                flt_paths: list[tuple[str, str, str]] = []
+                has_data_tag = False
                 for data in flt.findall("data"):
-                    dl = DeepLinkSpec(
-                        scheme=_attr(data, "scheme"),
-                        host=_attr(data, "host"),
-                        port=_attr(data, "port"),
-                        path=_attr(data, "path"),
-                        path_prefix=_attr(data, "pathPrefix"),
-                        path_pattern=_attr(data, "pathPattern"),
-                    )
-                    if dl.scheme or dl.host or dl.path or dl.path_prefix or dl.path_pattern:
-                        deeplinks.append(dl)
+                    s = _attr(data, "scheme")
+                    h = _attr(data, "host")
+                    pt = _attr(data, "port")
+                    p = _attr(data, "path")
+                    pp = _attr(data, "pathPrefix")
+                    ppat = _attr(data, "pathPattern")
+                    if not (s or h or pt or p or pp or ppat):
+                        continue
+                    has_data_tag = True
+                    if s and s not in flt_schemes:
+                        flt_schemes.append(s)
+                    if (h or pt) and (h, pt) not in flt_auths:
+                        flt_auths.append((h, pt))
+                    if (p or pp or ppat) and (p, pp, ppat) not in flt_paths:
+                        flt_paths.append((p, pp, ppat))
+                if has_data_tag:
+                    eff_schemes = flt_schemes or [""]
+                    eff_auths = flt_auths or [("", "")]
+                    eff_paths = flt_paths or [("", "", "")]
+                    seen_flt = {d.to_uri_pattern() for d in deeplinks}
+                    for s in eff_schemes:
+                        for h, pt in eff_auths:
+                            for p, pp, ppat in eff_paths:
+                                dl = DeepLinkSpec(
+                                    scheme=s,
+                                    host=h,
+                                    port=pt,
+                                    path=p,
+                                    path_prefix=pp,
+                                    path_pattern=ppat,
+                                )
+                                pat_str = dl.to_uri_pattern()
+                                if pat_str not in seen_flt:
+                                    deeplinks.append(dl)
+                                    seen_flt.add(pat_str)
 
             grant_uri = _parse_bool(_attr(elem, "grantUriPermissions")) is True or bool(
                 elem.findall("grant-uri-permission")
@@ -227,7 +286,19 @@ def parse_android_manifest(manifest_path: Path | None) -> ManifestInfo:
             )
             info.components.append(comp)
             prev = info.class_index.get(cls_name)
-            if prev is None or (comp.exported and not prev.exported):
+            if prev is None:
                 info.class_index[cls_name] = comp
+            else:
+                if comp.exported and not prev.exported:
+                    prev.exported = True
+                    prev.exported_source = comp.exported_source
+                for act in comp.actions:
+                    if act not in prev.actions:
+                        prev.actions.append(act)
+                existing_pats = {d.to_uri_pattern() for d in prev.deeplinks}
+                for dl in comp.deeplinks:
+                    if dl.to_uri_pattern() not in existing_pats:
+                        prev.deeplinks.append(dl)
+                        existing_pats.add(dl.to_uri_pattern())
 
     return info

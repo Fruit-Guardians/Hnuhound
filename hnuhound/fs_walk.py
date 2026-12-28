@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 JAVA_EXTS: frozenset[str] = frozenset({".java", ".kt"})
+SMALI_EXTS: frozenset[str] = frozenset({".smali"})
 C_SRC_EXTS: frozenset[str] = frozenset({".c"})
 CPP_SRC_EXTS: frozenset[str] = frozenset({".cc", ".cpp", ".cxx"})
 HEADER_EXTS: frozenset[str] = frozenset({".h", ".hpp", ".hh", ".hxx"})
@@ -193,17 +194,58 @@ def _matches_any_prefix(rel_dir: str, prefixes: tuple[str, ...]) -> bool:
     return False
 
 
+_SOURCE_CONTAINER_SEGMENTS: frozenset[str] = frozenset(
+    {"src", "main", "java", "kotlin", "sources", "smali", "full", "debug", "release", "fdroid", "play", "prod", "dev"}
+)
+
+
+def _strip_source_container_prefix(rel_dir: str) -> str:
+    """Strip leading Gradle/Maven/Jadx/Apktool source-set container dirs before matching package prefixes.
+
+    Prevents `"java/io"` (intended for `java.io.*`) from pruning `src/main/java/io/<company>`
+    and `"kotlin"` (intended for `kotlin.*` stdlib) from pruning `src/main/kotlin/<company>`.
+    """
+    parts = [p for p in rel_dir.split("/") if p]
+    idx = 0
+    while idx < len(parts):
+        low = parts[idx].lower()
+        if low in _SOURCE_CONTAINER_SEGMENTS or low.startswith("smali_classes"):
+            # Wait: if `parts[idx]` is `java` followed by `lang`/`util`/`net`/`nio`/`security`/`sql`/`math`/`text`/`time`,
+            # or `java/io` AFTER we already stripped a container (`java/java/io` or `sources/java/io`), keep `java/io`!
+            if low == "java" and idx > 0 and parts[idx - 1].lower() in {"java", "kotlin", "sources", "smali"}:
+                break
+            if low == "kotlin" and idx > 0 and parts[idx - 1].lower() in {"java", "kotlin", "sources", "smali"}:
+                break
+            if low in {"java", "kotlin"} and idx == 0:
+                # At root (`rel_dir` inside `src/main` is `java/io/homeassistant` vs inside `jadx_out/sources` is `kotlin/...`):
+                # `sources/` was NOT stripped if user passed `--source jadx_out/sources`, wait: if `idx == 0` and `parts == ["kotlin", ...]`
+                # check if next segment looks like stdlib (`jvm`, `collections`, `coroutines`, `reflect`, `io`, `text`, `ranges`, `sequences`, `internal`)
+                if low == "kotlin" and (len(parts) == 1 or parts[1].lower() in {"jvm", "collections", "coroutines", "reflect", "text", "ranges", "sequences", "internal", "comparisons", "contracts", "math", "properties", "random", "time"}):
+                    # Note: `src/main/kotlin` has `len(parts)==1` when walking `src/main`! So do NOT treat bare `kotlin` at depth 1 as stdlib!
+                    if len(parts) >= 2:
+                        break
+                if low == "java" and len(parts) >= 2 and parts[1].lower() in {"lang", "util", "net", "nio", "security", "sql", "math", "text", "time"}:
+                    break
+            idx += 1
+            if low in {"java", "kotlin", "sources", "smali"} or low.startswith("smali_classes"):
+                break
+        elif idx + 1 < len(parts) and parts[idx + 1].lower() in {"src", "sources", "smali"}:
+            # Module folder before `src/` or `sources/` (e.g. `app/src/main/kotlin/...` or `pluginA/sources/kotlin/...`)
+            idx += 1
+        else:
+            break
+    return "/".join(parts[idx:])
+
+
 def _matches_package_anywhere(rel_dir: str, prefixes: tuple[str, ...]) -> bool:
-    """Match package path at root OR nested under module/plugin roots (e.g. `pluginA/sources/com/taobao`)."""
+    """Match package path at root OR nested under module/plugin roots without pruning `src/main/kotlin` or `java/io/<app>`."""
     if not rel_dir or not prefixes:
         return False
+    pkg_rel = _strip_source_container_prefix(rel_dir)
+    if not pkg_rel:
+        return False
     for pref in prefixes:
-        if (
-            rel_dir == pref
-            or rel_dir.startswith(pref + "/")
-            or rel_dir.endswith("/" + pref)
-            or f"/{pref}/" in rel_dir
-        ):
+        if pkg_rel == pref or pkg_rel.startswith(pref + "/"):
             return True
     return False
 
@@ -249,6 +291,7 @@ def parse_language_selection(languages: str) -> set[str]:
         "kt": "java",
         "kotlin": "java",
         "android": "java",
+        "smali": "java",
         "c": "cpp",
         "cpp": "cpp",
         "c++": "cpp",
@@ -288,6 +331,7 @@ class MultiLangRepoIndex:
     single_file_path: Path | None = None
     java_files: list[Path] = field(default_factory=list)
     kotlin_files: list[Path] = field(default_factory=list)
+    smali_files: list[Path] = field(default_factory=list)
     c_files: list[Path] = field(default_factory=list)
     cpp_files: list[Path] = field(default_factory=list)
     header_files: list[Path] = field(default_factory=list)
@@ -308,6 +352,7 @@ class MultiLangRepoIndex:
         return [
             *self.java_files,
             *self.kotlin_files,
+            *self.smali_files,
             *self.all_c_cpp_files,
             *self.js_ts_files,
             *self.php_files,
@@ -430,6 +475,8 @@ def index_sources(
             idx.java_files.append(resolved)
         elif want_java and ext == ".kt":
             idx.kotlin_files.append(resolved)
+        elif want_java and ext in SMALI_EXTS:
+            idx.smali_files.append(resolved)
         elif want_cpp and ext in C_SRC_EXTS:
             idx.c_files.append(resolved)
         elif want_cpp and ext in CPP_SRC_EXTS:
@@ -523,6 +570,8 @@ def index_sources(
                 idx.java_files.append(fpath)
             elif want_java and ext == ".kt":
                 idx.kotlin_files.append(fpath)
+            elif want_java and ext in SMALI_EXTS:
+                idx.smali_files.append(fpath)
             elif want_cpp and ext in C_SRC_EXTS:
                 idx.c_files.append(fpath)
             elif want_cpp and ext in CPP_SRC_EXTS:

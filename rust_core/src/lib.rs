@@ -10,11 +10,15 @@
 //!    hashing, and 3-gram shingle Jaccard clustering.
 
 mod accel_v250;
+mod android_apk_accel;
 mod ast_engine;
 
 pub use accel_v250::{
     hnuhound_batch_metrics_json, hnuhound_compress_slices_json,
     hnuhound_scan_derived_sinks_json, hnuhound_trace_taint_chains_json,
+};
+pub use android_apk_accel::{
+    hnuhound_analyze_android_flows_json, hnuhound_scan_smali_files_json,
 };
 
 use ast_engine::{
@@ -65,7 +69,7 @@ pub extern "C" fn hnuhound_free_str(ptr: *mut c_char) {
 #[no_mangle]
 pub extern "C" fn hnuhound_version() -> *mut c_char {
     to_c_string_ptr(format!(
-        "{{\"name\":\"hnuhound_core\",\"version\":\"2.5.0\",\"ast\":\"tree-sitter\",\"languages\":[\"java\",\"c\",\"cpp\",\"js\",\"ts\",\"php\"],\"threads\":{}}}",
+        "{{\"name\":\"hnuhound_core\",\"version\":\"2.6.0\",\"ast\":\"tree-sitter\",\"languages\":[\"java\",\"c\",\"cpp\",\"js\",\"ts\",\"php\"],\"smali\":true,\"threads\":{}}}",
         rayon::current_num_threads()
     ))
 }
@@ -240,7 +244,7 @@ pub(crate) fn unwrap_type_name(raw_type: &str) -> String {
 }
 
 /// Strip `//` and `/* */` comments preserving exact newline positions (single O(n) pass).
-fn strip_comments_preserve_lines(text: &str) -> String {
+pub(crate) fn strip_comments_preserve_lines(text: &str) -> String {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut out = Vec::with_capacity(n);
@@ -997,6 +1001,13 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
         }
     }
 
+    let mut known_class_methods: HashSet<(String, String)> = HashSet::new();
+    for item in &all_methods_with_bodies {
+        if !item.meta.class_name.is_empty() {
+            known_class_methods.insert((item.meta.class_name.clone(), item.meta.method_name.clone()));
+        }
+    }
+
     let lower_class_map: HashMap<String, String> = known_classes
         .iter()
         .map(|c| (c.to_ascii_lowercase(), c.clone()))
@@ -1050,7 +1061,7 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
                         }
                         let rtypes =
                             resolver.resolve_receiver(recv, &call.op, &m.class_name, &local_vars);
-                        if mname.len() < 4 && (recv.is_empty() || rtypes.is_empty()) {
+                        if mname.len() < 4 && (rtypes.is_empty() || (recv.is_empty() && !rtypes.iter().any(|rt| known_class_methods.contains(&(rt.clone(), mname.to_string()))))) {
                             continue;
                         }
                         let rel_idx = call.line.saturating_sub(m.start_line);
@@ -1105,7 +1116,7 @@ pub extern "C" fn hnuhound_index_repo_json(req_ptr: *const c_char) -> *mut c_cha
                         }
                         let op = cm.get(2).map(|x| x.as_str()).unwrap_or("");
                         let rtypes = resolver.resolve_receiver(recv, op, &m.class_name, &local_vars);
-                        if mname.len() < 4 && (recv.is_empty() || rtypes.is_empty()) {
+                        if mname.len() < 4 && (rtypes.is_empty() || (recv.is_empty() && !rtypes.iter().any(|rt| known_class_methods.contains(&(rt.clone(), mname.to_string()))))) {
                             continue;
                         }
                         let win_start = idx.saturating_sub(14);
@@ -1250,7 +1261,7 @@ pub extern "C" fn hnuhound_extract_typed_calls_json(req_ptr: *const c_char) -> *
                             &n.class_name,
                             &local_vars,
                         );
-                        if mname.len() < 4 && (call.receiver.is_empty() || rtypes.is_empty()) {
+                        if mname.len() < 4 && rtypes.is_empty() {
                             continue;
                         }
                         if !rtypes.is_empty() {
@@ -1288,7 +1299,7 @@ pub extern "C" fn hnuhound_extract_typed_calls_json(req_ptr: *const c_char) -> *
                 let recv = cm.get(1).map(|x| x.as_str()).unwrap_or("");
                 let op = cm.get(2).map(|x| x.as_str()).unwrap_or("");
                 let rtypes = resolver.resolve_receiver(recv, op, &n.class_name, &local_vars);
-                if mname.len() < 4 && (recv.is_empty() || rtypes.is_empty()) {
+                if mname.len() < 4 && rtypes.is_empty() {
                     continue;
                 }
                 if !rtypes.is_empty() {
@@ -1835,8 +1846,8 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory|
                     SQLiteQueryBuilder|appendWhere|ChannelExec|executeShellCommand|execShellCommand\w*|
                     fromResource|fromResources|SCHEME_FILE|DISPLAY_NAME|getFileNameFromContentProvider|
-                    isEntryPathValid\w*|isValidEntry\w*
-                )\b|(?:new\s+)?File\s*\(|\.resolve\s*\(|startsWith\s*\(\s*\x22\.\.|/data/data|\bshell[,:]|\b(?:query|delete|update)\s*\(|\bRequest\.Builder\b|@Path\b
+                    isEntryPathValid\w*|isValidEntry\w*|WebResourceResponse|callbackScript|retrieveExternalAuthentication
+                )\b|(?:new\s+)?File\s*\(|\.resolve\s*\(|\.exec\s*\(|\.endsWith\s*\(|Access-Control-Allow-Origin|startsWith\s*\(\s*\x22\.\.|/data/data|\bshell[,:]|\b(?:query|delete|update)\s*\(|\bRequest\.Builder\b|@Path\b
                 "
             ).unwrap()
         })
@@ -2061,9 +2072,16 @@ pub extern "C" fn hnuhound_ast_extract_files_json(req_ptr: *const c_char) -> *mu
                 }
             }
             let norm = normalize_newlines(&text);
-            if let Some(ast_lang) = AstLang::from_path(rel, &norm) {
-                if let Some(spans) = extract_file_method_spans(&norm, rel, ast_lang) {
-                    return Some(FileExtractRes::Ast(rel.clone(), spans));
+            let is_jadx_fallback = matches!(req.language.as_str(), "java")
+                && norm.contains(".<init>(")
+                && (norm.contains("r0 = this") || norm.contains("r1 = this") || norm.contains("r2 = this"));
+            if !is_jadx_fallback {
+                if let Some(ast_lang) = AstLang::from_path(rel, &norm) {
+                    if let Some(spans) = extract_file_method_spans(&norm, rel, ast_lang) {
+                        if !spans.is_empty() || !norm.contains('{') {
+                            return Some(FileExtractRes::Ast(rel.clone(), spans));
+                        }
+                    }
                 }
             }
             // Fallback for Kotlin (.kt) or unrecognized extension: exact O(N) char brace map

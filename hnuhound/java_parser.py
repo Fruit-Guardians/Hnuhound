@@ -11,10 +11,10 @@ from .android_flows import is_empty_or_noop_java_method
 from .manifest_parser import ManifestComponent, ManifestInfo
 from .models import SurfaceNode
 
-PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][\w.]*)\s*;", re.MULTILINE)
-CLASS_DECL_RE = re.compile(r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)\b")
+PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][\w.]*)(?:\s*;|[ \t]*(?://[^\r\n]*)?\r?$)", re.MULTILINE)
+CLASS_DECL_RE = re.compile(r"\b(?:class|interface|enum|record|object)\s+([A-Za-z_$][\w$]*)\b")
 _CLASS_SPAN_RE = re.compile(
-    r"\b(?:class|interface|enum|record)\s+([A-Za-z_$][\w$]*)(?:[^{;]{0,240})\{",
+    r"\b(?:class|interface|enum|record|object)\s+([A-Za-z_$][\w$]*)(?:[^{;]{0,240})\{",
     re.DOTALL,
 )
 _ANON_CLASS_SPAN_RE = re.compile(
@@ -28,7 +28,7 @@ _SPRING_ROUTE_ANN_RE = re.compile(
 
 JAVA_METHOD_RE = re.compile(
     r"^[ \t]*"
-    r"(?:(?:public|protected|private|static|final|abstract|synchronized|native|strictfp|default)\s+)*"
+    r"(?:(?:public|protected|private|static|final|abstract|synchronized|native|strictfp|default|/\*[^*\n]{0,48}\*/)\s+)*"
     r"(?:@[A-Za-z_]\w*(?:\([^)\n]{0,120}\))?\s+)*"
     r"(?:<[^<>;{}\r\n]{1,120}>\s+)?"
     r"(?:(?:[\w$.]+(?:\s*<[^<>;{}\r\n]{1,120}>)?(?:\s*\[\s*\])*)\s+)?"
@@ -79,7 +79,7 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     (
         "webview_js_bridge",
         24.0,
-        re.compile(r"@JavascriptInterface\b|\baddJavascriptInterface\s*\("),
+        re.compile(r"@JavascriptInterface\b|\baddJavascriptInterface\s*\(|\bcallbackScript\s*=\s*\"[^\"]*\$\{"),
     ),
     (
         "webview_config",
@@ -90,8 +90,9 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"setAllowFileAccessFromFileURLs\s*\(\s*true\s*\)|"
             r"setAllowUniversalAccessFromFileURLs\s*\(\s*true\s*\)|"
             r"setMixedContentMode\s*\(|"
-            r"loadUrl\s*\(|loadDataWithBaseURL\s*\(|evaluateJavascript\s*\(|"
-            r"shouldOverrideUrlLoading\s*\(|shouldInterceptRequest\s*\()"
+            r"loadUrl\s*\(|loadData\s*\(|postUrl\s*\(|loadDataWithBaseURL\s*\(|evaluateJavascript\s*\(|"
+            r"shouldOverrideUrlLoading\s*\(|shouldInterceptRequest\s*\(|"
+            r"WebResourceResponse\s*\(|Access-Control-Allow-Origin)"
         ),
     ),
     (
@@ -103,7 +104,8 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"getStringExtra\s*\(|getParcelableExtra\s*\(|getSerializableExtra\s*\(|"
             r"getBundleExtra\s*\(|getByteArrayExtra\s*\(|getExtras\s*\(\s*\)|"
             r"getQueryParameter\s*\(|getQueryParameters\s*\(|Intent\.parseUri\s*\(|"
-            r"(?:startActivity(?:ForResult)?|setResult)\s*\([^;\n]{0,120}\b(?:getIntent\s*\(|intent\b))"
+            r"(?:startActivity(?:ForResult)?|setResult)\s*\([^;\n]{0,120}\b(?:getIntent\s*\(|intent\b)|"
+            r"\b(?:authority|domainSpec|host)\b[^;\n]{0,60}\.endsWith\s*\()"
         ),
     ),
     (
@@ -140,7 +142,7 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "command_exec",
         24.0,
         re.compile(
-            r"\b(?:Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|(?:new\s+)?ProcessBuilder\s*\(|"
+            r"\b(?:Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|Runtime\.getRuntime\s*\(|(?:runtime|rt)\.exec\s*\(|(?:new\s+)?ProcessBuilder\s*\(|"
             r"ChannelExec\b|executeShellCommand\s*\(|execShellCommand\w*\s*\(|"
             r"String\.format\s*\(\s*\"shell[,:])"
         ),
@@ -181,7 +183,10 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b|"
             r"\b(?:startActivity(?:ForResult)?|startService|startForegroundService|sendBroadcast|setResult)\s*\("
-            r"[^;\n]{0,140}\b(?:getParcelableExtra|parseUri|getIntent)\s*\()"
+            r"[^;\n]{0,140}\b(?:getParcelableExtra|parseUri|getIntent|data)\b|"
+            r"\(\s*Intent\s*\)[^;\n]{0,120}\bgetParcelableExtra\s*\(|"
+            r"\bIntent\.parseUri\s*\(|"
+            r"\bstartActivity\s*\(\s*[A-Z][A-Za-z0-9_$]*\.(?:newInstance|newIntent)\s*\()"
         ),
     ),
     (
@@ -715,6 +720,9 @@ def parse_java_file(
         )
     )
 
+    if "$$ExternalSyntheticLambda" in outer_class_name:
+        return []
+    manifest_has_grant_uri_provider = bool(manifest is not None and manifest.has_grant_uri_provider)
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
 
@@ -787,6 +795,10 @@ def parse_java_file(
                 candidates.append((method_name, cls_name, start_line, end_line, body, body, anns, route_str))
 
     for method_name, class_name, start_line, end_line, body, match_body, method_annotations, route_str in candidates:
+        if "$r8$lambda$" in method_name and (end_line - start_line + 1) <= 6:
+            continue
+        if method_name in {"<init>", "<clinit>"} and outer_class_name == method_name and "r0.<init>()" in body and (end_line - start_line + 1) <= 7:
+            continue
         line_count = end_line - start_line + 1
         span = (start_line, end_line)
         if span in seen_spans:
@@ -906,6 +918,7 @@ def parse_java_file(
         )
         attach_manifest_entry = bool(
             comp is not None
+            and (comp.exported or comp.grant_uri_permissions)
             and not is_mismatched_callback
             and (is_exported_lifecycle or bool(set(signals) & _ENTRY_RELEVANT_SIGNALS))
         )
@@ -961,6 +974,18 @@ def parse_java_file(
             node_ctx["is_kotlin"] = True
         if file_has_provider_where_guard:
             node_ctx["file_has_provider_where_guard"] = True
+        if manifest_has_grant_uri_provider:
+            node_ctx["manifest_has_grant_uri_provider"] = True
+        if (
+            manifest is not None
+            and manifest.package_name
+            and "." in manifest.package_name
+            and package_name
+            and not package_name.startswith(manifest.package_name)
+            and comp is None
+            and all(len(seg) <= 2 for seg in package_name.split("."))
+        ):
+            node_ctx["minified_third_party_sdk"] = True
         if dummy_js_bridge_ignored:
             node_ctx["dummy_js_bridge_ignored"] = True
         if empty_js_bridge_method:

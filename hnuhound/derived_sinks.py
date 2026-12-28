@@ -142,6 +142,13 @@ def discover_derived_sink_wrappers(nodes: list[SurfaceNode]) -> dict[str, dict[s
             continue
         if n.method_name in _GENERIC_WRAPPER_NAMES or len(n.method_name) < 5:
             continue
+        if (
+            "$r8$lambda$" in n.method_name
+            or "$$ExternalSyntheticLambda" in n.class_name
+            or n.method_name.startswith("access$")
+            or "/* synthetic */" in n.snippet
+        ):
+            continue
         if _MIGRATION_CALLER_RE.match(n.method_name):
             continue
         matched_sig = next((s for s in _PASSTHROUGH_SINK_SIGNALS if s in n.signals), None)
@@ -317,6 +324,10 @@ def promote_unsanitized_sink_wrapper_callers(
         if rust_hits is not None:
             promoted = 0
             for h in rust_hits:
+                hm = str(h.get("method_name") or "")
+                hc = str(h.get("class_name") or "")
+                if "$r8$lambda$" in hm or "$$ExternalSyntheticLambda" in hc or hm.startswith("access$"):
+                    continue
                 rel_path = h["rel_path"]
                 sl = int(h["start_line"])
                 el = int(h["end_line"])
@@ -397,7 +408,13 @@ def promote_unsanitized_sink_wrapper_callers(
                 default_cls = cm.group(1)
 
         for cls_name, meth_name, sl, el, body in _iter_file_functions(text, ext, default_cls):
-            if meth_name in wrappers or _MIGRATION_CALLER_RE.match(meth_name):
+            if (
+                meth_name in wrappers
+                or _MIGRATION_CALLER_RE.match(meth_name)
+                or "$r8$lambda$" in meth_name
+                or "$$ExternalSyntheticLambda" in cls_name
+                or meth_name.startswith("access$")
+            ):
                 continue
             sanitized_vars: set[str] = set(_SANITIZER_CALL_EXTRACT_RE.findall(body))
             const_vars: set[str] = set(_CONST_VAR_ASSIGN_RE.findall(body))

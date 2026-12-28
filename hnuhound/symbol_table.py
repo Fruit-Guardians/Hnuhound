@@ -338,6 +338,7 @@ class RepoSymbolTable:
     _rust_raw_rev_sites: dict[str, list[dict[str, Any]]] | None = field(default=None, repr=False)
     _rust_taint_token: int = field(default=0, repr=False)
     _rust_taint_cached_token: int = field(default=0, repr=False)
+    _rust_android_flows_cache: dict[str, Any] | None = field(default=None, repr=False)
 
     def get_ancestors(self, class_name: str) -> set[str]:
         """Return transitive superclasses/interfaces of `class_name` (including itself)."""
@@ -527,7 +528,7 @@ class RepoSymbolTable:
                 continue
             rtypes = self.resolve_receiver_types(recv, op, enclosing_class, local_vars)
             # Short obfuscated names (1-3 chars like `a()`, `b()`) require an explicit resolved receiver type
-            if len(mname) < 4 and not (recv and rtypes):
+            if len(mname) < 4 and (not rtypes or (not recv and not any(mname in self.methods_by_class.get(rt, {}) for rt in rtypes))):
                 continue
             key = (mname, tuple(rtypes[:6]))
             if key not in seen:
@@ -563,7 +564,7 @@ class RepoSymbolTable:
                         recv = cm.group(1) or ""
                         op = cm.group(2) or ""
                         rtypes = self.resolve_receiver_types(recv, op, meth.class_name, local_vars)
-                        if len(mname) < 4 and not (recv and rtypes):
+                        if len(mname) < 4 and (not rtypes or (not recv and not any(mname in self.methods_by_class.get(rt, {}) for rt in rtypes))):
                             continue
                         bucket = rev.setdefault(mname, [])
                         if len(bucket) >= 24:

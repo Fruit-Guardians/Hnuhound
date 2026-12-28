@@ -414,6 +414,15 @@ VIOLATION_IMPACT: dict[str, float] = {
     "provider_display_name_path_traversal": 89.0,
     "unvalidated_file_scheme_uri_upload": 88.0,
     "implicit_mutable_pending_intent": 88.0,
+    "jadx_stringbuilder_command_exec": 96.0,
+    "jsbridge_evaluate_js_injection": 94.0,
+    "jsbridge_exposed_dangerous_sink": 93.0,
+    "webview_deeplink_untrusted_load": 93.0,
+    "webview_intercept_unvalidated_file_stream": 92.0,
+    "android_intent_redirection": 92.0,
+    "deeplink_weak_host_suffix_or_contains_bypass": 91.0,
+    "webview_cors_wildcard_response": 89.0,
+    "android_set_result_uri_grant_leak": 89.0,
 }
 
 
@@ -1209,6 +1218,123 @@ def evaluate_hoare_k3_logic(
                 if not re.search(rf"\b{re.escape(ivar)}\s*\.\s*(?:setComponent|setClass|setClassName|setPackage)\s*\(", code):
                     explicit_violations.append("implicit_mutable_pending_intent")
                     break
+
+    # v2.6.0 Native Dalvik `.smali` pre-extracted K3 violations
+    for sv in ctx.get("smali_explicit_violations") or ():
+        if sv not in explicit_violations:
+            explicit_violations.append(sv)
+
+    # v2.6.0 (1) Jadx decompiled StringBuilder + Runtime.exec / ProcessBuilder OS command execution
+    if "command_exec" in signals and "StringBuilder" in code and ".append(" in code:
+        if re.search(r"\b(?:exec\s*\([^;\n]{0,80}toString\s*\(|ProcessBuilder\s*\()", code):
+            if re.search(r"\b(?:getQueryParameter|getStringExtra|getData|getIntent|readLine)\b", code):
+                if not re.search(r"\b(?:sanitize|escape|allowlist|whitelist|Pattern\.matches)\b", code, re.IGNORECASE):
+                    explicit_violations.append("jadx_stringbuilder_command_exec")
+
+    # v2.6.0 (2) Android Intent Redirection (`(Intent) getParcelableExtra(...)` / Jadx fallback multi-line cast / `Intent.parseUri(...)` -> `startActivity`/`startService`/`sendBroadcast`)
+    if (
+        (
+            re.search(r"\(\s*(?:android\.content\.)?Intent\s*\)[^;]{0,140}\bgetParcelableExtra\s*\(|\bIntent\.parseUri\s*\(", code)
+            or ("getParcelableExtra(" in code and "(android.content.Intent)" in code)
+        )
+        and re.search(r"\b(?:startActivity(?:ForResult)?|startService|startForegroundService|sendBroadcast)\s*\(", code)
+    ):
+        if not re.search(r"\b(?:getComponent\s*\(\s*\)|getClassName\s*\(\s*\)|ALLOWED_COMPONENTS|isTrustedComponent)\b", code):
+            explicit_violations.append("android_intent_redirection")
+
+    # v2.6.0 (3) Android `setResult(..., getIntent()/data)` Grant-URI-Permission ContentProvider Leak
+    if ctx.get("manifest_has_grant_uri_provider") and (is_exposed_entry or ctx.get("component_class_exported") or ctx.get("exported")):
+        if re.search(r"\bsetResult\s*\([^;\n]{0,60},\s*(?:getIntent\s*\(\s*\)|data\b)\s*\)", code):
+            if not re.search(r"\b(?:removeFlags|Intent\.FLAG_GRANT_READ_URI_PERMISSION)\b", code):
+                explicit_violations.append("android_set_result_uri_grant_leak")
+
+    # v2.6.0 (4) DeepLink / CookieJar Weak Host Suffix (`endsWith(BASE_DOMAIN)` without `.` boundary) or `.contains("domain")` Bypass
+    weak_host_m = re.search(
+        r"""\b(?:host|authority|domain|domainSpec|getHost\s*\(\s*\))\b[^;\n]{0,60}?\.(endsWith|contains)\s*\(\s*("[^"]+"|[A-Za-z_][\w.]*)\s*\)""",
+        code,
+    )
+    if weak_host_m:
+        op_kind = weak_host_m.group(1)
+        arg_expr = weak_host_m.group(2).strip()
+        is_dot_anchored = arg_expr.startswith('".') or arg_expr.startswith('".$')
+        has_strong_auth_fn = bool(re.search(r"\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost)\s*\(", code))
+        # Check if AndroidManifest `<data android:host="*.domain"/>` already restricts all deeplinks on outer `intent.data`
+        dls = ctx.get("deeplinks") or []
+        manifest_hosts_restricted = (
+            op_kind == "endsWith"
+            and "getQueryParameter" not in code
+            and bool(dls)
+            and all(
+                ("://" in str(d) and str(d).split("://", 1)[1].split("/", 1)[0].split(":", 1)[0] not in {"", "*"})
+                for d in dls
+            )
+        )
+        if not is_dot_anchored and not has_strong_auth_fn and not manifest_hosts_restricted:
+            if op_kind == "contains" or not re.search(r"""\.endsWith\s*\(\s*"\.""", code):
+                explicit_violations.append("deeplink_weak_host_suffix_or_contains_bypass")
+
+    # v2.6.0 (5) WebView `shouldInterceptRequest` / `WebViewClient` Wildcard CORS (`Access-Control-Allow-Origin: *`) SOP Bypass
+    if re.search(r"""["']Access-Control-Allow-Origin["']\s*,\s*["']\*["']""", code):
+        explicit_violations.append("webview_cors_wildcard_response")
+
+    # v2.6.0 (6) WebView `shouldInterceptRequest` Unvalidated Local `FileInputStream` Disclosure
+    if "WebResourceResponse" in code and "FileInputStream" in code and re.search(r"\b(?:getPath|getUrl)\s*\(", code):
+        if not re.search(r"\b(?:getCanonicalPath|getCanonicalFile|toRealPath|WebViewAssetLoader)\b", code):
+            explicit_violations.append("webview_intercept_unvalidated_file_stream")
+
+    # v2.6.0 (7) WebView `@JavascriptInterface` Callback / Script Interpolation Injection (`evaluateJavascript` / `callbackScript = "${payload.callback}(..."`)
+    if (
+        ctx.get("jsbridge_reaches_eval_js")
+        or re.search(r'callbackScript\s*=\s*"\$\{[A-Za-z0-9_.]+callback\}\s*\(', code)
+        or (
+            re.search(r"\bevaluateJavascript\s*\(|\bloadUrl\s*\(\s*\"javascript:", code)
+            and re.search(r"""(?:"javascript:[^"\n]*\"\s*\+\s*[A-Za-z_$]|evaluateJavascript\s*\(\s*"[^"\n]*\"\s*\+\s*[A-Za-z_$])""", code)
+        )
+    ):
+        if not re.search(r"\b(?:externalAuthSetToken|ALLOWED_CALLBACKS|JSONObject\.quote|escapeEcmaScript)\b", code):
+            explicit_violations.append("jsbridge_evaluate_js_injection")
+
+    # v2.6.0 (8) WebView `@JavascriptInterface` Direct Dangerous Native Sink (`readAttachment`, `File`, `exec`, `parseUri`)
+    if ctx.get("jsbridge_reaches_dangerous_sink") or (
+        "@JavascriptInterface" in code
+        and re.search(r"\b(?:FileUtils\.readFileToString|FileInputStream|FileOutputStream|Runtime\.getRuntime|ProcessBuilder|Intent\.parseUri)\b", code)
+    ):
+        if not re.search(r"\b(?:getCanonicalPath|isTrustedOrigin|hasSameOrigin|addWebMessageListener)\b", code):
+            explicit_violations.append("jsbridge_exposed_dangerous_sink")
+
+    # v2.6.0 (9) Exported / Cross-Component DeepLink -> Untrusted WebView URL/HTML Load or Router Forwarding
+    is_routed_target = bool(ctx.get("reachable_via_unvalidated_intent_router"))
+    routes_to_wv = bool(ctx.get("routes_unvalidated_uri_to_webview_target"))
+    has_strong_wv_host_guard = bool(
+        re.search(
+            r"""\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|validateHost)\s*\(|\b(?:host|authority)\s*(?:==|!=)\s*"[A-Za-z0-9.-]+"|\b"[A-Za-z0-9.-]+"\s*\.equals(?:IgnoreCase)?\s*\([^;\n]{0,60}\b(?:getHost|getAuthority|host|authority)\b""",
+            code,
+        )
+    )
+    if not has_strong_wv_host_guard:
+        if routes_to_wv and (is_exposed_entry or ctx.get("exported") or ctx.get("deeplinks")):
+            explicit_violations.append("webview_deeplink_untrusted_load")
+        elif "webview_config" in signals and re.search(r"\b(?:loadUrl|loadData|loadDataWithBaseURL|postUrl)\s*\(", code):
+            has_untrusted_wv_arg = bool(
+                is_routed_target
+                or re.search(r"\b(?:getIntent|getData|getStringExtra|getQueryParameter|intent\s*\??\.\s*data|getText\s*\(\s*\))\b", code)
+            )
+            # Exclude constant literal `loadUrl("https://...")` or `loadUrl("file:///android_asset/...")`
+            has_non_literal_load = bool(
+                re.search(r"""\b(?:loadUrl|loadData|loadDataWithBaseURL|postUrl)\s*\(\s*(?!["'])[A-Za-z_$]""", code)
+            )
+            is_explicitly_unexported_unrouted = bool(
+                ctx.get("manifest_explicitly_unexported") and not is_routed_target
+            )
+            if has_untrusted_wv_arg and has_non_literal_load and not is_explicitly_unexported_unrouted and (
+                is_exposed_entry
+                or is_routed_target
+                or ctx.get("exported")
+                or ctx.get("deeplinks")
+                or "setJavaScriptEnabled(true)" in code
+                or "javaScriptEnabled = true" in code
+            ):
+                explicit_violations.append("webview_deeplink_untrusted_load")
 
     # Android ContentProvider DISPLAY_NAME / external filename joined into cacheDir/filesDir without basename/canonical confinement
     if "path_file_zip" in signals and re.search(r"\b(?:getFileNameFromContentProvider|DISPLAY_NAME)\b", code):
