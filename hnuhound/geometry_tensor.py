@@ -552,6 +552,7 @@ def build_call_chain_bundles(
             "cegar_refinement": ctx.get("cegar_refinement", []),
             "cegar_call_sites": ctx.get("cegar_call_sites", []),
             "cegar_taint_chains": ctx.get("cegar_taint_chains", []),
+            "ir_ssa_chains": ctx.get("ir_ssa_chains", []),
             "field_taint_flow": ctx.get("field_taint_flow", []),
             "indirect_js_bridge": ctx.get("indirect_js_bridge", []),
             "shared_state_flows": ctx.get("shared_state_flows", []),

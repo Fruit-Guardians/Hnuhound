@@ -438,6 +438,7 @@ def run_preprocess(
         non_exported_classes=non_exported_classes,
         reachable_only=reachable_only,
     )
+    total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     signal_counts: Counter[str] = Counter()

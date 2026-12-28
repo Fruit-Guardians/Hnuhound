@@ -18,12 +18,12 @@ NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w:]*)\s*\{", re.MULTILIN
 
 # Matches K&R and Allman multi-line C/C++ function/method definitions (including template qualifiers).
 CPP_FUNC_DEF_RE = re.compile(
-    r"^[ \t]*(?:(?:static|inline|virtual|constexpr|extern|explicit|friend|JNIEXPORT|__inline__|__forceinline)[ \t]+|"
+    r"^[ \t]*(?:(?:static|inline|virtual|constexpr|extern|explicit|friend|JNIEXPORT|__inline__|__forceinline|__noreturn|__hidden)[ \t]+|"
     r"(?:__attribute__\s*\(\([^)]*\)\)|__declspec\s*\([^)]*\))[ \t]+)*"
     r"(?:[A-Z_][A-Z0-9_]{2,}\s*\([^()\r\n]{1,64}\)[ \t]*|"
-    r"(?:[A-Z_][A-Z0-9_]{2,}[ \t]+)?[\w:<>&*,][ \t\w:<>&*,]{0,120}?[ \t]+)"
-    r"(?:(?:JNICALL|[A-Z_][A-Z0-9_]{2,})[ \t]+)?"
-    r"((?:[A-Za-z_]\w*(?:<[^<>;{}\r\n]{1,80}>)?::)*~?[A-Za-z_]\w*)[ \t]*"
+    r"(?:[A-Z_][A-Z0-9_]{2,}[ \t]+)?[\w:<>&*,][ \t\w:<>&*,]{0,120}?(?:[ \t]+|\*[ \t]*))"
+    r"(?:(?:JNICALL|__fastcall|__cdecl|__stdcall|__thiscall|__usercall|__userpurge|[A-Z_][A-Z0-9_]{2,})[ \t]+)?"
+    r"((?:[A-Za-z_]\w*(?:<[^<>;{}\r\n]{1,80}>)?::)*~?[A-Za-z_]\w*)[ \t]*(?:@<[A-Za-z0-9_:]+>[ \t]*)?"
     r"\(([^;{}]{0,600})\)[ \t]*(?:const[ \t]*)?(?:override[ \t]*)?(?:final[ \t]*)?"
     r"(?:noexcept(?:\([^)]*\))?[ \t]*)?(?:\r?\n[ \t]*)?\{",
     re.MULTILINE,
@@ -59,7 +59,7 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "unsafe_mem_copy",
         22.0,
         re.compile(
-            r"\b(?:memcpy|memmove|strcpy|strncpy|strcat|strncat|sprintf|vsprintf|gets|sscanf|scanf)\s*\("
+            r"\b(?:memcpy|memmove|qmemcpy|__memcpy_chk|_memcpy_chk|strcpy|__strcpy_chk|strncpy|strcat|strncat|sprintf|__sprintf_chk|vsprintf|gets|sscanf|scanf)\s*\("
         ),
     ),
     (
@@ -91,8 +91,8 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "jni_bridge",
         20.0,
         re.compile(
-            r"\b(?:JNIEXPORT|JNICALL|Java_[A-Za-z0-9_]+|"
-            r"GetStringUTFChars|GetByteArrayElements|GetPrimitiveArrayCritical|RegisterNatives)\b"
+            r"\b(?:JNIEXPORT|JNICALL|JNI_OnLoad|Java_[A-Za-z0-9_]+|GetStringUTFChars|GetStringUTFRegion|GetStringChars|"
+            r"GetByteArrayElements|GetByteArrayRegion|GetDirectBufferAddress|GetPrimitiveArrayCritical|RegisterNatives)\b|\(\*\s*\(\s*_(?:QWORD|DWORD)\s*\*\s*\)\s*[A-Za-z_]\w*\s*\+\s*\d+"
         ),
     ),
     (

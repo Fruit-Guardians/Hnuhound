@@ -423,6 +423,10 @@ VIOLATION_IMPACT: dict[str, float] = {
     "deeplink_weak_host_suffix_or_contains_bypass": 91.0,
     "webview_cors_wildcard_response": 89.0,
     "android_set_result_uri_grant_leak": 89.0,
+    "ir_ssa_jni_native_taint_to_sink": 97.0,
+    "ir_ssa_ida_unbounded_memcpy": 95.0,
+    "ir_ssa_multihop_taint_to_sink": 95.0,
+    "ir_ssa_field_lifecycle_taint_to_sink": 93.0,
 }
 
 
@@ -1382,6 +1386,28 @@ def evaluate_hoare_k3_logic(
     # Java XXE: XML parser factory without disallow-doctype-decl / FEATURE_SECURE_PROCESSING
     if _XXE_FACTORY_RE.search(code) and not _XXE_GUARD_RE.search(code) and not _XXE_LITERAL_ROOT_WRAP_RE.search(code):
         explicit_violations.append("java_xxe_insecure_factory")
+
+    # v2.7.0 IR/SSA Constant-Overwrite Disproof vs Multi-Hop / JNI / IDA-C SSA Violations
+    ssa_viols = list(ctx.get("ir_ssa_explicit_violations") or ())
+    if ctx.get("ir_ssa_const_overwritten") and not ssa_viols:
+        # SSA proved variable holding earlier taint was overwritten by a constant literal before all sinks
+        _non_dataflow_viols = {
+            "webview_universal_file_access",
+            "tls_verification_disabled",
+            "world_accessible_storage",
+            "webview_cors_wildcard_response",
+            "java_xxe_insecure_factory",
+            "fail_open_auth_return_true",
+            "quantifier_mismatch_forall_implements_exists",
+        }
+        explicit_violations = [v for v in explicit_violations if v in _non_dataflow_viols]
+        if not explicit_violations:
+            causal.constant_sink_only = True
+            causal.causal_path_linked = False
+            causal.ace = -0.30
+    for sv in ssa_viols:
+        if sv not in explicit_violations:
+            explicit_violations.append(sv)
 
     lines = code.splitlines()
     first_sink_line: int | None = None

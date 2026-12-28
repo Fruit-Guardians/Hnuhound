@@ -145,27 +145,62 @@ thread_local! {
     static PARSERS: RefCell<ParserBank> = RefCell::new(ParserBank::new());
 }
 
-fn mask_c_return_macros_preserving_len(src: &str) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
+pub fn mask_c_return_macros_preserving_len(src: &str) -> Option<String> {
+    static RE_MACRO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_IDA_CC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_IDA_INT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let re_macro = RE_MACRO.get_or_init(|| {
         regex::Regex::new(r"(?m)^([ 	]*)([A-Z_][A-Z0-9_]{2,}[ 	]*\()([^()
 ]{1,64})(\)[ 	]+[A-Za-z_~]\w*[ 	]*\()").unwrap()
     });
-    if !re.is_match(src) {
+    let re_ida_cc = RE_IDA_CC.get_or_init(|| {
+        regex::Regex::new(r"\b(?:__fastcall|__cdecl|__stdcall|__thiscall|__usercall|__userpurge|__noreturn|__hidden|BYREF)\b|@<[A-Za-z0-9_:]+>").unwrap()
+    });
+    let re_ida_int = RE_IDA_INT.get_or_init(|| {
+        regex::Regex::new(r"\b(__int64|__int32|__int16|__int8)\b").unwrap()
+    });
+
+    let has_macro = re_macro.is_match(src);
+    let has_cc = re_ida_cc.is_match(src);
+    let has_int = re_ida_int.is_match(src);
+    if !has_macro && !has_cc && !has_int {
         return None;
     }
     let mut bytes = src.as_bytes().to_vec();
-    for cap in re.captures_iter(src) {
-        if let (Some(m_open), Some(m_tail)) = (cap.get(2), cap.get(4)) {
-            for b in &mut bytes[m_open.start()..m_open.end()] {
+    if has_macro {
+        for cap in re_macro.captures_iter(src) {
+            if let (Some(m_open), Some(m_tail)) = (cap.get(2), cap.get(4)) {
+                for b in &mut bytes[m_open.start()..m_open.end()] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                if bytes[m_tail.start()] == b')' {
+                    bytes[m_tail.start()] = b' ';
+                }
+            }
+        }
+    }
+    if has_cc {
+        for m in re_ida_cc.find_iter(src) {
+            for b in &mut bytes[m.start()..m.end()] {
                 if *b != b'\n' {
                     *b = b' ';
                 }
             }
-            // Blank only the closing `)` of `MACRO(ret_type)` so byte offsets stay 100% identical
-            if bytes[m_tail.start()] == b')' {
-                bytes[m_tail.start()] = b' ';
-            }
+        }
+    }
+    if has_int {
+        for m in re_ida_int.find_iter(src) {
+            let repl: &[u8] = match m.as_str() {
+                "__int64" => b"long   ",
+                "__int32" => b"int    ",
+                "__int16" => b"short  ",
+                "__int8" => b"char  ",
+                _ => continue,
+            };
+            bytes[m.start()..m.end()].copy_from_slice(repl);
         }
     }
     String::from_utf8(bytes).ok()

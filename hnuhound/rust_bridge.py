@@ -91,6 +91,7 @@ def _load_lib() -> Any | None:
                 "hnuhound_scan_derived_sinks_json",
                 "hnuhound_analyze_android_flows_json",
                 "hnuhound_scan_smali_files_json",
+                "hnuhound_analyze_ir_ssa_json",
             ):
                 opt_fn = getattr(lib, opt_name, None)
                 if opt_fn is not None:
@@ -525,6 +526,40 @@ def rust_scan_smali_files(
     if not isinstance(res, dict) or "methods" not in res:
         return None
     return res["methods"]
+
+
+
+def rust_analyze_ir_ssa(
+    source_root: Path,
+    rel_files: list[str],
+    *,
+    app_package: str = "",
+    exported_classes: list[str] | None = None,
+    unexported_classes: list[str] | None = None,
+    max_file_bytes: int = 512_000,
+    max_hops: int = 12,
+) -> dict[str, Any] | None:
+    """Parallel Rayon Micro-IR, CFG/SSA & Tarjan SCC N-hop interprocedural summary + JNI analyzer."""
+    if not rel_files:
+        return None
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_analyze_ir_ssa_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_analyze_ir_ssa_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "app_package": app_package,
+            "exported_classes": list(exported_classes or ()),
+            "unexported_classes": list(unexported_classes or ()),
+            "max_file_bytes": max_file_bytes,
+            "max_hops": max_hops,
+        },
+    )
+    if not isinstance(res, dict) or "error" in res:
+        return None
+    return res
 
 
 def build_rust_core(*, release: bool = True) -> Path:

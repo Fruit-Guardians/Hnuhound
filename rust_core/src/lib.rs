@@ -12,6 +12,7 @@
 mod accel_v250;
 mod android_apk_accel;
 mod ast_engine;
+mod ir_ssa;
 
 pub use accel_v250::{
     hnuhound_batch_metrics_json, hnuhound_compress_slices_json,
@@ -20,6 +21,7 @@ pub use accel_v250::{
 pub use android_apk_accel::{
     hnuhound_analyze_android_flows_json, hnuhound_scan_smali_files_json,
 };
+pub use ir_ssa::hnuhound_analyze_ir_ssa_json;
 
 use ast_engine::{
     extract_file_method_spans, extract_snippet_typed_info_ast, index_file_ast, normalize_newlines,
@@ -1861,17 +1863,17 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     ReadString|ReadInt32|ReadUint32|ReadInt64|ReadUint64|ReadBuffer|ReadUnpadBuffer|
                     ReadRawData|ReadParcelable|ReadFileDescriptor|ReadCString|readInplace|readCString|
                     Unmarshalling|SendRequest|IPCSkeleton|
-                    memcpy|memmove|strcpy|strncpy|strcat|strncat|sprintf|vsprintf|snprintf|gets|sscanf|scanf|
+                    memcpy|memmove|qmemcpy|__memcpy_chk|_memcpy_chk|strcpy|__strcpy_chk|strncpy|strcat|strncat|sprintf|__sprintf_chk|vsprintf|snprintf|gets|sscanf|scanf|
                     malloc|calloc|realloc|alloca|valloc|free|nothrow|delete|
                     open|openat|fopen|fdopen|freopen|mkdir|unlink|rmdir|rename|chmod|chown|
                     access|stat|lstat|fstat|symlink|readlink|realpath|PathToRealPath|chdir|
                     system|popen|execve|execl|execlp|execv|execvp|dlopen|dlsym|
                     ioctl|copy_from_user|copy_to_user|__copy_from_user|mmap|mprotect|
                     kmalloc|kzalloc|vmalloc|kvmalloc|OsalMemAlloc|OsalMemCalloc|
-                    inflate|inflateInit|unzReadCurrentFile|unzOpenCurrentFile|ZipFile|ZipEntry|Unzip|
-                    avcodec_|png_read_|jpeg_read_|avifDecoder|Decompress|
-                    JNIEXPORT|JNICALL|Java_|napi_get_value_|napi_create_|GetStringUTFChars|
-                    GetByteArrayElements|GetPrimitiveArrayCritical|RegisterNatives|JNIEnv|
+                    inflate|inflateInit\w*|unzReadCurrentFile|unzOpenCurrentFile|ZipFile|ZipEntry|Unzip\w*|
+                    avcodec_\w*|png_read_\w*|jpeg_read_\w*|avifDecoder\w*|Decompress\w*|
+                    JNIEXPORT|JNICALL|JNI_OnLoad|Java_\w*|napi_get_value_\w*|napi_create_\w*|GetStringUTFChars|GetStringUTFRegion|GetStringChars|
+                    GetByteArrayElements|GetByteArrayRegion|GetDirectBufferAddress|GetPrimitiveArrayCritical|RegisterNatives|JNIEnv|__fastcall|__usercall|
                     VerifyPermission|VerifyCallingPermission|VerifySystemApp|VerifyCallingBundleSdkVersion|
                     CheckCallingPermission|CheckPermission|VerifyAccessToken|CheckAccessToken|IsSystemApp|
                     mutex|lock_guard|unique_lock|shared_lock|pthread_mutex|std::thread|std::async|atomic|

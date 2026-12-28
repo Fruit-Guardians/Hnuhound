@@ -745,7 +745,7 @@ def run_demand_driven_cegar(
     probed_set = set(already_probed or ())
     eligible = [
         n for n in nodes
-        if n.logic_verdict.get("status") == "UNPROVEN"
+        if (n.logic_verdict.get("status") == "UNPROVEN" or bool(n.context.get("ir_ssa_chains")))
         and n.node_id not in probed_set
         and not n.context.get("is_client_proxy")
         and not n.context.get("debug_only_gate")

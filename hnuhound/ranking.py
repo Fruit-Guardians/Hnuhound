@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .ir_ssa_flow import run_ir_ssa_multihop_analysis
 from .android_flows import (
     analyze_cross_component_intent_and_webview_flows,
     analyze_indirect_js_bridges,
@@ -480,6 +481,25 @@ def rank_and_enrich_nodes(
     base_rate_intercept: float = -1.65,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
+    exp_cls_for_ssa = {
+        n.class_name.split("$", 1)[0]
+        for n in nodes
+        if n.class_name and (n.context.get("exported") or n.context.get("component_class_exported") or n.context.get("deeplinks"))
+    }
+    unexp_cls_for_ssa = set(non_exported_classes or ()) | {
+        n.class_name.split("$", 1)[0]
+        for n in nodes
+        if n.class_name and (n.context.get("manifest_explicitly_unexported") or n.context.get("debug_only_gate"))
+    }
+    ir_ssa_res = run_ir_ssa_multihop_analysis(
+        source_root,
+        rel_files,
+        nodes,
+        app_package=manifest_package,
+        exported_classes=exp_cls_for_ssa,
+        unexported_classes=unexp_cls_for_ssa,
+    )
+
     shards = partition_repo_shards(source_root, rel_files)
     for n in nodes:
         sid = assign_shard_id(n.file_path, shards)
@@ -758,7 +778,7 @@ def rank_and_enrich_nodes(
         if n.context.get("minified_third_party_sdk") and not n.context.get("reachable_via_unvalidated_intent_router"):
             llr_by_node[n.node_id]["minified_third_party_sdk"] = -1.35
 
-    extra_flow_edges = [*field_taint_edges, *bridge_edges, *prefs_edges, *intent_edges]
+    extra_flow_edges = [*field_taint_edges, *bridge_edges, *prefs_edges, *intent_edges, *(ir_ssa_res.get('edges') or [])]
 
     # Type- & topology-disambiguated bidirectional call graph + 4-hop full-repo glue reachability
     glue_dist = build_glue_symbol_reachability(
@@ -1228,6 +1248,7 @@ def rank_and_enrich_nodes(
         "base_rate_intercept": base_rate_intercept,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
         "symbol_table": {**symbol_table.summary_dict(), "class_field_taint_links": len(field_taint_links)},
+        "ir_ssa": {"stats": ir_ssa_res.get("stats", {}), "jni_links": ir_ssa_res.get("jni_links", [])[:32], "witness_chains": (ir_ssa_res.get("bundles") or [])[:max_chains if max_chains > 0 else 50]},
         "android_flows": {
             "indirect_js_bridges": indirect_bridge_meta,
             "shared_preferences_flows": shared_prefs_meta,
