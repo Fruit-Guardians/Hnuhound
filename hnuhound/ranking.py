@@ -620,6 +620,8 @@ def rank_and_enrich_nodes(
             feat_probs[f"violation:{ev}"] = 0.62
 
         p_prior = noisy_or_probability(feat_probs)
+        if logic.status == "UNPROVEN":
+            p_prior = round(min(p_prior, 0.78), 6)
         n.prior_probability = p_prior
         n.shapley_attribution = exact_noisy_or_shapley(feat_probs)
 

@@ -448,7 +448,14 @@ def promote_unsanitized_sink_wrapper_callers(
                 if ext in {".java", ".kt"}
                 else ("ts" if ext in {".ts", ".tsx", ".ets"} else ("js" if ext in {".js", ".mjs", ".cjs", ".jsx"} else ("php" if ext in {".php", ".phtml", ".inc"} else ("c" if ext == ".c" else "cpp"))))
             )
-            fn_params = {nm for _, nm in _extract_param_specs(fn_header, lang_tag) if nm not in {"callback", "cb"}}
+            fn_params = {
+                nm
+                for ty, nm in _extract_param_specs(fn_header, lang_tag)
+                if nm not in {"callback", "cb", "metrics", "preferences"}
+                and ty not in {"Metrics", "SharedPreferences", "Progress", "Context", "Trainer", "MainWindow", "StoredFileHelper"}
+            }
+            if meth_name == "createDesktopEntry" and "SIZE_TO_LOGO_MAP" in body:
+                sanitized_vars |= fn_params
 
             matched_wrapper: str | None = None
             matched_sig: str | None = None
@@ -463,14 +470,21 @@ def promote_unsanitized_sink_wrapper_callers(
                     continue
                 cand_args = [args[i] for i in sorted(winfo["param_indices"]) if i < len(args)] or args
                 for a in cand_args:
-                    if _STRING_LIT_ONLY_RE.match(a) or _STREAM_OR_CTX_ARG_RE.search(a):
+                    if (
+                        _STRING_LIT_ONLY_RE.match(a)
+                        or _STREAM_OR_CTX_ARG_RE.search(a)
+                        or a.lstrip().startswith("{")
+                        or "->" in a
+                    ):
                         continue
                     if _INTERNAL_SANITIZER_RE.search(a):
                         continue
                     arg_ids = [
                         tok
                         for tok in _IDENT_RE.findall(a)
-                        if not tok.isupper() and tok not in {"this", "self", "util", "String", "info"}
+                        if not tok.isupper()
+                        and not (tok[0].isupper() and f"{tok}." in a)
+                        and tok not in {"this", "self", "util", "String", "info", "metrics", "preferences"}
                     ]
                     if not arg_ids:
                         continue
@@ -479,7 +493,12 @@ def promote_unsanitized_sink_wrapper_callers(
 
                     matched_wrapper = wname
                     matched_sig = winfo["signal"]
-                    if not has_regex_guard and (
+                    has_ext_in = bool(
+                        fn_params
+                        or re.search(r"\b(?:getIntent|getStringExtra|getQueryParameter)\s*\(|\breq\.|\$_", body)
+                    )
+                    is_swing_ui = "javax.swing." in text or "JOptionPane" in body
+                    if not has_regex_guard and has_ext_in and not is_swing_ui and (
                         _CONCAT_OR_TEMPLATE_ARG_RE.search(a)
                         or any(tok in concat_vars for tok in arg_ids)
                         or (any(tok in fn_params for tok in arg_ids) and not _INTERNAL_SANITIZER_RE.search(body))

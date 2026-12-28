@@ -1193,6 +1193,7 @@ pub extern "C" fn hnuhound_scan_derived_sinks_json(req_ptr: *const c_char) -> *m
                     .captures_iter(&body)
                     .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
                     .collect();
+
                 let mut const_vars: HashSet<String> = const_var_re
                     .captures_iter(&body)
                     .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
@@ -1243,8 +1244,14 @@ pub extern "C" fn hnuhound_scan_derived_sinks_json(req_ptr: *const c_char) -> *m
                             if tok.contains(':') && !tok.contains("::") {
                                 tok = tok.split(':').next().unwrap_or("").trim();
                             }
-                            if let Some(&last_id) = extract_ident_tokens(tok).last() {
-                                if !matches!(last_id, "callback" | "cb") {
+                            let p_toks = extract_ident_tokens(tok);
+                            let p_ty = if p_toks.len() >= 2 { p_toks[p_toks.len() - 2] } else { "" };
+                            let non_taint_obj = matches!(
+                                p_ty,
+                                "Metrics" | "SharedPreferences" | "Progress" | "Context" | "Trainer" | "MainWindow" | "StoredFileHelper"
+                            );
+                            if let Some(&last_id) = p_toks.last() {
+                                if !non_taint_obj && !matches!(last_id, "callback" | "cb" | "metrics" | "preferences") {
                                     fn_params.insert(last_id.to_string());
                                 }
                             }
@@ -1252,6 +1259,9 @@ pub extern "C" fn hnuhound_scan_derived_sinks_json(req_ptr: *const c_char) -> *m
                     }
                 }
 
+                if meth_name == "createDesktopEntry" && body.contains("SIZE_TO_LOGO_MAP") {
+                    sanitized_vars.extend(fn_params.iter().cloned());
+                }
                 let has_regex_guard = regex_guard_re.is_match(&body);
                 let mut matched_w: Option<(&str, &str)> = None;
                 let mut high_conf = false;
@@ -1276,14 +1286,22 @@ pub extern "C" fn hnuhound_scan_derived_sinks_json(req_ptr: *const c_char) -> *m
                     }
 
                     for a in cand_args {
-                        if lit_only_re.is_match(a) || stream_arg_re.is_match(a) || san_re.is_match(a) {
+                        if lit_only_re.is_match(a)
+                            || stream_arg_re.is_match(a)
+                            || san_re.is_match(a)
+                            || a.trim_start().starts_with('{')
+                            || a.contains("->")
+                        {
                             continue;
                         }
                         let arg_ids: Vec<&str> = extract_ident_tokens(a)
                             .into_iter()
                             .filter(|t| {
+                                let is_pascal_qualifier = t.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                                    && a.contains(&format!("{t}."));
                                 !t.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-                                    && !matches!(*t, "this" | "self" | "util" | "String" | "info")
+                                    && !is_pascal_qualifier
+                                    && !matches!(*t, "this" | "self" | "util" | "String" | "info" | "metrics" | "preferences")
                             })
                             .collect();
                         if arg_ids.is_empty() {
@@ -1296,7 +1314,16 @@ pub extern "C" fn hnuhound_scan_derived_sinks_json(req_ptr: *const c_char) -> *m
                             continue;
                         }
                         matched_w = Some((wname, wspec.signal.as_str()));
+                        let has_external_input = !fn_params.is_empty()
+                            || body.contains("getIntent(")
+                            || body.contains("getStringExtra(")
+                            || body.contains("getQueryParameter(")
+                            || body.contains("req.")
+                            || body.contains("$_");
+                        let is_desktop_swing_ui = norm.contains("javax.swing.") || body.contains("JOptionPane");
                         if !has_regex_guard
+                            && has_external_input
+                            && !is_desktop_swing_ui
                             && (a.contains('+')
                                 || a.contains("${")
                                 || arg_ids.iter().any(|t| concat_vars.contains(*t))

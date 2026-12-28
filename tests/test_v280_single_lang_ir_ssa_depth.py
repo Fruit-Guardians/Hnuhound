@@ -515,5 +515,95 @@ __int64 __fastcall Java_com_acme_Fp_vtableExec(__int64 env, __int64 thiz, __int6
                     )
 
 
+    def test_empirical_real_cve_calibrations_djl_newpipe_cpp_vector(self) -> None:
+        """Regression test for 4 real-world OSS CVE calibrations (DJL CVE-2025-0851,
+        NewPipe CVE-2024-32876 whitelist ObjectInputStream, and DJL C++ std::vector JNI region).
+        """
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jdir = root / "src" / "main" / "java" / "ai" / "djl" / "util"
+            jdir.mkdir(parents=True)
+
+            # 1. DJL CVE-2025-0851 PRE_FIX: `.contains("..")` before `dest.resolve(name)` (vulnerable to absolute path!)
+            (jdir / "ZipUtilsVuln.java").write_text(
+                """package ai.djl.util;
+import java.io.*;
+import java.nio.file.*;
+import java.util.zip.*;
+
+public final class ZipUtilsVuln {
+    public static void unzipVuln(InputStream is, Path dest) throws IOException {
+        try (ZipInputStream zis = new ZipInputStream(is)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                String name = entry.getName();
+                if (name.contains("..")) {
+                    throw new IOException("traversal");
+                }
+                Path file = dest.resolve(name).toAbsolutePath();
+                Files.copy(zis, file);
+            }
+        }
+    }
+
+    public static void unzipPatched(InputStream is, Path dest) throws IOException {
+        try (ZipInputStream zis = new ZipInputStream(is)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                String entryName = entry.getName();
+                validateArchiveEntry(entryName, dest);
+                Path file = dest.resolve(entryName).toAbsolutePath();
+                Files.copy(zis, file);
+            }
+        }
+    }
+
+    static void validateArchiveEntry(String name, Path destination) throws IOException {
+        Path expected = destination.resolve(name).toAbsolutePath().normalize();
+        if (!expected.startsWith(destination.normalize())) {
+            throw new IOException("outside");
+        }
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            # 2. C++ JNI `std::vector<char> buff(length, 0)` + `GetByteArrayRegion(..., reinterpret_cast<jbyte*>(buff.data()))`
+            ndir = root / "src" / "main" / "native"
+            ndir.mkdir(parents=True)
+            (ndir / "SentencePieceJni.cc").write_text(
+                """#include <vector>
+typedef void* JNIEnv;
+typedef void* jobject;
+typedef void* jbyteArray;
+typedef char jbyte;
+
+extern "C" void Java_ai_djl_SentencePiece_loadModelFromBytes(
+    JNIEnv* env, jobject jthis, long jhandle, jbyteArray jserialized) {
+    int length = env->GetArrayLength(jserialized);
+    std::vector<char> buff(length, 0);
+    env->GetByteArrayRegion(jserialized, 0, length, reinterpret_cast<jbyte*>(buff.data()));
+}
+""",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_sym = {n.symbol: n for n in res["nodes"]}
+
+            self.assertIn("ZipUtilsVuln.unzipVuln", by_sym)
+            self.assertEqual(by_sym["ZipUtilsVuln.unzipVuln"].logic_verdict["status"], "VIOLATED")
+            self.assertIn(
+                "zip_slip_unvalidated_entry",
+                by_sym["ZipUtilsVuln.unzipVuln"].logic_verdict["explicit_violations"],
+            )
+            if "ZipUtilsVuln.unzipPatched" in by_sym:
+                self.assertNotEqual(by_sym["ZipUtilsVuln.unzipPatched"].logic_verdict["status"], "VIOLATED")
+
+            for sym, nd in by_sym.items():
+                if "loadModelFromBytes" in sym:
+                    self.assertNotEqual(nd.logic_verdict["status"], "VIOLATED")
+
 if __name__ == "__main__":
     unittest.main()

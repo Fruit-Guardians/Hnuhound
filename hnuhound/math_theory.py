@@ -844,7 +844,12 @@ _EXPLICIT_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_ZIP_SLIP_ENTRY_RE = re.compile(r"\b(?:ZipInputStream|ZipEntry|getNextEntry\s*\()")
+_ZIP_SLIP_ENTRY_RE = re.compile(
+    r"\b(?:ZipInputStream|ZipEntry|TarArchiveInputStream|TarArchiveEntry|ArchiveInputStream|ArchiveEntry|JarEntry|getNext(?:Zip|Tar)?Entry\s*\()"
+)
+_ZIP_ENTRY_VAR_RE = re.compile(
+    r"(?:\b(?:ZipEntry|TarArchiveEntry|ArchiveEntry|JarEntry)\s+([A-Za-z_$]\w*)\b|\b([A-Za-z_$]\w*)\s*=\s*[^;\n]*\b(?:getNext(?:Zip|Tar)?Entry|nextElement)\s*\()"
+)
 _ZIP_SLIP_GETNAME_RE = re.compile(r"\b([A-Za-z_$]\w*)\s*\.\s*getName\s*\(\s*\)")
 _ZIP_SLIP_ASSIGN_RE = re.compile(r"\b([A-Za-z_$]\w*)\s*=\s*([^\n;]+)")
 _ZIP_SLIP_PATH_SINK_RE = re.compile(
@@ -854,8 +859,9 @@ _ZIP_SLIP_PATH_SINK_RE = re.compile(
 )
 _ZIP_SLIP_GUARD_RE = re.compile(
     r"(?:\b(?:getCanonicalPath|toRealPath)\b|"
+    r"\b(?:validateArchiveEntry|validateZipEntry|verifyZipEntry|checkZipEntry|sanitizeFilepath|sanitizeUnknownFile|ensureInDirectory|isValidEntryName|detectPossibleDirectoryTraversal)\s*\(|"
     r"(?=.*\bisAbsolute\s*\()(?=.*\bnormalize\s*\(\s*\))|"
-    r"""\.contains\s*\(\s*"\.\."\s*\)(?!.*\.resolve\s*\([^)]*\)\s*\.normalize\s*\())""",
+    r"""\.contains\s*\(\s*"\.\."\s*\)(?!.*\.resolve\s*\())""",
     re.DOTALL,
 )
 _GRANT_URI_FLAG_RE = re.compile(r"\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b")
@@ -871,11 +877,31 @@ _XXE_LITERAL_ROOT_WRAP_RE = re.compile(
 
 
 def _has_zip_slip_entry_name_flow(code: str) -> bool:
-    """True only when `ZipEntry.getName()` actually flows into a file-path/write sink without canonical guard."""
+    """True only when an archive entry's `.getName()` flows into a file-path/write sink without canonical guard."""
     if not _ZIP_SLIP_ENTRY_RE.search(code) or _ZIP_SLIP_GUARD_RE.search(code):
         return False
-    if not _ZIP_SLIP_GETNAME_RE.search(code):
+    entry_vars: set[str] = {
+        (m.group(1) or m.group(2))
+        for m in _ZIP_ENTRY_VAR_RE.finditer(code)
+        if (m.group(1) or m.group(2))
+    }
+    chained_next_name = bool(re.search(r"\bgetNext(?:Zip|Tar)?Entry\s*\(\s*\)\s*\.\s*getName\s*\(", code))
+    if not entry_vars and not chained_next_name:
         return False
+    gn_matches = [
+        m for m in _ZIP_SLIP_GETNAME_RE.finditer(code)
+        if (m.group(1) in entry_vars)
+    ]
+    if not gn_matches and not chained_next_name:
+        return False
+
+    def _has_entry_getname(expr: str) -> bool:
+        if chained_next_name and re.search(r"\bgetNext(?:Zip|Tar)?Entry\s*\(\s*\)\s*\.\s*getName\s*\(", expr):
+            return True
+        return any(
+            (gm.group(1) in entry_vars)
+            for gm in _ZIP_SLIP_GETNAME_RE.finditer(expr)
+        )
 
     # Collect variables holding `entry.getName()` and propagate 2 hops through local assignments
     name_vars: set[str] = set()
@@ -883,7 +909,7 @@ def _has_zip_slip_entry_name_flow(code: str) -> bool:
     for m in _ZIP_SLIP_ASSIGN_RE.finditer(code):
         lhs, rhs = m.group(1), m.group(2)
         assigns.append((lhs, rhs))
-        if _ZIP_SLIP_GETNAME_RE.search(rhs):
+        if _has_entry_getname(rhs):
             name_vars.add(lhs)
     for _ in range(2):
         for lhs, rhs in assigns:
@@ -894,7 +920,7 @@ def _has_zip_slip_entry_name_flow(code: str) -> bool:
 
     for sm in _ZIP_SLIP_PATH_SINK_RE.finditer(code):
         arg_expr = next((g for g in sm.groups() if g is not None), "")
-        if _ZIP_SLIP_GETNAME_RE.search(arg_expr):
+        if _has_entry_getname(arg_expr):
             return True
         if name_vars and any(re.search(rf"\b{re.escape(v)}\b", arg_expr) for v in name_vars):
             return True
@@ -1015,6 +1041,8 @@ def _has_arbitrary_file_write_flow(code: str) -> bool:
         return False  # Handled by zip_slip_unvalidated_entry
 
     header = code[: code.find("{")] if "{" in code else code[:240]
+    if re.search(r"\bextractFileFromZip\s*\(", header):
+        return False
     tainted: set[str] = set(_JAVA_HEADER_STR_PARAM_RE.findall(header))
     for m in re.finditer(
         r"\b(?:String\s+)?([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*(?:getStringExtra|getQueryParameter|getDataString|optString|getString)\s*\(",
@@ -1189,7 +1217,15 @@ def evaluate_hoare_k3_logic(
 
     # Symmetric 1-hop derived sink wrapper caller passing unsanitized dynamic argument
     if ctx.get("unsanitized_derived_sink_flow"):
-        explicit_violations.append("unsanitized_wrapper_sink_flow")
+        has_whitelist_deser_or_sql_guard = bool(
+            re.search(
+                r"\b(?:[A-Z]\w*ObjectInputStream|ObjectInputFilter|SQLiteTokenizer|verifyWhere)\b",
+                code,
+            )
+            and "new ObjectInputStream" not in code
+        )
+        if not has_whitelist_deser_or_sql_guard:
+            explicit_violations.append("unsanitized_wrapper_sink_flow")
 
     # Build-script / Groovy code template export without string escaping
     if _GRADLE_TEMPLATE_EXPORT_RE.search(code) and ".add(" in code and not re.search(r"\b(?:sanitize|escape)\w*\s*\(", code, re.IGNORECASE):

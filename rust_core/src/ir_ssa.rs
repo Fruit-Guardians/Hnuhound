@@ -1551,6 +1551,32 @@ impl<'a> SsaBuilder<'a> {
             }
         }
 
+        // 1b. C++ RAII dynamic buffer constructor (`std::vector<char> buff(length, 0)`, `std::string s(len, '\0')`)
+        if !self.is_java && (stmt.contains("vector<") || stmt.contains("string ")) && !stmt.contains('=') {
+            static CPP_VEC_DECL_RE: OnceLock<Regex> = OnceLock::new();
+            let vdre = CPP_VEC_DECL_RE.get_or_init(|| {
+                Regex::new(
+                    r"^(?:const\s+)?(?:std::)?(?:vector\s*<[^>;]+>|basic_string\s*<[^>;]+>|string)\s+([A-Za-z_]\w*)\s*\(\s*([^,);
+]+)",
+                )
+                .unwrap()
+            });
+            if let Some(vc) = vdre.captures(stmt) {
+                let vname = vc[1].to_string();
+                let sz_v = self.lower_expr_text(&vc[2], bb, env, line);
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::AllocDynamic {
+                    dst,
+                    size_val: sz_v,
+                    mul_scale: 1,
+                    add_offset: 0,
+                    wraps_32bit: false,
+                });
+                self.bind_var(env, &vname, dst);
+                return;
+            }
+        }
+
         // 2. Top-level assignment (`lhs = rhs`, `lhs += rhs`, `*(_QWORD *)(a1 + 24) = rhs`, `*p = rhs`, `arr[0] = rhs`, `Type lhs = rhs`)
         if let Some((lhs_raw, op_plus, rhs_raw)) = split_top_level_assignment(stmt) {
             let lhs = lhs_raw.trim();
@@ -1758,6 +1784,18 @@ impl<'a> SsaBuilder<'a> {
             if let Some(after_cast) = strip_leading_c_cast(expr) {
                 expr = after_cast.trim();
                 continue;
+            }
+            if let Some(cpp_c) = expr
+                .strip_prefix("reinterpret_cast<")
+                .or_else(|| expr.strip_prefix("static_cast<"))
+                .or_else(|| expr.strip_prefix("const_cast<"))
+            {
+                if let Some(gt) = cpp_c.find(">(") {
+                    if cpp_c.ends_with(')') && matching_outer_parens(&cpp_c[gt + 1..]) {
+                        expr = cpp_c[gt + 2..cpp_c.len() - 1].trim();
+                        continue;
+                    }
+                }
             }
             break;
         }
@@ -2459,7 +2497,7 @@ impl<'a> SsaBuilder<'a> {
                 let buf_idx = base_idx + 3;
                 if let (Some(src_v), Some(buf_name)) = (src_opt, arg_strs.get(buf_idx)) {
                     let btrim = buf_name.trim();
-                    let old_buf_v = env.get(btrim).copied();
+                    let old_buf_v = env.get(btrim).copied().or_else(|| arg_vids.get(buf_idx).copied());
                     // Check if tainted length flows into fixed output buffer!
                     if let Some(lv) = len_opt {
                         if !self.is_const_val[lv] {
@@ -4896,6 +4934,12 @@ fn evaluate_function_ssa(
                                     ret_fact.origins.extend(facts[*rv].origins.iter().cloned());
                                     ret_fact.guards |= facts[*rv].guards;
                                     ret_fact.taint_atoms.extend(facts[*rv].taint_atoms.iter().cloned());
+                                }
+                                if matches!(callee_name.as_str(), "data" | "c_str") && !facts[*rv].alloc_sized_by.is_empty() {
+                                    ret_fact.alloc_sized_by.extend(facts[*rv].alloc_sized_by.iter().cloned());
+                                    ret_fact.alloc_wraps_32bit |= facts[*rv].alloc_wraps_32bit;
+                                    ret_fact.alloc_mul_scale = facts[*rv].alloc_mul_scale;
+                                    ret_fact.alloc_add_offset = facts[*rv].alloc_add_offset;
                                 }
                             }
                             facts[*d] = ret_fact;
