@@ -399,6 +399,21 @@ VIOLATION_IMPACT: dict[str, float] = {
     "tls_trust_all_or_proceed": 74.0,
     "tls_verification_disabled": 78.0,
     "unbounded_archive_inflate_loop": 72.0,
+    "js_template_cmd_injection": 96.0,
+    "unsanitized_wrapper_sink_flow": 94.0,
+    "mvc_idor_param_source_mismatch": 92.0,
+    "content_provider_sql_where_concat": 91.0,
+    "nio_resolve_missing_is_absolute_guard": 90.0,
+    "glob_deny_matchbase_bypass": 88.0,
+    "template_code_unescaped_export": 90.0,
+    "session_read_missing_expiry_check": 86.0,
+    "partial_null_guard_deref": 84.0,
+    "java_unfiltered_object_deserialization": 95.0,
+    "incomplete_dotdot_prefix_only_guard": 90.0,
+    "hardcoded_android_data_dir_bypass": 89.0,
+    "provider_display_name_path_traversal": 89.0,
+    "unvalidated_file_scheme_uri_upload": 88.0,
+    "implicit_mutable_pending_intent": 88.0,
 }
 
 
@@ -800,8 +815,10 @@ _EXPLICIT_VIOLATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "sql_string_concat",
         re.compile(
-            # Match dynamic lowercase/camelCase variable concat (skip ALL_CAPS schema constants like TABLE_NAME)
-            r"\b(?:rawQuery|execSQL|executeQuery|createNativeQuery|mysqli?_query|->query)\s*\([^;\n]*(?:\+\s*(?![A-Z][A-Z0-9_]{2,}\b)[a-z_$][A-Za-z0-9_$]*|\.\s*\$|\$\{)"
+            # Match dynamic lowercase/camelCase variable concat (skip ALL_CAPS schema constants & DDL/PRAGMA)
+            r"\b(?:rawQuery|execSQL|executeQuery|createNativeQuery|mysqli?_query|->query)\s*\("
+            r"(?![^;\n]{0,120}\b(?:PRAGMA\s+table_info|CREATE\s+(?:VIRTUAL\s+)?TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b)"
+            r"[^;\n]*(?:\+\s*(?![A-Z][A-Z0-9_]{2,}\b)[a-z_$][A-Za-z0-9_$]*|\.\s*\$|\$\{)"
         ),
     ),
     (
@@ -822,8 +839,10 @@ _ZIP_SLIP_PATH_SINK_RE = re.compile(
     r"\bFileOutputStream\s*\(([^)\n]{1,180})\)|\bFiles\.copy\s*\(([^)\n]{1,220})\))"
 )
 _ZIP_SLIP_GUARD_RE = re.compile(
-    r"(?:\b(?:getCanonicalPath|toRealPath|normalize\s*\(\s*\)\s*\.startsWith)\b|"
-    r"""\.contains\s*\(\s*"\.\."\s*\))"""
+    r"(?:\b(?:getCanonicalPath|toRealPath)\b|"
+    r"(?=.*\bisAbsolute\s*\()(?=.*\bnormalize\s*\(\s*\))|"
+    r"""\.contains\s*\(\s*"\.\."\s*\)(?!.*\.resolve\s*\([^)]*\)\s*\.normalize\s*\())""",
+    re.DOTALL,
 )
 _GRANT_URI_FLAG_RE = re.compile(r"\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b")
 _INTENT_REDIRECT_SRC_RE = re.compile(r"\b(?:getIntent|getParcelableExtra|Intent\.parseUri|setResult)\s*\(")
@@ -1014,6 +1033,84 @@ def _has_arbitrary_file_write_flow(code: str) -> bool:
     return False
 
 
+_SCHEMA_MIGRATION_METHODS: frozenset[str] = frozenset(
+    {"onCreate", "onUpgrade", "onDowngrade", "checkIfColumnExists"}
+)
+_PROVIDER_WHERE_CONCAT_RE = re.compile(
+    r"\b(?:db|mDb|database|writableDatabase|readableDatabase|sDb)\s*\.\s*(?:delete|update|query)\s*\("
+    r"[^;]{0,320}\+\s*(?:\([^;]{0,120}\b(?:where|selection)\b|[a-z]\w*\.(?:getPathSegments|getLastPathSegment)|where\b|selection\b)",
+    re.DOTALL,
+)
+_PROVIDER_QB_UNVALIDATED_RE = re.compile(
+    r"\bSQLiteQueryBuilder\b[\s\S]{0,1600}?\.query\s*\([^;]{0,240}\b(?:selection|sortOrder)\b"
+)
+_PROVIDER_WHERE_GUARD_RE = re.compile(
+    r"\b(?:verifyWhere|SQLiteTokenizer|setStrict\s*\(\s*true\s*\)|setStrictGrammar\s*\(\s*true\s*\))\b"
+)
+_NIO_RESOLVE_NORMALIZE_RE = re.compile(
+    r"\b([A-Za-z_$][\w$]*)\s*\.\s*resolve\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\.\s*normalize\s*\(\s*\)"
+)
+_JS_TEMPLATE_EXEC_RE = re.compile(
+    r"\b(?:execSync|exec|spawnSync)\s*\(\s*`[^`]{0,240}\$\{\s*([A-Za-z_$][\w$]*)\s*\}[^`]*`"
+)
+_JS_SHELL_SANITIZER_RE = re.compile(
+    r"\b(?:sanitizeShellString|shellEscape|escapeshellarg|escapeShell|quote)\s*\(",
+    re.IGNORECASE,
+)
+_PHP_AUTH_ENTITY_RE = re.compile(r"\$([a-zA-Z_]\w*)\s*=\s*\$this->get([A-Z]\w*)\s*\(\s*\)")
+_PHP_FORM_VALUES_RE = re.compile(
+    r"\$([a-zA-Z_]\w*)\s*=\s*(?:\$this->request->getValues\s*\(\s*\)|\$request->(?:all|post|input)\s*\(\s*\)|\$_POST\b)"
+)
+_C_PTR_PARAM_RE = re.compile(r"\b(?:const\s+)?(?:unsigned\s+)?(?:char|uint8_t|void)\s*\*\s*([A-Za-z_]\w*)\b")
+_GRADLE_TEMPLATE_EXPORT_RE = re.compile(r"fromResources?\s*\([^;\n)]{1,120}\.gradle\.tmpl['\"]")
+
+
+def _has_c_partial_null_guard_deref(code: str) -> bool:
+    """Detect C functions that NULL-check some pointer precondition yet dereference an unchecked pointer param."""
+    brace = code.find("{")
+    if brace == -1:
+        return False
+    header, body = code[:brace], code[brace + 1 :]
+    ptr_params = _C_PTR_PARAM_RE.findall(header)
+    if not ptr_params:
+        return False
+    if not re.search(r"\b(?:NULL|nullptr)\b", body):
+        return False
+    for p in ptr_params:
+        sink_m = re.search(rf"\b(?:strlen|strcpy|strncpy|strcat|strdup|cJSON_strdup|memcpy|strcmp)\s*\([^;\n]*(?<![>.])\b{re.escape(p)}\b", body)
+        if sink_m is None:
+            continue
+        prefix = body[: sink_m.start()]
+        guarded = bool(
+            re.search(
+                rf"(?:(?<![>.])\b{re.escape(p)}\s*(?:==|!=)\s*(?:NULL|nullptr|0)\b|(?:NULL|nullptr|0)\s*(?:==|!=)\s*(?<![>.])\b{re.escape(p)}\b|!\s*(?<![>.])\b{re.escape(p)}\b|if\s*\(\s*(?<![>.])\b{re.escape(p)}\s*\))",
+                prefix,
+            )
+        )
+        if not guarded:
+            return True
+    return False
+
+
+def _has_php_mvc_idor_param_mismatch(code: str) -> bool:
+    """Detect Controller actions loading `$entity = $this->getEntity()` but mutating `$values['entity_id']`."""
+    em = _PHP_AUTH_ENTITY_RE.search(code)
+    vm = _PHP_FORM_VALUES_RE.search(code)
+    if em is None or vm is None:
+        return False
+    entity_var, entity_type = em.group(1), em.group(2).lower()
+    vals_var = vm.group(1)
+    id_key = f"{entity_type}_id"
+    return bool(
+        re.search(
+            rf"->\s*(?:add|update|remove|delete|save|create|set|assign|grant)\w*\s*\([^;\n]*\${re.escape(vals_var)}\s*\[\s*['\"]{re.escape(id_key)}['\"]\s*\]",
+            code,
+            re.IGNORECASE,
+        )
+        and entity_var != vals_var
+    )
+
+
 def evaluate_hoare_k3_logic(
     code: str,
     signals: list[str],
@@ -1021,11 +1118,104 @@ def evaluate_hoare_k3_logic(
     *,
     method_name: str = "",
     is_exposed_entry: bool = False,
+    context: dict[str, Any] | None = None,
 ) -> LogicVerdict:
     """Evaluate Hoare safety obligations in Kleene's 3-valued logic K3 + RoleCast/Quantifier rules."""
+    ctx = context or {}
     explicit_violations: list[str] = [
-        name for name, pat in _EXPLICIT_VIOLATION_PATTERNS if pat.search(code)
+        name
+        for name, pat in _EXPLICIT_VIOLATION_PATTERNS
+        if pat.search(code)
+        and not (name == "sql_string_concat" and method_name in _SCHEMA_MIGRATION_METHODS)
     ]
+
+    # Android ContentProvider dynamic WHERE/selection concatenation or unvalidated SQLiteQueryBuilder forwarding
+    if "sql_provider" in signals and method_name not in _SCHEMA_MIGRATION_METHODS:
+        is_private_provider_helper_guarded = bool(
+            ctx.get("file_has_provider_where_guard")
+            and re.match(r"\s*(?:\d+\s*:\s*)?(?:@\w+(?:\([^)]*\))?\s+)*private\b", code)
+        )
+        if not _PROVIDER_WHERE_GUARD_RE.search(code) and not is_private_provider_helper_guarded:
+            if _PROVIDER_WHERE_CONCAT_RE.search(code) or (is_exposed_entry and _PROVIDER_QB_UNVALIDATED_RE.search(code)):
+                explicit_violations.append("content_provider_sql_where_concat")
+
+    # Java NIO Path.resolve(entry).normalize().startsWith(base) bypass when entry is absolute or equals base
+    nio_m = _NIO_RESOLVE_NORMALIZE_RE.search(code)
+    if nio_m and f".startsWith({nio_m.group(1)})" in code:
+        if not re.search(r"\b(?:isAbsolute|getCanonicalPath|getCanonicalFile|toRealPath)\s*\(", code):
+            explicit_violations.append("nio_resolve_missing_is_absolute_guard")
+
+    # JS template-literal OS command interpolation without shell sanitization
+    if "command_exec" in signals:
+        for jm in _JS_TEMPLATE_EXEC_RE.finditer(code):
+            interp_var = jm.group(1)
+            prefix = code[: jm.start()]
+            if not _JS_SHELL_SANITIZER_RE.search(prefix) and " Sanitized" not in interp_var and "sanitized" not in interp_var.lower():
+                explicit_violations.append("js_template_cmd_injection")
+                break
+
+    # Glob deny-list bypass (`matchBase: true` fails to match multi-segment directory patterns)
+    if (ctx.get("file_glob_matchbase_true") or re.search(r"\bmatchBase\s*:\s*true\b", code)) and (
+        "fs.deny" in code or "isMatch(" in code
+    ):
+        explicit_violations.append("glob_deny_matchbase_bypass")
+
+    # C/C++ partial NULL-guard asymmetry before string/memory dereference
+    if ("unsafe_mem_copy" in signals or "alloc_lifecycle" in signals) and _has_c_partial_null_guard_deref(code):
+        explicit_violations.append("partial_null_guard_deref")
+
+    # PHP MVC IDOR: URL-authorized resource vs raw POST body resource_id in Model mutation
+    if _has_php_mvc_idor_param_mismatch(code):
+        explicit_violations.append("mvc_idor_param_source_mismatch")
+
+    # PHP SessionHandler::read missing session expiry (`expire_at` / `ttl` / `lifetime`) check
+    if method_name == "read" and re.search(r"\$this->db->table\s*\([^)]*\)\s*->\s*eq\s*\(\s*['\"]id['\"]\s*,\s*\$session", code):
+        if not re.search(r"\b(?:expire|expires|expired|ttl|lifetime|valid_until)\w*\b", code, re.IGNORECASE):
+            explicit_violations.append("session_read_missing_expiry_check")
+
+    # Symmetric 1-hop derived sink wrapper caller passing unsanitized dynamic argument
+    if ctx.get("unsanitized_derived_sink_flow"):
+        explicit_violations.append("unsanitized_wrapper_sink_flow")
+
+    # Build-script / Groovy code template export without string escaping
+    if _GRADLE_TEMPLATE_EXPORT_RE.search(code) and ".add(" in code and not re.search(r"\b(?:sanitize|escape)\w*\s*\(", code, re.IGNORECASE):
+        explicit_violations.append("template_code_unescaped_export")
+
+    # Android/Java Untrusted ObjectInputStream.readObject() without ObjectInputFilter or custom resolveClass subclass
+    if "deserialization_reflect" in signals and re.search(r"\bObjectInputStream\b", code) and re.search(r"\.readObject\s*\(", code):
+        if not re.search(r"\b(?:ObjectInputFilter|setObjectInputFilter|resolveClass|ValidatingObjectInputStream|Whitelist|Allowlist)\b", code, re.IGNORECASE):
+            explicit_violations.append("java_unfiltered_object_deserialization")
+
+    # Archive/Path validator checking ONLY prefix `startsWith("../")` / `startsWith("..\\")` (bypassed by `dir/../../etc`)
+    if re.search(r'startsWith\s*\(\s*"\.\.[\\/]"', code):
+        if not re.search(r'(?:\.contains\s*\(\s*"\.\."|\b(?:getCanonicalPath|getCanonicalFile|toRealPath|normalize)\s*\(|\.split\s*\(\s*"/")', code):
+            explicit_violations.append("incomplete_dotdot_prefix_only_guard")
+
+    # Android hardcoded `/data/data/` prefix check (bypassed via multi-user `/data/user/0/<pkg>/` alias or symlinks)
+    if re.search(r'(?:startsWith|contains)\s*\(\s*"/data/data/?"\s*\)', code):
+        if not re.search(r'(?:/data/user|getDataDir\s*\(|dataDir\b|getCanonicalPath\s*\()', code):
+            explicit_violations.append("hardcoded_android_data_dir_bypass")
+
+    # Android external `file://` URI scheme upload/forwarding without canonical sandbox dataDir confinement
+    if re.search(r'(?:SCHEME_FILE\s*\.\s*equals|"file"\s*\.\s*equals(?:IgnoreCase)?)\s*\([^;\n)]{1,80}getScheme\s*\(', code):
+        if re.search(r"\.getPath\s*\(", code) and not re.search(r"\b(?:getCanonicalPath|getCanonicalFile|toRealPath|getDataDir|dataDir)\b", code):
+            explicit_violations.append("unvalidated_file_scheme_uri_upload")
+
+    # Android CWE-927 Implicit + Mutable PendingIntent Hijacking (empty/action-only Intent + missing FLAG_IMMUTABLE)
+    if "mutable_pending_intent" in signals and "FLAG_IMMUTABLE" not in code:
+        for im in re.finditer(r'\b(?:Intent\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+)?Intent\s*\(\s*(?:"[^"]*"|[A-Z][A-Z0-9_.]*)?\s*\)', code):
+            ivar = im.group(1)
+            if re.search(rf"\bPendingIntent\.get(?:Activity|Broadcast|Service|ForegroundService)\s*\([^;]*\b{re.escape(ivar)}\b", code):
+                if not re.search(rf"\b{re.escape(ivar)}\s*\.\s*(?:setComponent|setClass|setClassName|setPackage)\s*\(", code):
+                    explicit_violations.append("implicit_mutable_pending_intent")
+                    break
+
+    # Android ContentProvider DISPLAY_NAME / external filename joined into cacheDir/filesDir without basename/canonical confinement
+    if "path_file_zip" in signals and re.search(r"\b(?:getFileNameFromContentProvider|DISPLAY_NAME)\b", code):
+        if re.search(r"\bFile\s*\([^;\n]{0,80}(?:cacheDir|getCacheDir|filesDir|getFilesDir)\b", code):
+            if not re.search(r"\b(?:getCanonicalPath|withFileNameSafe|sanitizeFileName|FilenameUtils\.getName)\b|File\s*\([^)]+\)\.(?:name|getName)\b", code):
+                explicit_violations.append("provider_display_name_path_traversal")
+
 
     # Formal logic: universal-quantifier name (`*ForAll*`) vs existential loop (`return true` on first hit)
     if method_name and _QUANTIFIER_ALL_NAME_RE.search(method_name) and _LOOP_EARLY_TRUE_RE.search(code):
@@ -1064,8 +1254,6 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("android_intent_grant_uri_redirect")
 
     # Java XXE: XML parser factory without disallow-doctype-decl / FEATURE_SECURE_PROCESSING
-    # (Skip when input is wrapped inside a hardcoded XML root tag like `"<root>" + xml + "</root>"`,
-    #  where DOCTYPE prolog injection is syntactically impossible.)
     if _XXE_FACTORY_RE.search(code) and not _XXE_GUARD_RE.search(code) and not _XXE_LITERAL_ROOT_WRAP_RE.search(code):
         explicit_violations.append("java_xxe_insecure_factory")
 
@@ -1142,7 +1330,7 @@ _AUTH_CHECK_BODY_RE = re.compile(
     r"\b(?:VerifyPermission|VerifyCallingPermission\w*|CheckPermission|CheckCallingPermission|"
     r"VerifySystemApp|IsSystemApp|VerifyCallingBundleSdkVersion|GetCallingUid|GetCallingTokenId|"
     r"checkCallingPermission|enforceCallingPermission|requireAuth|isAuthenticated|isAdmin|"
-    r"checkRole|hasPermission|authorize|jwt\.verify)\b"
+    r"checkRole|hasPermission|authorize|jwt\.verify|checkCSRFForm|checkCSRFParam|validateCsrf|verifyCsrfToken)\b"
 )
 _ROLE_CLASS_HINT_RE = re.compile(
     r"(?:Host|Service|Impl|Stub|Controller|Manager|Handler|Router|Api|Endpoint|Provider)",

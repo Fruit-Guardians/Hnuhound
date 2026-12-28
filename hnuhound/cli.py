@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .cpp_parser import parse_cpp_file
+from .derived_sinks import promote_unsanitized_sink_wrapper_callers
 from .cybernetics import load_belief_state, load_runtime_observations, save_belief_state
 from .data_pipeline import load_exclude_patterns
 from .fs_walk import index_sources
@@ -153,6 +154,7 @@ def run_preprocess(
 
     rel_files: list[str] = []
     all_nodes: list[SurfaceNode] = []
+    indexed_file_entries: list[tuple[Path, str]] = []
     total_java = 0
     total_kt = 0
     total_c = 0
@@ -280,6 +282,7 @@ def run_preprocess(
         )
         for fpath, r_local, r_global in zip(java_kt_files, java_local_list, java_global_list):
             rel_files.append(r_global)
+            indexed_file_entries.append((fpath, r_global))
             if java_ast_res is not None:
                 ast_m = java_ast_res["ast_spans"].get(r_local)
                 bmap = java_ast_res["brace_maps"].get(r_local)
@@ -324,6 +327,7 @@ def run_preprocess(
         )
         for fpath, r_local, r_global in zip(idx.all_c_cpp_files, cpp_local_list, cpp_global_list):
             rel_files.append(r_global)
+            indexed_file_entries.append((fpath, r_global))
             if cpp_ast_res is not None:
                 ast_m = cpp_ast_res["ast_spans"].get(r_local)
                 bmap = cpp_ast_res["brace_maps"].get(r_local)
@@ -356,6 +360,7 @@ def run_preprocess(
         )
         for fpath, r_local, r_global in zip(idx.js_ts_files, js_local_list, js_global_list):
             rel_files.append(r_global)
+            indexed_file_entries.append((fpath, r_global))
             ast_m = js_ast_res["ast_spans"].get(r_local) if js_ast_res is not None else None
             parsed = parse_js_file(
                 fpath,
@@ -374,6 +379,7 @@ def run_preprocess(
         )
         for fpath, r_local, r_global in zip(idx.php_files, php_local_list, php_global_list):
             rel_files.append(r_global)
+            indexed_file_entries.append((fpath, r_global))
             ast_m = php_ast_res["ast_spans"].get(r_local) if php_ast_res is not None else None
             parsed = parse_php_file(
                 fpath,
@@ -383,6 +389,7 @@ def run_preprocess(
             )
             all_nodes.extend(parsed)
 
+    promote_unsanitized_sink_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
     total_before_selection = len(all_nodes)
     exclude_patterns = load_exclude_patterns(exclude_file=exclude_file, inline_patterns=exclude_nodes)
     runtime_obs = load_runtime_observations(runtime_traces)

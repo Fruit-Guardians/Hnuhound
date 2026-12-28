@@ -783,7 +783,7 @@ def run_demand_driven_cegar(
             repo_validators[vn] = "<indexed>"
     validators_already_indexed = bool(repo_validators) or str(
         getattr(symbol_table, "engine", "")
-    ).startswith("rust-rayon")
+    ).startswith("rust-")
     if rel_files:
         filtered_probe_names = sorted(
             m for m in probe_method_names if len(m) >= 6 and m not in _GENERIC_CROSS_FILE_METHODS
@@ -814,6 +814,21 @@ def run_demand_driven_cegar(
     observations: list[RuntimeObservation] = []
     channel_counts: Counter[str] = Counter()
     probed_ids: list[str] = []
+
+    precomputed_taint_chains: dict[tuple[str, str], list[list[str]]] = {}
+    if symbol_table is not None and hasattr(symbol_table, "batch_trace_multihop_taint_chains"):
+        batch_t_targets: list[tuple[str, str]] = []
+        for pd in probe_dicts:
+            pn = by_id.get(pd["node_id"])
+            if pn is not None and pn.method_name not in _GENERIC_CROSS_FILE_METHODS:
+                if len(pn.method_name) >= 6 or (1 <= len(pn.method_name) < 6 and bool(pn.class_name)):
+                    batch_t_targets.append((pn.class_name, pn.method_name))
+        if batch_t_targets:
+            precomputed_taint_chains = symbol_table.batch_trace_multihop_taint_chains(
+                batch_t_targets,
+                max_hops=4,
+                non_exported_classes=non_exported_classes,
+            )
 
     for pd in probe_dicts:
         n = by_id.get(pd["node_id"])
@@ -933,7 +948,7 @@ def run_demand_driven_cegar(
             channel_counts["const_member_invariant"] += 1
             node_cegar_notes.append(f"const_field:{','.join(const_fields[:2])}")
 
-        # Channel E (v1.9.0 / v1.14.0): Up-to-4-Hop Typed Backward Taint Chain (supports obfuscated short names via receiver types)
+        # Channel E (v1.9.0 / v2.5.0): Up-to-4-Hop Typed Backward Taint Chain (batch Rust Rayon pre-computed below)
         if (
             not any_tainted
             and symbol_table is not None
@@ -942,12 +957,7 @@ def run_demand_driven_cegar(
                 or (1 <= len(n.method_name) < 6 and bool(n.class_name) and n.method_name not in _GENERIC_CROSS_FILE_METHODS)
             )
         ):
-            taint_chains = symbol_table.trace_multihop_taint_chains(
-                n.class_name,
-                n.method_name,
-                max_hops=4,
-                non_exported_classes=non_exported_classes,
-            )
+            taint_chains = precomputed_taint_chains.get((n.class_name, n.method_name)) or []
             if taint_chains:
                 formatted_chains = [" -> ".join(ch) for ch in taint_chains]
                 n.context["cegar_taint_chains"] = formatted_chains

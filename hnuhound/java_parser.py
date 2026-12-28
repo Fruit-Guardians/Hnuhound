@@ -38,9 +38,17 @@ JAVA_METHOD_RE = re.compile(
     re.MULTILINE,
 )
 KOTLIN_FUN_RE = re.compile(
-    r"^[ \t]*(?:(?:public|protected|private|internal|override|open|final|suspend|inline|operator|infix|tailrec)\s+)*"
-    r"fun\s+(?:<[^<>;{}\r\n]{1,80}>\s+)?(?:[A-Za-z_][\w.]*\.)?([A-Za-z_]\w*)\s*"
-    r"\(([^;{}]{0,600})\)[^{;]{0,120}\{",
+    r"^[ \t]*(?:@[A-Za-z_]\w*(?:\([^)\n]{0,120}\))?\s+)*"
+    r"(?:(?:public|protected|private|internal|override|open|final|suspend|inline|operator|infix|tailrec|external)\s+)*"
+    r"fun\s+(?:<[^<>;{}]{1,120}>\s+)?(?:[A-Za-z_][\w.<>?*]*\.)?([A-Za-z_]\w*)\s*"
+    r"\(([^;{}]{0,800})\)[^{;=]{0,160}\{",
+    re.MULTILINE,
+)
+KOTLIN_EXPR_FUN_RE = re.compile(
+    r"^[ \t]*(?:@[A-Za-z_]\w*(?:\([^)\n]{0,120}\))?\s+)*"
+    r"(?:(?:public|protected|private|internal|override|open|final|suspend|inline|operator|infix|tailrec)\s+)*"
+    r"fun\s+(?:<[^<>;{}]{1,120}>\s+)?(?:[A-Za-z_][\w.<>?*]*\.)?([A-Za-z_]\w*)\s*"
+    r"\(([^;{}]{0,600})\)\s*(?::\s*[^=\n{]{1,80})?=\s*([^\n{][^\n]*(?:\n[ \t]+[^\n]+){0,6})",
     re.MULTILINE,
 )
 
@@ -91,10 +99,11 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         16.0,
         re.compile(
             r"\b(?:getData\s*\(\s*\)|getDataString\s*\(\s*\)|"
+            r"intent\.(?:data|dataString|extras)\b|"
             r"getStringExtra\s*\(|getParcelableExtra\s*\(|getSerializableExtra\s*\(|"
             r"getBundleExtra\s*\(|getByteArrayExtra\s*\(|getExtras\s*\(\s*\)|"
             r"getQueryParameter\s*\(|getQueryParameters\s*\(|Intent\.parseUri\s*\(|"
-            r"(?:startActivity(?:ForResult)?|setResult)\s*\([^;\n]{0,120}\bgetIntent\s*\()"
+            r"(?:startActivity(?:ForResult)?|setResult)\s*\([^;\n]{0,120}\b(?:getIntent\s*\(|intent\b))"
         ),
     ),
     (
@@ -104,11 +113,16 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"\b(?:ZipInputStream|ZipFile|getNextEntry\s*\(|"
             r"openFile\s*\(|openAssetFile\s*\(|openFileOutput\s*\(|"
             r"FileProvider|ParcelFileDescriptor\.open\s*\(|"
-            r"Paths\.get\s*\(|Path\.of\s*\(|Files\.(?:readAllBytes|write|copy|newInputStream|newOutputStream)\s*\(|"
+            r"Paths\.get\s*\(|Path\.of\s*\(|\.resolve\s*\([^;\n)]{1,120}\)\s*\.normalize\s*\(|"
+            r"Files\.(?:readAllBytes|write|copy|newInputStream|newOutputStream)\s*\(|"
             r"FileUtils\.(?:readFileToString|writeStringToFile|writeByteArrayToFile|copyFile)\s*\(|"
-            r"new\s+FileOutputStream\s*\(|new\s+FileWriter\s*\(|new\s+RandomAccessFile\s*\(|"
+            r"(?:new\s+)?FileOutputStream\s*\(|(?:new\s+)?FileWriter\s*\(|(?:new\s+)?RandomAccessFile\s*\(|"
             r"new\s+File\s*\([^;\n]{1,120}\+|"
-            r"new\s+File\s*\([^;\n,]{1,80},\s*(?![\"'])[A-Za-z_$][\w$.]*\s*\))"
+            r"(?:new\s+)?File\s*\([^;\n,]{1,80},\s*(?![\"'])[A-Za-z_$][\w$.]*\s*\)|"
+            r"fromResources?\s*\([^;\n)]{1,120}\.(?:gradle|groovy|sh|py|tmpl)\b|"
+            r"startsWith\s*\(\s*\"(?:\.\.[\\/]|/data/data/?)\"|"
+            r"SCHEME_FILE\s*\.\s*equals\s*\([^;\n)]{1,80}getScheme\s*\(|"
+            r"\"file\"\s*\.\s*equals(?:IgnoreCase)?\s*\([^;\n)]{1,80}getScheme\s*\()"
         ),
     ),
     (
@@ -117,7 +131,18 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:rawQuery\s*\(|execSQL\s*\(|executeQuery\s*\(|createStatement\s*\(|"
             r"createNativeQuery\s*\(|jdbcTemplate\.(?:query|execute|update)\s*\(|"
-            r"query\s*\([^;\n]{0,160}\+)"
+            r"SQLiteQueryBuilder\b|appendWhere\s*\(|"
+            r"(?:\b(?:db|mDb|database|writableDatabase|readableDatabase|sDb)\s*\.\s*)?"
+            r"(?:query|delete|update)\s*\([^;]{0,320}\+)"
+        ),
+    ),
+    (
+        "command_exec",
+        24.0,
+        re.compile(
+            r"\b(?:Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|(?:new\s+)?ProcessBuilder\s*\(|"
+            r"ChannelExec\b|executeShellCommand\s*\(|execShellCommand\w*\s*\(|"
+            r"String\.format\s*\(\s*\"shell[,:])"
         ),
     ),
     (
@@ -385,6 +410,8 @@ def _is_non_string_or_const_class_forname_only(match_body: str) -> bool:
 
 def _find_file_const_false_flags(text: str) -> list[str]:
     """Return boolean flag identifiers initialized to `false` and never reassigned `true` in this file."""
+    if "false" not in text:
+        return []
     flags: list[str] = []
     for fm in _FALSE_BOOL_FIELD_RE.finditer(text):
         fname = fm.group(1)
@@ -680,6 +707,13 @@ def parse_java_file(
     )
     manifest_has_components = bool(manifest is not None and bool(manifest.class_index))
     file_const_false_flags = _find_file_const_false_flags(text)
+    file_has_provider_where_guard = bool(
+        is_provider_file
+        and re.search(
+            r"\b(?:verifyWhere|SQLiteTokenizer|setStrict\s*\(\s*true\s*\)|setStrictGrammar\s*\(\s*true\s*\))\b",
+            text,
+        )
+    )
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
@@ -735,6 +769,22 @@ def parse_java_file(
             srm = _SPRING_ROUTE_ANN_RE.search(ann_header)
             route_str = srm.group(0) if srm else None
             candidates.append((method_name, cls_name, start_line, end_line, body, body, anns, route_str))
+
+        if is_kotlin:
+            for em in KOTLIN_EXPR_FUN_RE.finditer(text):
+                method_name = em.group(1)
+                if method_name in JAVA_CONTROL_KEYWORDS:
+                    continue
+                win_start = _preceding_annotation_start(text, em.start())
+                start_line = offset_to_line(text, win_start)
+                end_line = offset_to_line(text, em.end())
+                cls_name = _resolve_enclosing_class_name(em.start(), class_spans, outer_class_name)
+                body = text[win_start : em.end()]
+                ann_header = text[win_start : em.start()]
+                anns = [am.group(1) for am in _ANNOTATION_NAME_RE.finditer(ann_header)]
+                srm = _SPRING_ROUTE_ANN_RE.search(ann_header)
+                route_str = srm.group(0) if srm else None
+                candidates.append((method_name, cls_name, start_line, end_line, body, body, anns, route_str))
 
     for method_name, class_name, start_line, end_line, body, match_body, method_annotations, route_str in candidates:
         line_count = end_line - start_line + 1
@@ -909,6 +959,8 @@ def parse_java_file(
                     node_ctx["path_permissions"] = list(comp.path_permissions)
         if is_kotlin:
             node_ctx["is_kotlin"] = True
+        if file_has_provider_where_guard:
+            node_ctx["file_has_provider_where_guard"] = True
         if dummy_js_bridge_ignored:
             node_ctx["dummy_js_bridge_ignored"] = True
         if empty_js_bridge_method:

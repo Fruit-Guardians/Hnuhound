@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .ast_backend import _unwrap_type_name, extract_ast_file_summary
-from .rust_bridge import get_rust_backend_info, rust_index_repo
+from .rust_bridge import get_rust_backend_info, rust_index_repo, rust_trace_taint_chains
 
 # ---------------------------------------------------------------------------
 # Comment/String Stripping & Language Detection
@@ -333,6 +333,11 @@ class RepoSymbolTable:
     _concrete_cache: dict[str, set[str]] = field(default_factory=dict)
     _ancestors_cache: dict[str, set[str]] = field(default_factory=dict)
     _callers_of_method: dict[str, list[TypedCallSite]] | None = None
+    _by_symbol_cache: dict[str, MethodEntry] | None = field(default=None, repr=False)
+    _rust_raw_methods: list[dict[str, Any]] | None = field(default=None, repr=False)
+    _rust_raw_rev_sites: dict[str, list[dict[str, Any]]] | None = field(default=None, repr=False)
+    _rust_taint_token: int = field(default=0, repr=False)
+    _rust_taint_cached_token: int = field(default=0, repr=False)
 
     def get_ancestors(self, class_name: str) -> set[str]:
         """Return transitive superclasses/interfaces of `class_name` (including itself)."""
@@ -598,10 +603,13 @@ class RepoSymbolTable:
         Returns concrete chains like `[["Entry::OnRemoteRequest", "Mgr::Handle", "Worker::Open"]]`.
         """
         rev = self.build_reverse_typed_callsite_index()
-        by_symbol: dict[str, MethodEntry] = {}
-        for mlist in self.methods_by_name.values():
-            for me in mlist:
-                by_symbol.setdefault(me.symbol, me)
+        if self._by_symbol_cache is None:
+            bs: dict[str, MethodEntry] = {}
+            for mlist in self.methods_by_name.values():
+                for me in mlist:
+                    bs.setdefault(me.symbol, me)
+            self._by_symbol_cache = bs
+        by_symbol = self._by_symbol_cache
 
         target_sym = f"{target_class}::{target_method}" if target_class else target_method
         found_chains: list[list[str]] = []
@@ -741,6 +749,52 @@ class RepoSymbolTable:
 
         return found_chains
 
+    def batch_trace_multihop_taint_chains(
+        self,
+        targets: list[tuple[str, str]],
+        *,
+        max_hops: int = 4,
+        non_exported_classes: set[str] | None = None,
+    ) -> dict[tuple[str, str], list[list[str]]]:
+        """Batch multi-hop taint tracing offloaded to multi-core Rust when active."""
+        if not targets:
+            return {}
+        dedup_targets = list(dict.fromkeys(targets))
+        if self._rust_raw_methods is not None and self._rust_raw_rev_sites is not None:
+            req_targets = [
+                {"key": f"{cls}::{meth}", "target_class": cls, "target_method": meth}
+                for cls, meth in dedup_targets
+            ]
+            if not self._rust_taint_token:
+                self._rust_taint_token = ((id(self) ^ (len(self._rust_raw_methods) << 16)) & 0x7FFFFFFFFFFFFFFF) or 1
+            use_cached = (self._rust_taint_cached_token == self._rust_taint_token)
+            r_chains = rust_trace_taint_chains(
+                [] if use_cached else self._rust_raw_methods,
+                {} if use_cached else self._rust_raw_rev_sites,
+                {} if use_cached else self.class_parents,
+                sorted(non_exported_classes or ()),
+                req_targets,
+                max_hops=max_hops,
+                graph_token=self._rust_taint_token,
+                use_cached_graph=use_cached,
+            )
+            if r_chains is not None:
+                self._rust_taint_cached_token = self._rust_taint_token
+            if r_chains is not None:
+                out: dict[tuple[str, str], list[list[str]]] = {}
+                for cls, meth in dedup_targets:
+                    hit = r_chains.get(f"{cls}::{meth}")
+                    if hit:
+                        out[(cls, meth)] = hit
+                return out
+
+        return {
+            (cls, meth): self.trace_multihop_taint_chains(
+                cls, meth, max_hops=max_hops, non_exported_classes=non_exported_classes
+            )
+            for cls, meth in dedup_targets
+        }
+
     def find_class_field_taint_links(
         self,
         nodes: list[Any],
@@ -788,21 +842,26 @@ class RepoSymbolTable:
                     is_explicit_this = fwm.group(1) is not None
                     if not is_explicit_this and fname not in known_fields and not (fname.startswith("m") and len(fname) >= 3 and fname[1].isupper()) and not fname.endswith("_"):
                         continue
-                    if _UNTRUSTED_SOURCE_RE.search(rhs) or any(
-                        re.search(rf"\b{re.escape(tv)}\b", rhs) for tv in w_tainted
+                    if _UNTRUSTED_SOURCE_RE.search(rhs) or (
+                        w_tainted and bool(set(re.findall(r"\b[A-Za-z_]\w*\b", rhs)) & w_tainted)
                     ):
                         tainted_field_writers.setdefault(fname, []).append(w)
 
             if not tainted_field_writers:
                 continue
 
+            field_read_res = {
+                fname: re.compile(rf"\b(?:this\s*(?:\.|->)\s*)?{re.escape(fname)}\b(?!\s*=[^=])")
+                for fname in tainted_field_writers
+            }
             for r in grp:
                 if r.context.get("debug_only_gate") or r.context.get("is_client_proxy"):
                     continue
                 r_sink_vars = set((r.causal_analysis or {}).get("sink_vars") or [])
+                r_snip = r.snippet
                 for fname, writers in tainted_field_writers.items():
                     # Check if reader consumes `fname` (as a sink arg or read expression)
-                    if fname in r_sink_vars or re.search(rf"\b(?:this\s*(?:\.|->)\s*)?{re.escape(fname)}\b(?!\s*=[^=])", r.snippet):
+                    if fname in r_sink_vars or (fname in r_snip and field_read_res[fname].search(r_snip)):
                         for w in writers:
                             if w.node_id == r.node_id:
                                 continue
@@ -879,6 +938,8 @@ def build_repo_symbol_table(
             for fn_k, callees in (r_data.get("glue_callees") or {}).items():
                 table.glue_callees[fn_k] = set(callees)
             table.validator_names = set(r_data.get("validator_names") or [])
+            table._rust_raw_methods = r_data.get("methods") or []
+            table._rust_raw_rev_sites = r_data.get("reverse_callsites") or {}
             for m in r_data.get("methods") or []:
                 entry = MethodEntry(
                     symbol=m["symbol"],

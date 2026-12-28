@@ -18,9 +18,11 @@ NAMESPACE_RE = re.compile(r"^\s*namespace\s+([A-Za-z_][\w:]*)\s*\{", re.MULTILIN
 
 # Matches K&R and Allman multi-line C/C++ function/method definitions (including template qualifiers).
 CPP_FUNC_DEF_RE = re.compile(
-    r"^[ \t]*(?:(?:static|inline|virtual|constexpr|extern|explicit|friend|JNIEXPORT)[ \t]+)*"
-    r"(?:[\w:<>&*,][ \t\w:<>&*,]{0,120}?[ \t]+)"
-    r"(?:JNICALL[ \t]+)?"
+    r"^[ \t]*(?:(?:static|inline|virtual|constexpr|extern|explicit|friend|JNIEXPORT|__inline__|__forceinline)[ \t]+|"
+    r"(?:__attribute__\s*\(\([^)]*\)\)|__declspec\s*\([^)]*\))[ \t]+)*"
+    r"(?:[A-Z_][A-Z0-9_]{2,}\s*\([^()\r\n]{1,64}\)[ \t]*|"
+    r"(?:[A-Z_][A-Z0-9_]{2,}[ \t]+)?[\w:<>&*,][ \t\w:<>&*,]{0,120}?[ \t]+)"
+    r"(?:(?:JNICALL|[A-Z_][A-Z0-9_]{2,})[ \t]+)?"
     r"((?:[A-Za-z_]\w*(?:<[^<>;{}\r\n]{1,80}>)?::)*~?[A-Za-z_]\w*)[ \t]*"
     r"\(([^;{}]{0,600})\)[ \t]*(?:const[ \t]*)?(?:override[ \t]*)?(?:final[ \t]*)?"
     r"(?:noexcept(?:\([^)]*\))?[ \t]*)?(?:\r?\n[ \t]*)?\{",

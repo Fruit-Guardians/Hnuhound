@@ -82,11 +82,18 @@ def _load_lib() -> Any | None:
                 fn.argtypes = [ctypes.c_char_p]
                 fn.restype = ctypes.c_void_p
 
-            # Optional v2.0.0 Tree-sitter AST file extractor (gracefully absent on older DLLs)
-            ast_fn = getattr(lib, "hnuhound_ast_extract_files_json", None)
-            if ast_fn is not None:
-                ast_fn.argtypes = [ctypes.c_char_p]
-                ast_fn.restype = ctypes.c_void_p
+            # Optional v2.0.0+ / v2.5.0 multi-core acceleration endpoints
+            for opt_name in (
+                "hnuhound_ast_extract_files_json",
+                "hnuhound_batch_metrics_json",
+                "hnuhound_compress_slices_json",
+                "hnuhound_trace_taint_chains_json",
+                "hnuhound_scan_derived_sinks_json",
+            ):
+                opt_fn = getattr(lib, opt_name, None)
+                if opt_fn is not None:
+                    opt_fn.argtypes = [ctypes.c_char_p]
+                    opt_fn.restype = ctypes.c_void_p
 
             # Smoke test version call
             vptr = lib.hnuhound_version()
@@ -275,6 +282,196 @@ def rust_ast_extract_files(
         "ast_parsed_files": int(res.get("ast_parsed_files", 0)),
         "skipped_clean_files": int(res.get("skipped_clean_files", 0)),
     }
+
+
+def rust_batch_metrics(nodes: list[dict[str, str]]) -> dict[str, dict[str, Any]] | None:
+    """Parallel Rayon McCabe + Halstead + CPG patterns + Structural Entropy across all nodes."""
+    if not nodes:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_batch_metrics_json", None) is None:
+        return None
+    res = _call_json_ffi("hnuhound_batch_metrics_json", {"nodes": nodes})
+    if not isinstance(res, dict) or "metrics" not in res:
+        return None
+    return res["metrics"]
+
+
+def rust_compress_slices(items: list[dict[str, Any]]) -> dict[str, str] | None:
+    """Parallel Rayon 2-hop Information-Bottleneck backward data-dependency slice compression."""
+    if not items:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_compress_slices_json", None) is None:
+        return None
+    res = _call_json_ffi("hnuhound_compress_slices_json", {"items": items})
+    if not isinstance(res, dict) or "slices" not in res:
+        return None
+    return res["slices"]
+
+
+def rust_trace_taint_chains(
+    methods: list[dict[str, Any]],
+    reverse_callsites: dict[str, list[dict[str, Any]]],
+    class_parents: dict[str, list[str]],
+    non_exported_classes: list[str],
+    targets: list[dict[str, str]],
+    *,
+    max_hops: int = 4,
+    graph_token: int = 0,
+    use_cached_graph: bool = False,
+) -> dict[str, list[list[str]]] | None:
+    """Parallel Rayon 4-hop typed inter-procedural backward taint-chain BFS."""
+    if not targets:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_trace_taint_chains_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_trace_taint_chains_json",
+        {
+            "methods": methods,
+            "reverse_callsites": reverse_callsites,
+            "class_parents": class_parents,
+            "non_exported_classes": non_exported_classes,
+            "targets": targets,
+            "max_hops": max_hops,
+            "graph_token": graph_token,
+            "use_cached_graph": use_cached_graph,
+        },
+    )
+    if not isinstance(res, dict) or "chains" not in res:
+        return None
+    return res["chains"]
+
+
+def rust_scan_derived_sinks(
+    source_root: Path,
+    rel_files: list[str],
+    wrappers: dict[str, dict[str, Any]],
+    *,
+    max_file_bytes: int = 512_000,
+) -> list[dict[str, Any]] | None:
+    """Parallel Rayon 1-hop derived sink-wrapper caller scanner across repository files."""
+    if not wrappers or not rel_files:
+        return []
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_scan_derived_sinks_json", None) is None:
+        return None
+    serializable_wrappers = {
+        k: {
+            "signal": v["signal"],
+            "param_indices": sorted(int(i) for i in v.get("param_indices", ())),
+        }
+        for k, v in wrappers.items()
+    }
+    res = _call_json_ffi(
+        "hnuhound_scan_derived_sinks_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "wrappers": serializable_wrappers,
+            "max_file_bytes": max_file_bytes,
+        },
+    )
+    if not isinstance(res, dict) or "hits" not in res:
+        return None
+    return res["hits"]
+
+
+def rust_batch_metrics(nodes: list[dict[str, str]]) -> dict[str, dict[str, Any]] | None:
+    """Parallel Rayon McCabe + Halstead + CPG patterns + Structural Entropy across all nodes."""
+    if not nodes:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_batch_metrics_json", None) is None:
+        return None
+    res = _call_json_ffi("hnuhound_batch_metrics_json", {"nodes": nodes})
+    if not isinstance(res, dict) or "metrics" not in res:
+        return None
+    return res["metrics"]
+
+
+def rust_compress_slices(items: list[dict[str, Any]]) -> dict[str, str] | None:
+    """Parallel Rayon 2-hop Information-Bottleneck backward data-dependency slice compression."""
+    if not items:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_compress_slices_json", None) is None:
+        return None
+    res = _call_json_ffi("hnuhound_compress_slices_json", {"items": items})
+    if not isinstance(res, dict) or "slices" not in res:
+        return None
+    return res["slices"]
+
+
+def rust_trace_taint_chains(
+    methods: list[dict[str, Any]],
+    reverse_callsites: dict[str, list[dict[str, Any]]],
+    class_parents: dict[str, list[str]],
+    non_exported_classes: list[str],
+    targets: list[dict[str, str]],
+    *,
+    max_hops: int = 4,
+    graph_token: int = 0,
+    use_cached_graph: bool = False,
+) -> dict[str, list[list[str]]] | None:
+    """Parallel Rayon 4-hop typed inter-procedural backward taint-chain BFS."""
+    if not targets:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_trace_taint_chains_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_trace_taint_chains_json",
+        {
+            "methods": methods,
+            "reverse_callsites": reverse_callsites,
+            "class_parents": class_parents,
+            "non_exported_classes": non_exported_classes,
+            "targets": targets,
+            "max_hops": max_hops,
+            "graph_token": graph_token,
+            "use_cached_graph": use_cached_graph,
+        },
+    )
+    if not isinstance(res, dict) or "chains" not in res:
+        return None
+    return res["chains"]
+
+
+def rust_scan_derived_sinks(
+    source_root: Path,
+    rel_files: list[str],
+    wrappers: dict[str, dict[str, Any]],
+    *,
+    max_file_bytes: int = 512_000,
+) -> list[dict[str, Any]] | None:
+    """Parallel Rayon 1-hop derived sink-wrapper caller scanner across repository files."""
+    if not wrappers or not rel_files:
+        return []
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_scan_derived_sinks_json", None) is None:
+        return None
+    serializable_wrappers = {
+        k: {
+            "signal": v["signal"],
+            "param_indices": sorted(int(i) for i in v.get("param_indices", ())),
+        }
+        for k, v in wrappers.items()
+    }
+    res = _call_json_ffi(
+        "hnuhound_scan_derived_sinks_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "wrappers": serializable_wrappers,
+            "max_file_bytes": max_file_bytes,
+        },
+    )
+    if not isinstance(res, dict) or "hits" not in res:
+        return None
+    return res["hits"]
 
 
 def build_rust_core(*, release: bool = True) -> Path:

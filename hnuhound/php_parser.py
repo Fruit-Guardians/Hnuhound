@@ -65,7 +65,8 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         20.0,
         re.compile(
             r"\b(?:mysqli?_query|pg_query|sqlite_query|DB::(?:select|raw|statement))\s*\(|"
-            r"->\s*(?:query|exec)\s*\("
+            r"->\s*(?:query|exec)\s*\(|"
+            r"\$this->db->table\s*\([^)]*\)\s*->\s*eq\s*\(\s*['\"]id['\"]\s*,\s*\$session"
         ),
     ),
     (
@@ -87,13 +88,19 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     (
         "superglobal_input",
         12.0,
-        re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|php://input"),
+        re.compile(
+            r"\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|php://input|"
+            r"\$this->request->(?:getValues|getString|getInt|getRawValue|getJson|getBody|getQuery|getPost|getParam)\s*\(|"
+            r"\$request->(?:input|all|post|query|get|json|only|except)\s*\("
+        ),
     ),
     (
         "access_control_gate",
         14.0,
         re.compile(
-            r"\b(?:isAdmin|checkPermission|hasPermission|checkRole|isAuthenticated|authorize|requireAuth)\s*\("
+            r"\b(?:isAdmin|checkPermission|hasPermission|checkRole|isAuthenticated|authorize|requireAuth|"
+            r"checkCSRFForm|checkCSRFParam|validateCsrf|verifyCsrfToken)\s*\(|"
+            r"\$this->get(?:Project|User)\s*\("
         ),
     ),
     (
@@ -110,7 +117,7 @@ PHP_GUARD_CHECK_RE = re.compile(
     r"\b(?:htmlspecialchars|htmlentities|intval|floatval|basename|realpath|"
     r"filter_var|filter_input|prepare\s*\(|bindParam|bindValue|bind_param|"
     r"in_array\s*\(|hash_equals\s*\(|escapeshellarg|escapeshellcmd|"
-    r"allowed_classes|csrf|checkPermission|isAdmin|isAuthenticated|authorize)\b",
+    r"allowed_classes|csrf|checkCSRFForm|checkCSRFParam|checkPermission|isAdmin|isAuthenticated|authorize)\b",
     re.IGNORECASE,
 )
 

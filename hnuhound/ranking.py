@@ -19,7 +19,7 @@ from .android_flows import (
 )
 from .api_surface import extract_api_surface
 from .ast_backend import get_available_ast_languages
-from .rust_bridge import get_rust_backend_info
+from .rust_bridge import get_rust_backend_info, rust_batch_metrics, rust_compress_slices
 from .symbol_table import build_repo_symbol_table
 from .cegar_refiner import (
     extract_security_metadata,
@@ -522,6 +522,10 @@ def rank_and_enrich_nodes(
                 eff_non_exported.add(n.class_name)
                 eff_non_exported.add(n.class_name.split("$", 1)[0])
 
+    rust_metrics_map = rust_batch_metrics(
+        [{"node_id": n.node_id, "method_name": n.method_name, "code": n.snippet} for n in nodes]
+    )
+
     for n in nodes:
         raw_code = n.snippet
         exposed = _is_exposed_entry(n, plugin_mode=plugin_mode)
@@ -538,11 +542,22 @@ def rank_and_enrich_nodes(
                 n.has_guard_check = True
                 n.context["iris_mined_guards"] = mined_hits
 
-        n.structural_entropy = code_structural_entropy(raw_code)
+        rm = rust_metrics_map.get(n.node_id) if rust_metrics_map is not None else None
+        if rm is not None:
+            n.structural_entropy = float(rm["structural_entropy"])
+            v_g = int(rm["cyclomatic_complexity"])
+            max_nest = int(rm["max_nesting_depth"])
+            hal_dict = rm["halstead"]
+            est_bugs = float(hal_dict["estimated_bugs"])
+            cpg_pat = rm["cpg_patterns"]
+        else:
+            n.structural_entropy = code_structural_entropy(raw_code)
+            v_g, max_nest = compute_mccabe_complexity(raw_code)
+            hal = compute_halstead_metrics(raw_code)
+            hal_dict = hal.to_dict()
+            est_bugs = hal.estimated_bugs
+            cpg_pat = analyze_cpg_structural_patterns(raw_code, method_name=n.method_name)
 
-        v_g, max_nest = compute_mccabe_complexity(raw_code)
-        hal = compute_halstead_metrics(raw_code)
-        cpg_pat = analyze_cpg_structural_patterns(raw_code, method_name=n.method_name)
         if cpg_pat["unbounded_loop_growth"] and "unbounded_loop_growth" not in n.signals:
             n.signals.append("unbounded_loop_growth")
         if cpg_pat["int_arith_before_alloc_or_copy"] and "integer_arith_alloc" not in n.signals:
@@ -551,7 +566,7 @@ def rank_and_enrich_nodes(
         n.cs_metrics = {
             "cyclomatic_complexity": v_g,
             "max_nesting_depth": max_nest,
-            "halstead": hal.to_dict(),
+            "halstead": hal_dict,
             "cpg_patterns": cpg_pat,
         }
 
@@ -564,6 +579,7 @@ def rank_and_enrich_nodes(
             causal,
             method_name=n.method_name,
             is_exposed_entry=exposed,
+            context=n.context,
         )
         n.logic_verdict = logic.to_dict()
 
@@ -596,7 +612,7 @@ def rank_and_enrich_nodes(
         if causal.constant_sink_only and logic.status != "VIOLATED":
             causal_llr = min(causal_llr, -0.95)
         complexity_llr = round(
-            min(0.45, 0.12 * math.log1p(max(0, v_g - 1)) + min(0.18, hal.estimated_bugs * 0.22) + min(0.12, n.structural_entropy * 0.05)),
+            min(0.45, 0.12 * math.log1p(max(0, v_g - 1)) + min(0.18, est_bugs * 0.22) + min(0.12, n.structural_entropy * 0.05)),
             4,
         )
         proxy_llr = -1.25 if (n.context.get("is_client_proxy") and logic.status != "VIOLATED") else 0.0
@@ -1056,16 +1072,34 @@ def rank_and_enrich_nodes(
     # Aggregated File-Level Risk Ranking (Concave Tail + Top-5 Noisy-OR)
     file_rankings = compute_file_risk_rankings(nodes, top_n_files=50)
 
-    # 5. Information Bottleneck: Format/compress snippets with 1-hop backward dependency preservation
-    for n in nodes:
-        if compress_snippets:
-            n.snippet = compress_code_slice(
-                n.snippet,
-                n.start_line,
-                language=n.language,
-                max_lines=max_snippet_lines,
-            )
+    # 5. Information Bottleneck: Format/compress snippets with 2-hop backward dependency preservation
+    if compress_snippets and nodes:
+        rust_slices = rust_compress_slices(
+            [
+                {
+                    "node_id": n.node_id,
+                    "code": n.snippet,
+                    "start_line": n.start_line,
+                    "language": n.language,
+                    "max_lines": max_snippet_lines,
+                }
+                for n in nodes
+            ]
+        )
+        if rust_slices is not None:
+            for n in nodes:
+                if n.node_id in rust_slices:
+                    n.snippet = rust_slices[n.node_id]
         else:
+            for n in nodes:
+                n.snippet = compress_code_slice(
+                    n.snippet,
+                    n.start_line,
+                    language=n.language,
+                    max_lines=max_snippet_lines,
+                )
+    else:
+        for n in nodes:
             n.snippet = "\n".join(
                 f"{n.start_line + i:>5}: {line}"
                 for i, line in enumerate(n.snippet.splitlines())

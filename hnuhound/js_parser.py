@@ -155,7 +155,8 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         14.0,
         re.compile(
             r"\b(?:requireAuth|isAuthenticated|isAdmin|checkPermission|hasPermission|"
-            r"checkRole|authorize|verifyRole)\s*\("
+            r"checkRole|authorize|verifyRole|isFileServingAllowed|ensureServingAccess|"
+            r"isParentDirectory)\s*\(|\bserver\.(?:config\.)?server\.fs\.(?:deny|allow)\b"
         ),
     ),
     (
@@ -277,8 +278,10 @@ _JS_DYNAMIC_NET_RE = re.compile(
 )
 _JS_REAL_FS_CALL_RE = re.compile(
     r"\b(?:fs\.(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|"
-    r"createWriteStream|unlink|unlinkSync|open|openSync|rm|rmSync)|res\.(?:sendFile|download)|fileIo\.open)\s*\("
+    r"createWriteStream|unlink|unlinkSync|open|openSync|rm|rmSync)|res\.(?:sendFile|download)|fileIo\.open|"
+    r"fsPathFromUrl|serveStatic|sirv)\s*\("
 )
+_JS_FILE_MATCHBASE_TRUE_RE = re.compile(r"\bmatchBase\s*:\s*true\b")
 _JS_PATH_JOIN_CALL_RE = re.compile(r"\bpath\.join\s*\(([^)\n]{1,200})\)")
 _JS_STATIC_PATH_ARG_RE = re.compile(r"""^\s*(?:__dirname|__filename|['"][^'"$]+['"])\s*$""")
 
@@ -586,6 +589,7 @@ def parse_js_file(
 
     nodes: list[SurfaceNode] = []
     seen_spans: set[tuple[int, int]] = set()
+    file_has_matchbase_true = bool(_JS_FILE_MATCHBASE_TRUE_RE.search(text))
 
     # Unified candidate list: (cls_name, method_name, start_line, end_line, body, match_body, extra_ctx)
     parsed_items: list[tuple[str, str, int, int, str, str, dict[str, str]]] = []
@@ -658,6 +662,13 @@ def parse_js_file(
         has_guard = bool(JS_GUARD_CHECK_RE.search(match_body))
         combo_bonus = min(15.0, max(0, len(signals) - 1) * 5.0)
         priority = round(base_score + route_bonus + combo_bonus, 2)
+
+        if file_has_matchbase_true and ("fs.deny" in match_body or "isMatch(" in match_body):
+            extra_ctx = dict(extra_ctx)
+            extra_ctx["file_glob_matchbase_true"] = "true"
+            if "path_fs_io" not in signals:
+                signals.append("path_fs_io")
+                priority = round(priority + 14.0, 2)
 
         raw_id = f"{lang}:{rel_path}:{start_line}:{method_name}"
         node_id = hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:12]

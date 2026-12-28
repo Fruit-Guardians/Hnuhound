@@ -9,7 +9,13 @@
 //! 4. `hnuhound_cluster_skeletons_json`: Parallel code skeleton normalization, 64-bit structural
 //!    hashing, and 3-gram shingle Jaccard clustering.
 
+mod accel_v250;
 mod ast_engine;
+
+pub use accel_v250::{
+    hnuhound_batch_metrics_json, hnuhound_compress_slices_json,
+    hnuhound_scan_derived_sinks_json, hnuhound_trace_taint_chains_json,
+};
 
 use ast_engine::{
     extract_file_method_spans, extract_snippet_typed_info_ast, index_file_ast, normalize_newlines,
@@ -29,7 +35,7 @@ use std::sync::OnceLock;
 // FFI Helpers
 // ============================================================================
 
-fn to_c_string_ptr(s: String) -> *mut c_char {
+pub(crate) fn to_c_string_ptr(s: String) -> *mut c_char {
     match CString::new(s) {
         Ok(cs) => cs.into_raw(),
         Err(_) => CString::new("{\"error\":\"nul_byte_in_output\"}")
@@ -38,7 +44,7 @@ fn to_c_string_ptr(s: String) -> *mut c_char {
     }
 }
 
-unsafe fn from_c_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
+pub(crate) unsafe fn from_c_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
     if ptr.is_null() {
         return Err("null_pointer".to_string());
     }
@@ -59,7 +65,7 @@ pub extern "C" fn hnuhound_free_str(ptr: *mut c_char) {
 #[no_mangle]
 pub extern "C" fn hnuhound_version() -> *mut c_char {
     to_c_string_ptr(format!(
-        "{{\"name\":\"hnuhound_core\",\"version\":\"2.0.0\",\"ast\":\"tree-sitter\",\"languages\":[\"java\",\"c\",\"cpp\",\"js\",\"ts\",\"php\"],\"threads\":{}}}",
+        "{{\"name\":\"hnuhound_core\",\"version\":\"2.5.0\",\"ast\":\"tree-sitter\",\"languages\":[\"java\",\"c\",\"cpp\",\"js\",\"ts\",\"php\"],\"threads\":{}}}",
         rayon::current_num_threads()
     ))
 }
@@ -1826,8 +1832,11 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     enforceCallingOrSelfPermission|checkUidPermission|hasPermission|isAdmin|checkRole|
                     hasRole|authorize|isOwner|checkOwner|verifyOwner|checkAuth|verifyToken|checkSign|verifySign|
                     PreAuthorize|RolesAllowed|Secured|
-                    MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory
-                )\b|new\s+File\s*\(|\bquery\s*\(|\bRequest\.Builder\b|@Path\b
+                    MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory|
+                    SQLiteQueryBuilder|appendWhere|ChannelExec|executeShellCommand|execShellCommand\w*|
+                    fromResource|fromResources|SCHEME_FILE|DISPLAY_NAME|getFileNameFromContentProvider|
+                    isEntryPathValid\w*|isValidEntry\w*
+                )\b|(?:new\s+)?File\s*\(|\.resolve\s*\(|startsWith\s*\(\s*\x22\.\.|/data/data|\bshell[,:]|\b(?:query|delete|update)\s*\(|\bRequest\.Builder\b|@Path\b
                 "
             ).unwrap()
         })
@@ -1865,7 +1874,7 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
 }
 
 /// Build all matching `{` -> `}` brace pairs using Unicode scalar (`char`) indices in one O(n) pass.
-fn compute_char_brace_pairs(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn compute_char_brace_pairs(text: &str) -> Vec<(usize, usize)> {
     let mut stack: Vec<usize> = Vec::with_capacity(64);
     let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(128);
     let mut chars = text.chars().enumerate().peekable();
