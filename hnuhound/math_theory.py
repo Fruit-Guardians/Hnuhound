@@ -424,6 +424,7 @@ VIOLATION_IMPACT: dict[str, float] = {
     "webview_cors_wildcard_response": 89.0,
     "android_set_result_uri_grant_leak": 89.0,
     "ir_ssa_jni_native_taint_to_sink": 97.0,
+    "ir_ssa_integer_overflow_alloc": 96.0,
     "ir_ssa_ida_unbounded_memcpy": 95.0,
     "ir_ssa_multihop_taint_to_sink": 95.0,
     "ir_ssa_field_lifecycle_taint_to_sink": 93.0,
@@ -1389,7 +1390,7 @@ def evaluate_hoare_k3_logic(
 
     # v2.7.0 IR/SSA Constant-Overwrite Disproof vs Multi-Hop / JNI / IDA-C SSA Violations
     ssa_viols = list(ctx.get("ir_ssa_explicit_violations") or ())
-    if ctx.get("ir_ssa_const_overwritten") and not ssa_viols:
+    if (ctx.get("ir_ssa_const_overwritten") or ctx.get("ir_ssa_infeasible_path")) and not ssa_viols:
         # SSA proved variable holding earlier taint was overwritten by a constant literal before all sinks
         _non_dataflow_viols = {
             "webview_universal_file_access",

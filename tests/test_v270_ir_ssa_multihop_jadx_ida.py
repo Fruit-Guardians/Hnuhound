@@ -505,7 +505,7 @@ public class CallbackCaptureActivity extends Activity {
 
             info = get_rust_backend_info()
             if info and info.get("available"):
-                self.assertEqual(info.get("version"), "2.7.0")
+                self.assertEqual(info.get("version"), "2.8.0")
                 self.assertTrue(info.get("ir_ssa"))
 
 

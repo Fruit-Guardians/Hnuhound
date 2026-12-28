@@ -1,4 +1,4 @@
-//! v2.7.0 Fault-Tolerant Micro-IR, Intra-Procedural CFG/SSA & Tarjan SCC Multi-Hop Taint Engine
+//! v2.8.0 Single-Language Deep Micro-IR/CFG-SSA, Path-Predicated Symbolic Interval/Overflow & Memory-SSA Engine
 //! (`hnuhound_analyze_ir_ssa_json`).
 //!
 //! Designed specifically for real-world post-unpacking Android & native binary security auditing:
@@ -260,6 +260,7 @@ pub struct SsaConstDisproof {
     pub method_name: String,
     pub start_line: usize,
     pub overwritten_vars: Vec<String>,
+    pub disproof_kind: String, // "const_overwrite" | "infeasible_path"
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -309,6 +310,41 @@ enum Origin {
     ArgOffset(usize, String),    // (base_param_idx, field_or_byte_offset)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct PathAtom {
+    var: String,
+    is_eq: bool, // true => `var == lit`, false => `var != lit`
+    lit: String,
+}
+
+fn is_atom_set_sat(atoms: &[PathAtom]) -> bool {
+    for i in 0..atoms.len() {
+        for j in (i + 1)..atoms.len() {
+            if atoms[i].var == atoms[j].var {
+                if atoms[i].is_eq && atoms[j].is_eq && atoms[i].lit != atoms[j].lit {
+                    return false;
+                }
+                if atoms[i].is_eq != atoms[j].is_eq && atoms[i].lit == atoms[j].lit {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn are_atoms_compatible(taint_atoms: &BTreeSet<PathAtom>, block_atoms: &[PathAtom]) -> bool {
+    if !is_atom_set_sat(block_atoms) {
+        return false;
+    }
+    if taint_atoms.is_empty() {
+        return true;
+    }
+    let mut combined: Vec<PathAtom> = block_atoms.to_vec();
+    combined.extend(taint_atoms.iter().cloned());
+    is_atom_set_sat(&combined)
+}
+
 #[derive(Clone, Debug)]
 struct PhiNode {
     dst: ValueId,
@@ -321,12 +357,17 @@ enum IrInst {
     Const {
         dst: ValueId,
     },
+    FuncRef {
+        dst: ValueId,
+        fn_name: String,
+    },
     Param {
         dst: ValueId,
         idx: usize,
     },
     FixedBuffer {
         dst: ValueId,
+        cap_bytes: Option<u64>,
     },
     DirectSource {
         dst: ValueId,
@@ -342,10 +383,15 @@ enum IrInst {
         dst: ValueId,
         src: ValueId,
         add_guard: GuardMask,
+        clamp_lo: Option<i128>,
+        clamp_hi: Option<i128>,
     },
     AllocDynamic {
         dst: ValueId,
         size_val: ValueId,
+        mul_scale: u64,
+        add_offset: i64,
+        wraps_32bit: bool,
     },
     LoadField {
         dst: ValueId,
@@ -360,12 +406,19 @@ enum IrInst {
         val: ValueId,
         line: usize,
     },
+    StoreOutParam {
+        param_idx: usize,
+        val: ValueId,
+        line: usize,
+    },
     Call {
         dst: Option<ValueId>,
         receiver: Option<ValueId>,
         receiver_type_hint: String,
         callee_name: String,
+        indirect_callee: Option<ValueId>,
         args: Vec<ValueId>,
+        out_writes: Vec<(usize, ValueId, Option<ValueId>)>, // (arg_idx, new_out_vid, prev_vid)
         line: usize,
         is_constructor: bool,
     },
@@ -393,6 +446,7 @@ enum Terminator {
 struct BasicBlock {
     id: BlockId,
     preds: Vec<BlockId>,
+    path_atoms: Vec<PathAtom>,
     phis: Vec<PhiNode>,
     insts: Vec<IrInst>,
     term: Terminator,
@@ -403,6 +457,7 @@ impl BasicBlock {
         Self {
             id,
             preds: Vec::new(),
+            path_atoms: Vec::new(),
             phis: Vec::new(),
             insts: Vec::new(),
             term: Terminator::None,
@@ -445,8 +500,6 @@ struct IrPatterns {
     kt_fun_decl: Regex,
     kt_class_decl: Regex,
     jni_vtable_call: Regex,
-    ida_ptr_offset_lhs: Regex,
-    ida_ptr_offset_expr: Regex,
     fixed_array_decl: Regex,
     register_natives_entry: Regex,
     find_class_lit: Regex,
@@ -481,17 +534,8 @@ fn ir_patterns() -> &'static IrPatterns {
             r"\(\s*\*\s*(?:\([^()]{0,140}\([^()]{0,140}\)\s*\([^()]{0,180}\)\s*\)|\(\s*(?:_QWORD|_DWORD|long|int|void)\s*\*\s*\*\s*\))?\s*\(\s*\*\s*(?:\(\s*(_QWORD|_DWORD|long|int|uint64_t|uint32_t)\s*\*\s*\))?\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)(?:[uUlL]{0,3})\s*\)\s*\)\s*\(([^;\n]{0,240})\)",
         )
         .unwrap(),
-        // Matches `*(_QWORD *)(a1 + 24) = rhs`, `*(const char **)(a1 + 24) = rhs`, or `*((_QWORD *)a1 + 3) = rhs`
-        ida_ptr_offset_lhs: Regex::new(
-            r"^\s*\*\s*\(\s*\(\s*((?:(?:const|unsigned|signed)\s+)*(?:_QWORD|_DWORD|_WORD|_BYTE|__int64|__int32|__int16|__int8|long|int|short|char|void)(?:\s*\*)*)\s*\*\s*\)\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\)\s*=\s*(.+)$|^\s*\*\s*\(\s*(?:(?:const|unsigned|signed)\s+)*(?:_QWORD|_DWORD|_WORD|_BYTE|__int64|__int32|__int16|__int8|long|int|short|char|void)(?:\s*\*)+\s*\)\s*\(\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\)\s*=\s*(.+)$",
-        )
-        .unwrap(),
-        ida_ptr_offset_expr: Regex::new(
-            r"\*\s*\(\s*(?:(?:const|unsigned|signed)\s+)*(?:_QWORD|_DWORD|_WORD|_BYTE|__int64|__int32|__int16|__int8|long|int|short|char|void)(?:\s*\*)+\s*\)\s*\(\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\)|\*\s*\(\s*\(\s*((?:(?:const|unsigned|signed)\s+)*(?:_QWORD|_DWORD|_WORD|_BYTE|__int64|__int32|__int16|__int8|long|int|short|char|void)(?:\s*\*)*)\s*\*\s*\)\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\)",
-        )
-        .unwrap(),
         fixed_array_decl: Regex::new(
-            r"\b(?:char|unsigned\s+char|uint8_t|int8_t|_BYTE|wchar_t|short|int|_DWORD)\s+([A-Za-z_]\w*)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]",
+            r"\b(char|unsigned\s+char|uint8_t|int8_t|_BYTE|wchar_t|short|_WORD|int|uint32_t|int32_t|_DWORD|long|__int64|_QWORD)\s+([A-Za-z_]\w*)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]",
         )
         .unwrap(),
         register_natives_entry: Regex::new(
@@ -565,10 +609,17 @@ fn byte_to_line_1based(src: &str, pos: usize) -> usize {
 struct SsaBuilder<'a> {
     src: &'a str,
     class_name: &'a str,
+    is_java: bool,
     blocks: Vec<BasicBlock>,
     next_val: ValueId,
     num_phis: usize,
     local_var_types: HashMap<String, String>,
+    param_idx_map: HashMap<String, usize>,
+    ptr_targets: HashMap<String, BTreeSet<String>>,
+    fixed_buf_caps: HashMap<String, u64>,
+    local_constructed_vars: HashSet<String>,
+    known_const_lits: HashMap<String, String>,
+    alloc_formula_by_val: HashMap<ValueId, (ValueId, u64, i64, bool)>,
     ever_held_nonconst: HashSet<String>,
     reassigned_to_const: BTreeSet<String>,
     returned_guard_checks: Vec<(ValueId, GuardMask)>,
@@ -577,14 +628,32 @@ struct SsaBuilder<'a> {
 }
 
 impl<'a> SsaBuilder<'a> {
-    fn new(src: &'a str, class_name: &'a str) -> Self {
+    fn new(src: &'a str, class_name: &'a str, is_java: bool) -> Self {
+        static FILE_CONST_RE: OnceLock<Regex> = OnceLock::new();
+        let fcre = FILE_CONST_RE.get_or_init(|| {
+            Regex::new(
+                r#"(?m)^[ 	]*(?:(?:private|protected|public|internal|static|final|const|constexpr)\s+)*(?:final|const|constexpr)\s+(?:static\s+)?(?:boolean|bool|int|long|uint32_t|String|char\s*\*|val)\s+([A-Za-z_$][\w$]*)\s*=\s*(true|false|-?(?:0x[0-9A-Fa-f]+|\d+)|"[A-Za-z0-9_./:-]*")\s*;?"#,
+            )
+            .unwrap()
+        });
+        let mut init_consts = HashMap::new();
+        for cap in fcre.captures_iter(src) {
+            init_consts.insert(cap[1].to_string(), normalize_const_atom_lit(&cap[2]));
+        }
         Self {
             src,
             class_name,
+            is_java,
             blocks: vec![BasicBlock::new(0)],
             next_val: 0,
             num_phis: 0,
             local_var_types: HashMap::new(),
+            param_idx_map: HashMap::new(),
+            ptr_targets: HashMap::new(),
+            fixed_buf_caps: HashMap::new(),
+            local_constructed_vars: HashSet::new(),
+            known_const_lits: init_consts,
+            alloc_formula_by_val: HashMap::new(),
             ever_held_nonconst: HashSet::new(),
             reassigned_to_const: BTreeSet::new(),
             returned_guard_checks: Vec::new(),
@@ -746,6 +815,241 @@ impl<'a> SsaBuilder<'a> {
         res
     }
 
+    fn extract_numeric_bounds(
+        &self,
+        cond_txt: &str,
+        env: &HashMap<String, ValueId>,
+    ) -> Vec<(String, Option<i128>, Option<i128>, Option<i128>, Option<i128>)> {
+        let mut t = cond_txt.trim();
+        while t.starts_with('(') && t.ends_with(')') && matching_outer_parens(t) {
+            t = t[1..t.len() - 1].trim();
+        }
+        if t.contains("&&") && !t.contains("||") && !t.starts_with('!') {
+            let mut out = Vec::new();
+            for part in t.split("&&") {
+                for (v, tlo, thi, _flo, _fhi) in self.extract_single_numeric_bound(part, env) {
+                    out.push((v, tlo, thi, None, None));
+                }
+            }
+            return out;
+        }
+        if t.contains("||") && !t.contains("&&") && !t.starts_with('!') {
+            let mut out = Vec::new();
+            for part in t.split("||") {
+                for (v, _tlo, _thi, flo, fhi) in self.extract_single_numeric_bound(part, env) {
+                    out.push((v, None, None, flo, fhi));
+                }
+            }
+            return out;
+        }
+        self.extract_single_numeric_bound(t, env)
+    }
+
+    fn extract_single_numeric_bound(
+        &self,
+        atom_txt: &str,
+        env: &HashMap<String, ValueId>,
+    ) -> Vec<(String, Option<i128>, Option<i128>, Option<i128>, Option<i128>)> {
+        static NUM_CMP_RE: OnceLock<Regex> = OnceLock::new();
+        let re = NUM_CMP_RE.get_or_init(|| {
+            Regex::new(
+                r"^(?:(!)\s*\(\s*)?(?:\(\s*(unsigned(?:\s+int|\s+long|\s+__int64)?|uint32_t|uint64_t|size_t)\s*\)\s*)?([A-Za-z_]\w*)\s*(<=|<|>=|>)\s*(-?(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*|sizeof\s*\(\s*([A-Za-z_]\w*)\s*\))\s*\)?$",
+            )
+            .unwrap()
+        });
+        let mut s = atom_txt.trim();
+        while s.starts_with('(') && s.ends_with(')') && matching_outer_parens(s) {
+            s = s[1..s.len() - 1].trim();
+        }
+        let Some(cap) = re.captures(s) else {
+            return Vec::new();
+        };
+        let is_neg = cap.get(1).is_some();
+        let is_uns = cap.get(2).is_some();
+        let vname = &cap[3];
+        if !env.contains_key(vname) {
+            return Vec::new();
+        }
+        let op = &cap[4];
+        let rhs_val: i128 = if let Some(sz_var) = cap.get(6) {
+            match self.fixed_buf_caps.get(sz_var.as_str()) {
+                Some(&cap_b) => cap_b as i128,
+                None => return Vec::new(),
+            }
+        } else {
+            let raw_n = cap[5].trim().trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
+            if let Some(neg_hex) = raw_n.strip_prefix("-0x").or_else(|| raw_n.strip_prefix("-0X")) {
+                match i128::from_str_radix(neg_hex, 16) {
+                    Ok(v) => -v,
+                    Err(_) => return Vec::new(),
+                }
+            } else if let Some(hex) = raw_n.strip_prefix("0x").or_else(|| raw_n.strip_prefix("0X")) {
+                match i128::from_str_radix(hex, 16) {
+                    Ok(v) => v,
+                    Err(_) => return Vec::new(),
+                }
+            } else {
+                match raw_n.parse::<i128>() {
+                    Ok(v) => v,
+                    Err(_) => return Vec::new(),
+                }
+            }
+        };
+
+        let uns_lo = if is_uns { Some(0i128) } else { None };
+        let (mut t_lo, mut t_hi, mut f_lo, mut f_hi) = match op {
+            "<=" => (uns_lo, Some(rhs_val), Some(rhs_val + 1), None),
+            "<" => (uns_lo, Some(rhs_val - 1), Some(rhs_val), None),
+            ">=" => (Some(rhs_val), None, uns_lo, Some(rhs_val - 1)),
+            ">" => (Some(rhs_val + 1), None, uns_lo, Some(rhs_val)),
+            _ => return Vec::new(),
+        };
+        if is_neg {
+            std::mem::swap(&mut t_lo, &mut f_lo);
+            std::mem::swap(&mut t_hi, &mut f_hi);
+        }
+        vec![(vname.to_string(), t_lo, t_hi, f_lo, f_hi)]
+    }
+
+    fn extract_branch_atom(&self, cond_txt: &str) -> Option<PathAtom> {
+        static EQ_RE: OnceLock<Regex> = OnceLock::new();
+        static STR_EQ_RE: OnceLock<Regex> = OnceLock::new();
+        let eq_re = EQ_RE.get_or_init(|| {
+            Regex::new(
+                r#"^([A-Za-z_$][\w$]*)\s*(==|!=)\s*(-?(?:0x[0-9A-Fa-f]+|\d+)|true|false|"[A-Za-z0-9_./:-]+"|'[A-Za-z0-9_]')$"#,
+            )
+            .unwrap()
+        });
+        let str_eq = STR_EQ_RE.get_or_init(|| {
+            Regex::new(r#"^(!?)\s*([A-Za-z_$][\w$]*)\.equals\s*\(\s*"([A-Za-z0-9_./:-]+)"\s*\)$"#).unwrap()
+        });
+        let mut t = cond_txt.trim();
+        while t.starts_with('(') && t.ends_with(')') && matching_outer_parens(t) {
+            t = t[1..t.len() - 1].trim();
+        }
+        if t.contains("&&") || t.contains("||") {
+            return None;
+        }
+        if let Some(c) = eq_re.captures(t) {
+            let v = c[1].to_string();
+            let is_eq = &c[2] == "==";
+            let lit = normalize_const_atom_lit(&c[3]);
+            return Some(PathAtom { var: v, is_eq, lit });
+        }
+        if let Some(c) = str_eq.captures(t) {
+            let neg = &c[1] == "!";
+            return Some(PathAtom {
+                var: c[2].to_string(),
+                is_eq: !neg,
+                lit: c[3].to_string(),
+            });
+        }
+        let (neg, ident) = if let Some(rest) = t.strip_prefix('!') {
+            (true, rest.trim())
+        } else {
+            (false, t)
+        };
+        if is_valid_ident(ident) && !matches!(ident, "true" | "false" | "null" | "NULL") {
+            return Some(PathAtom {
+                var: ident.to_string(),
+                is_eq: !neg,
+                lit: "true".to_string(),
+            });
+        }
+        None
+    }
+
+    fn parse_alloc_size_formula(
+        &self,
+        raw_expr: &str,
+        force_32bit_wrap: bool,
+        env: &HashMap<String, ValueId>,
+    ) -> Option<(ValueId, u64, i64, bool)> {
+        static MUL_RE: OnceLock<Regex> = OnceLock::new();
+        static SHL_RE: OnceLock<Regex> = OnceLock::new();
+        static ADD_RE: OnceLock<Regex> = OnceLock::new();
+        static MUL_SIZEOF_RE: OnceLock<Regex> = OnceLock::new();
+
+        let mul_re = MUL_RE.get_or_init(|| {
+            Regex::new(r"^(?:(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*)$").unwrap()
+        });
+        let mul_sz_re = MUL_SIZEOF_RE.get_or_init(|| {
+            Regex::new(r"^(?:sizeof\s*\(([^)]+)\)\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*sizeof\s*\(([^)]+)\))$").unwrap()
+        });
+        let shl_re = SHL_RE.get_or_init(|| {
+            Regex::new(r"^([A-Za-z_]\w*)\s*<<\s*(\d+)$").unwrap()
+        });
+        let add_re = ADD_RE.get_or_init(|| {
+            Regex::new(r"^([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*$").unwrap()
+        });
+
+        let mut s = raw_expr.trim();
+        let mut explicit_32_cast = force_32bit_wrap;
+        loop {
+            if s.starts_with('(') && s.ends_with(')') && matching_outer_parens(s) {
+                s = s[1..s.len() - 1].trim();
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("LODWORD(").and_then(|r| r.strip_suffix(')')) {
+                explicit_32_cast = true;
+                s = rest.trim();
+                continue;
+            }
+            if s.starts_with("(unsigned int)") || s.starts_with("(uint32_t)") || s.starts_with("(int)") || s.starts_with("(_DWORD)") {
+                explicit_32_cast = true;
+            }
+            if let Some(after) = strip_leading_c_cast(s) {
+                s = after.trim();
+                continue;
+            }
+            break;
+        }
+
+        if let Some(c) = mul_re.captures(s) {
+            let (vname, k_str) = if let (Some(km), Some(vm)) = (c.get(1), c.get(2)) {
+                (vm.as_str(), km.as_str())
+            } else {
+                (&c[3], &c[4])
+            };
+            let &vid = env.get(vname)?;
+            let k = parse_int_any(k_str)? as u64;
+            if k >= 2 {
+                return Some((vid, k, 0, true));
+            }
+        }
+        if let Some(c) = mul_sz_re.captures(s) {
+            let (ty_s, vname) = if let (Some(tm), Some(vm)) = (c.get(1), c.get(2)) {
+                (tm.as_str(), vm.as_str())
+            } else {
+                (&c[4], &c[3])
+            };
+            let &vid = env.get(vname)?;
+            let k = ida_type_stride(ty_s).max(4) as u64;
+            return Some((vid, k, 0, true));
+        }
+        if let Some(c) = shl_re.captures(s) {
+            let &vid = env.get(&c[1])?;
+            let sh = c[2].parse::<u32>().ok()?;
+            if (1..=16).contains(&sh) {
+                return Some((vid, 1u64 << sh, 0, true));
+            }
+        }
+        if let Some(c) = add_re.captures(s) {
+            let vname = &c[1];
+            let &vid = env.get(vname)?;
+            let k = parse_int_any(&c[2])? as i64;
+            let var_is_u32 = self
+                .local_var_types
+                .get(vname)
+                .map(|t| matches!(t.as_str(), "uint32_t" | "_DWORD"))
+                .unwrap_or(false);
+            if k > 0 && (explicit_32_cast || var_is_u32) {
+                return Some((vid, 1, k, true));
+            }
+        }
+        None
+    }
+
     /// Lower a statement sequence (either from Tree-sitter AST or line-based Kotlin/Jadx-fallback statements).
     fn lower_ast_block(
         &mut self,
@@ -810,16 +1114,39 @@ impl<'a> SsaBuilder<'a> {
                 self.blocks[cur_bb].term = Terminator::Return(ret_v, line);
                 None
             }
+            "break_statement" | "continue_statement" => Some((cur_bb, env)),
             "if_statement" => {
                 let cond_node = stmt.child_by_field_name("condition");
                 let cond_txt = cond_node.map(|n| ntext(self.src, n)).unwrap_or("");
                 let line = byte_to_line_1based(self.src, stmt.start_byte());
-                // Evaluate any calls inside condition in `cur_bb` (e.g. `if (!validate(x))`!)
                 let cond_call_guard_var = self.find_single_arg_call_in_cond(cond_txt, cur_bb, &mut env, line);
                 let cond_guards = self.extract_cond_guards(cond_txt, &env);
+                let num_bounds = self.extract_numeric_bounds(cond_txt, &env);
+                let branch_atom = self.extract_branch_atom(cond_txt);
 
+                let parent_atoms = self.blocks[cur_bb].path_atoms.clone();
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
+                self.blocks[then_bb].path_atoms = parent_atoms.clone();
+                self.blocks[else_bb].path_atoms = parent_atoms.clone();
+                if let Some(pa) = branch_atom {
+                    if let Some(cval) = self.known_const_lits.get(&pa.var) {
+                        let known_pa = PathAtom {
+                            var: pa.var.clone(),
+                            is_eq: true,
+                            lit: cval.clone(),
+                        };
+                        self.blocks[then_bb].path_atoms.push(known_pa.clone());
+                        self.blocks[else_bb].path_atoms.push(known_pa);
+                    }
+                    self.blocks[then_bb].path_atoms.push(pa.clone());
+                    self.blocks[else_bb].path_atoms.push(PathAtom {
+                        var: pa.var,
+                        is_eq: !pa.is_eq,
+                        lit: pa.lit,
+                    });
+                }
+
                 self.blocks[cur_bb].term = Terminator::Branch {
                     true_bb: then_bb,
                     false_bb: else_bb,
@@ -829,6 +1156,8 @@ impl<'a> SsaBuilder<'a> {
 
                 let mut then_env = env.clone();
                 let mut else_env = env.clone();
+                let pre_const_lits = self.known_const_lits.clone();
+
                 for (vname, gt, gf) in cond_guards {
                     if gt != GUARD_NONE {
                         if let Some(&old_v) = then_env.get(&vname) {
@@ -837,6 +1166,8 @@ impl<'a> SsaBuilder<'a> {
                                 dst: rv,
                                 src: old_v,
                                 add_guard: gt,
+                                clamp_lo: None,
+                                clamp_hi: None,
                             });
                             then_env.insert(vname.clone(), rv);
                         }
@@ -848,12 +1179,45 @@ impl<'a> SsaBuilder<'a> {
                                 dst: rv,
                                 src: old_v,
                                 add_guard: gf,
+                                clamp_lo: None,
+                                clamp_hi: None,
                             });
                             else_env.insert(vname.clone(), rv);
                         }
                     }
                 }
-                // Also support interprocedural custom validator calls in `if (!customCheck(x)) return;` / `if (!v.a(x)) return;`
+                for (vname, t_lo, t_hi, f_lo, f_hi) in num_bounds {
+                    if t_lo.is_some() || t_hi.is_some() {
+                        if let Some(&old_v) = then_env.get(&vname) {
+                            let add_g = (if t_lo.map(|x| x >= 0).unwrap_or(false) { GUARD_LOWER_BOUND } else { GUARD_NONE })
+                                | (if t_hi.is_some() { GUARD_UPPER_BOUND } else { GUARD_NONE });
+                            let rv = self.alloc_val(self.is_const_val[old_v]);
+                            self.blocks[then_bb].insts.push(IrInst::RefineGuard {
+                                dst: rv,
+                                src: old_v,
+                                add_guard: add_g,
+                                clamp_lo: t_lo,
+                                clamp_hi: t_hi,
+                            });
+                            then_env.insert(vname.clone(), rv);
+                        }
+                    }
+                    if f_lo.is_some() || f_hi.is_some() {
+                        if let Some(&old_v) = else_env.get(&vname) {
+                            let add_g = (if f_lo.map(|x| x >= 0).unwrap_or(false) { GUARD_LOWER_BOUND } else { GUARD_NONE })
+                                | (if f_hi.is_some() { GUARD_UPPER_BOUND } else { GUARD_NONE });
+                            let rv = self.alloc_val(self.is_const_val[old_v]);
+                            self.blocks[else_bb].insts.push(IrInst::RefineGuard {
+                                dst: rv,
+                                src: old_v,
+                                add_guard: add_g,
+                                clamp_lo: f_lo,
+                                clamp_hi: f_hi,
+                            });
+                            else_env.insert(vname.clone(), rv);
+                        }
+                    }
+                }
                 if let Some((recv_hint, callee_name, arg_var, is_neg)) = cond_call_guard_var {
                     let target_bb = if is_neg { else_bb } else { then_bb };
                     let target_env = if is_neg { &mut else_env } else { &mut then_env };
@@ -864,7 +1228,9 @@ impl<'a> SsaBuilder<'a> {
                             receiver: None,
                             receiver_type_hint: format!("__GUARD_REFINE__:{recv_hint}::{callee_name}"),
                             callee_name,
+                            indirect_callee: None,
                             args: vec![old_v],
+                            out_writes: Vec::new(),
                             line,
                             is_constructor: false,
                         });
@@ -877,7 +1243,6 @@ impl<'a> SsaBuilder<'a> {
 
                 let then_out = match cons {
                     Some(c) => {
-                        // Also treat Android `finish();` right before end of if-block or `exit(...)` as early exit
                         let c_txt = ntext(self.src, c);
                         let r = self.lower_ast_stmt(c, then_bb, then_env);
                         if r.is_some() && (c_txt.contains("abort(") || c_txt.contains("exit(")) {
@@ -888,10 +1253,11 @@ impl<'a> SsaBuilder<'a> {
                     }
                     None => Some((then_bb, then_env)),
                 };
+                let then_const_lits = self.known_const_lits.clone();
+                self.known_const_lits = pre_const_lits;
 
                 let else_out = match alt {
                     Some(a) => {
-                        // In tree-sitter-c/java, `alternative` may wrap `else_clause` or the inner statement
                         if a.kind() == "else_clause" {
                             let mut cur = a.walk();
                             let inner = a.named_children(&mut cur).next();
@@ -905,23 +1271,36 @@ impl<'a> SsaBuilder<'a> {
                     }
                     None => Some((else_bb, else_env)),
                 };
+                let else_const_lits = self.known_const_lits.clone();
 
                 match (then_out, else_out) {
                     (None, None) => None,
                     (Some((tb, tenv)), None) => {
+                        self.known_const_lits = then_const_lits;
                         let cont_bb = self.new_block();
+                        self.blocks[cont_bb].path_atoms = self.blocks[tb].path_atoms.clone();
                         self.blocks[tb].term = Terminator::Jump(cont_bb);
                         self.add_edge(tb, cont_bb);
                         Some((cont_bb, tenv))
                     }
                     (None, Some((eb, eenv))) => {
+                        self.known_const_lits = else_const_lits;
                         let cont_bb = self.new_block();
+                        self.blocks[cont_bb].path_atoms = self.blocks[eb].path_atoms.clone();
                         self.blocks[eb].term = Terminator::Jump(cont_bb);
                         self.add_edge(eb, cont_bb);
                         Some((cont_bb, eenv))
                     }
                     (Some((tb, tenv)), Some((eb, eenv))) => {
+                        let mut merged_consts = HashMap::new();
+                        for (k, va) in &then_const_lits {
+                            if else_const_lits.get(k) == Some(va) {
+                                merged_consts.insert(k.clone(), va.clone());
+                            }
+                        }
+                        self.known_const_lits = merged_consts;
                         let join_bb = self.new_block();
+                        self.blocks[join_bb].path_atoms = parent_atoms;
                         self.blocks[tb].term = Terminator::Jump(join_bb);
                         self.blocks[eb].term = Terminator::Jump(join_bb);
                         self.add_edge(tb, join_bb);
@@ -930,6 +1309,125 @@ impl<'a> SsaBuilder<'a> {
                         Some((join_bb, merged))
                     }
                 }
+            }
+            "switch_statement" | "switch_expression" => {
+                let cond_n = stmt.child_by_field_name("condition").or_else(|| stmt.child_by_field_name("value"));
+                let mut sel_txt = cond_n.map(|n| ntext(self.src, n).trim()).unwrap_or("");
+                while sel_txt.starts_with('(') && sel_txt.ends_with(')') && matching_outer_parens(sel_txt) {
+                    sel_txt = sel_txt[1..sel_txt.len() - 1].trim();
+                }
+                let sel_var = if is_valid_ident(sel_txt) { sel_txt.to_string() } else { String::new() };
+                let Some(body_n) = stmt.child_by_field_name("body") else {
+                    return Some((cur_bb, env));
+                };
+                let parent_atoms = self.blocks[cur_bb].path_atoms.clone();
+                let pre_const_lits = self.known_const_lits.clone();
+                let mut live_exits: Vec<(BlockId, HashMap<String, ValueId>)> = Vec::new();
+                let mut seen_case_lits: Vec<String> = Vec::new();
+                let mut has_default = false;
+
+                let mut cur = body_n.walk();
+                for arm in body_n.named_children(&mut cur) {
+                    let ak = arm.kind();
+                    if !matches!(ak, "switch_block_statement_group" | "switch_rule" | "case_statement") {
+                        continue;
+                    }
+                    let arm_txt = ntext(self.src, arm).trim();
+                    let is_def = arm_txt.starts_with("default");
+                    if is_def {
+                        has_default = true;
+                    }
+                    let case_lit_opt = extract_switch_case_literal(arm_txt);
+                    if let Some(ref cl) = case_lit_opt {
+                        seen_case_lits.push(cl.clone());
+                    }
+
+                    let arm_bb = self.new_block();
+                    self.add_edge(cur_bb, arm_bb);
+                    let mut arm_atoms = parent_atoms.clone();
+                    if !sel_var.is_empty() {
+                        if let Some(cval) = pre_const_lits.get(&sel_var) {
+                            arm_atoms.push(PathAtom {
+                                var: sel_var.clone(),
+                                is_eq: true,
+                                lit: cval.clone(),
+                            });
+                        }
+                        if let Some(cl) = case_lit_opt {
+                            arm_atoms.push(PathAtom {
+                                var: sel_var.clone(),
+                                is_eq: true,
+                                lit: cl,
+                            });
+                        } else if is_def {
+                            for prev_l in &seen_case_lits {
+                                arm_atoms.push(PathAtom {
+                                    var: sel_var.clone(),
+                                    is_eq: false,
+                                    lit: prev_l.clone(),
+                                });
+                            }
+                        }
+                    }
+                    self.blocks[arm_bb].path_atoms = arm_atoms;
+                    self.known_const_lits = pre_const_lits.clone();
+
+                    let mut cur_arm_bb = arm_bb;
+                    let mut cur_arm_env = env.clone();
+                    let mut terminated = false;
+                    let mut acur = arm.walk();
+                    for sub in arm.named_children(&mut acur) {
+                        let sk = sub.kind();
+                        if matches!(sk, "switch_label" | "identifier" | "number_literal" | "decimal_integer_literal" | "string_literal" | "char_literal") && sub.start_byte() < arm.start_byte() + 40 {
+                            continue;
+                        }
+                        if sk == "break_statement" {
+                            break;
+                        }
+                        match self.lower_ast_stmt(sub, cur_arm_bb, std::mem::take(&mut cur_arm_env)) {
+                            Some((nb, nenv)) => {
+                                cur_arm_bb = nb;
+                                cur_arm_env = nenv;
+                            }
+                            None => {
+                                terminated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !terminated {
+                        live_exits.push((cur_arm_bb, cur_arm_env));
+                    }
+                }
+                self.known_const_lits = pre_const_lits;
+                if !has_default {
+                    let fall_bb = self.new_block();
+                    self.blocks[fall_bb].path_atoms = parent_atoms.clone();
+                    self.add_edge(cur_bb, fall_bb);
+                    live_exits.push((fall_bb, env));
+                }
+                if live_exits.is_empty() {
+                    return None;
+                }
+                if live_exits.len() == 1 {
+                    let (only_bb, only_env) = live_exits.pop().unwrap();
+                    self.blocks[cur_bb].term = Terminator::Jump(only_bb);
+                    return Some((only_bb, only_env));
+                }
+                let mut acc_bb = live_exits[0].0;
+                let mut acc_env = live_exits[0].1.clone();
+                for (nxt_bb, nxt_env) in live_exits.into_iter().skip(1) {
+                    let jbb = self.new_block();
+                    self.blocks[jbb].path_atoms = parent_atoms.clone();
+                    self.blocks[acc_bb].term = Terminator::Jump(jbb);
+                    self.blocks[nxt_bb].term = Terminator::Jump(jbb);
+                    self.add_edge(acc_bb, jbb);
+                    self.add_edge(nxt_bb, jbb);
+                    acc_env = self.join_envs(jbb, acc_bb, &acc_env, nxt_bb, &nxt_env);
+                    acc_bb = jbb;
+                }
+                self.blocks[cur_bb].term = Terminator::Jump(acc_bb);
+                Some((acc_bb, acc_env))
             }
             "while_statement" | "for_statement" | "enhanced_for_statement" | "do_statement" => {
                 // Lower loop body linearly in a dedicated block connected via SSA join so loop mutations aren't lost
@@ -1034,69 +1532,121 @@ impl<'a> SsaBuilder<'a> {
 
         // 1. Fixed-size C/IDA stack array declaration (`char dest[128]`, `char dest[128] = {0}`, `_BYTE v9[64]`)
         if let Some(fc) = p.fixed_array_decl.captures(stmt) {
-            let arr_name = fc[1].to_string();
-            let vid = self.alloc_val(false);
-            self.blocks[bb].insts.push(IrInst::FixedBuffer {
-                dst: vid,
-            });
-            self.bind_var(env, &arr_name, vid);
-            return;
-        }
-
-        // 2. IDA pointer-offset store: `*(_QWORD *)(a1 + 24) = rhs` or `*((_QWORD *)a1 + 3) = rhs`
-        if let Some(ic) = p.ida_ptr_offset_lhs.captures(stmt) {
-            if let (Some(ty_m), Some(base_m), Some(idx_m), Some(rhs_m)) =
-                (ic.get(1), ic.get(2), ic.get(3), ic.get(4))
-            {
-                let stride = ida_type_stride(ty_m.as_str());
-                let idx = parse_int_any(idx_m.as_str()).unwrap_or(0);
-                let byte_off = idx * stride;
-                let base_v = env.get(base_m.as_str()).copied();
-                let val_v = self.lower_expr_text(rhs_m.as_str(), bb, env, line);
-                self.blocks[bb].insts.push(IrInst::StoreField {
-                    base: base_v,
-                    owner_hint: base_m.as_str().to_string(),
-                    field: format!("off_{byte_off}"),
-                    val: val_v,
-                    line,
+            if !stmt[..fc.get(0).unwrap().start()].contains('(') {
+                let elem_ty = &fc[1];
+                let arr_name = fc[2].to_string();
+                let count = parse_int_any(&fc[3]).unwrap_or(0) as u64;
+                let cap = count.saturating_mul(ida_type_stride(elem_ty) as u64);
+                let cap_opt = if cap > 0 { Some(cap) } else { None };
+                if let Some(c) = cap_opt {
+                    self.fixed_buf_caps.insert(arr_name.clone(), c);
+                }
+                let vid = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::FixedBuffer {
+                    dst: vid,
+                    cap_bytes: cap_opt,
                 });
-                return;
-            } else if let (Some(base_m), Some(off_m), Some(rhs_m)) = (ic.get(5), ic.get(6), ic.get(7)) {
-                let byte_off = parse_int_any(off_m.as_str()).unwrap_or(0);
-                let base_v = env.get(base_m.as_str()).copied();
-                let val_v = self.lower_expr_text(rhs_m.as_str(), bb, env, line);
-                self.blocks[bb].insts.push(IrInst::StoreField {
-                    base: base_v,
-                    owner_hint: base_m.as_str().to_string(),
-                    field: format!("off_{byte_off}"),
-                    val: val_v,
-                    line,
-                });
+                self.bind_var(env, &arr_name, vid);
                 return;
             }
         }
 
-        // 3. Top-level assignment (`lhs = rhs`, `lhs += rhs`, `Type lhs = rhs`, `val lhs = rhs`)
+        // 2. Top-level assignment (`lhs = rhs`, `lhs += rhs`, `*(_QWORD *)(a1 + 24) = rhs`, `*p = rhs`, `arr[0] = rhs`, `Type lhs = rhs`)
         if let Some((lhs_raw, op_plus, rhs_raw)) = split_top_level_assignment(stmt) {
             let lhs = lhs_raw.trim();
             let rhs = rhs_raw.trim();
 
-            // Field / struct member store (`this.f1445b = rhs`, `obj.field = rhs`, `ptr->field = rhs`)
-            if !lhs.contains(' ') && !lhs.contains('\t') && (lhs.contains('.') || lhs.contains("->")) {
-                let sep = if lhs.contains("->") { "->" } else { "." };
+            if lhs.starts_with('*') {
+                if let Some((inner_base, byte_off)) = parse_ida_deref_offset(lhs) {
+                    let base_v = self.lower_expr_text(inner_base, bb, env, line);
+                    let val_v = self.lower_expr_text(rhs, bb, env, line);
+                    self.blocks[bb].insts.push(IrInst::StoreField {
+                        base: Some(base_v),
+                        owner_hint: inner_base.trim().to_string(),
+                        field: format!("off_{byte_off}"),
+                        val: val_v,
+                        line,
+                    });
+                    return;
+                }
+                let mut deref_target = lhs[1..].trim();
+                while deref_target.starts_with('(') && deref_target.ends_with(')') && matching_outer_parens(deref_target) {
+                    deref_target = deref_target[1..deref_target.len() - 1].trim();
+                }
+                if is_valid_ident(deref_target) {
+                    let val_v = self.lower_expr_text(rhs, bb, env, line);
+                    if let Some(targets) = self.ptr_targets.get(deref_target).cloned() {
+                        if targets.len() == 1 {
+                            let t_var = targets.into_iter().next().unwrap();
+                            if self.is_const_val[val_v] {
+                                self.known_const_lits.insert(t_var.clone(), normalize_const_atom_lit(rhs));
+                            } else {
+                                self.known_const_lits.remove(&t_var);
+                            }
+                            self.bind_var(env, &t_var, val_v);
+                            return;
+                        } else if !targets.is_empty() {
+                            for t_var in targets {
+                                if let Some(&prev_v) = env.get(&t_var) {
+                                    let mv = self.alloc_val(self.is_const_val[prev_v] && self.is_const_val[val_v]);
+                                    self.blocks[bb].insts.push(IrInst::Copy {
+                                        dst: mv,
+                                        srcs: vec![prev_v, val_v],
+                                        add_guard: GUARD_NONE,
+                                    });
+                                    self.known_const_lits.remove(&t_var);
+                                    self.bind_var(env, &t_var, mv);
+                                } else {
+                                    self.bind_var(env, &t_var, val_v);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    if let Some(&pidx) = self.param_idx_map.get(deref_target) {
+                        self.blocks[bb].insts.push(IrInst::StoreOutParam {
+                            param_idx: pidx,
+                            val: val_v,
+                            line,
+                        });
+                        return;
+                    }
+                }
+            }
+
+            if let Some((arr_base, idx_key)) = parse_indexed_slot(lhs) {
+                if env.contains_key(arr_base) {
+                    let base_v = env.get(arr_base).copied();
+                    let val_v = self.lower_expr_text(rhs, bb, env, line);
+                    self.blocks[bb].insts.push(IrInst::StoreField {
+                        base: base_v,
+                        owner_hint: arr_base.to_string(),
+                        field: format!("idx:{idx_key}"),
+                        val: val_v,
+                        line,
+                    });
+                    return;
+                }
+            }
+
+            if !lhs.contains(' ') && !lhs.contains('\t') && !lhs.contains('(') && (lhs.contains('.') || lhs.contains("->")) {
+                let sep = if lhs.rfind("->").unwrap_or(0) > lhs.rfind('.').unwrap_or(0) { "->" } else { "." };
                 if let Some((base_s, fld_s)) = lhs.rsplit_once(sep) {
                     let base_trim = base_s.trim();
                     let fld_trim = fld_s.trim();
                     let val_v = self.lower_expr_text(rhs, bb, env, line);
                     let (base_v, owner_hint) = if base_trim == "this" || base_trim.ends_with(".this") {
                         (None, self.class_name.to_string())
-                    } else {
+                    } else if env.contains_key(base_trim) {
                         let oh = self
                             .local_var_types
                             .get(base_trim)
                             .cloned()
                             .unwrap_or_else(|| base_trim.to_string());
                         (env.get(base_trim).copied(), oh)
+                    } else {
+                        let bv = self.lower_expr_text(base_trim, bb, env, line);
+                        (Some(bv), base_trim.to_string())
                     };
                     self.blocks[bb].insts.push(IrInst::StoreField {
                         base: base_v,
@@ -1109,14 +1659,43 @@ impl<'a> SsaBuilder<'a> {
                 }
             }
 
-            // Local variable declaration or reassignment
             if let Some((opt_type, var_name)) = parse_lhs_var_decl(lhs) {
+                let is_32bit_decl = opt_type
+                    .as_deref()
+                    .map(|ty| matches!(ty, "int" | "uint32_t" | "int32_t" | "_DWORD"))
+                    .unwrap_or(false)
+                    || lhs.contains("unsigned int")
+                    || lhs.contains("uint32_t");
                 if let Some(ty) = opt_type {
                     if !ty.is_empty() {
                         self.local_var_types.insert(var_name.clone(), ty);
                     }
                 }
+                let mut clean_rhs = rhs;
+                while let Some(ac) = strip_leading_c_cast(clean_rhs) {
+                    clean_rhs = ac.trim();
+                }
+                if let Some(addr_var) = clean_rhs.strip_prefix('&').map(str::trim) {
+                    if is_valid_ident(addr_var) {
+                        let mut ts = BTreeSet::new();
+                        ts.insert(addr_var.to_string());
+                        self.ptr_targets.insert(var_name.clone(), ts);
+                    }
+                } else if is_valid_ident(clean_rhs) {
+                    if let Some(existing_pts) = self.ptr_targets.get(clean_rhs).cloned() {
+                        self.ptr_targets.insert(var_name.clone(), existing_pts);
+                    } else {
+                        self.ptr_targets.remove(&var_name);
+                    }
+                } else {
+                    self.ptr_targets.remove(&var_name);
+                }
+
                 let rhs_v = self.lower_expr_text(rhs, bb, env, line);
+                if let Some((base_v, scale, add_off, wraps32)) = self.parse_alloc_size_formula(rhs, is_32bit_decl, env) {
+                    self.alloc_formula_by_val.insert(rhs_v, (base_v, scale, add_off, wraps32));
+                }
+
                 let final_v = if op_plus {
                     if let Some(&prev_v) = env.get(&var_name) {
                         let cv = self.alloc_val(self.is_const_val[prev_v] && self.is_const_val[rhs_v]);
@@ -1132,7 +1711,11 @@ impl<'a> SsaBuilder<'a> {
                 } else {
                     rhs_v
                 };
-                // Infer local variable class type from `new Foo(...)`
+                if p.const_literal_only.is_match(rhs) && !op_plus {
+                    self.known_const_lits.insert(var_name.clone(), normalize_const_atom_lit(rhs));
+                } else {
+                    self.known_const_lits.remove(&var_name);
+                }
                 if let Some(rest) = rhs.strip_prefix("new ") {
                     let cname = rest
                         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$' && c != '.')
@@ -1143,6 +1726,7 @@ impl<'a> SsaBuilder<'a> {
                         .unwrap_or("");
                     if !cname.is_empty() {
                         self.local_var_types.insert(var_name.clone(), cname.to_string());
+                        self.local_constructed_vars.insert(var_name.clone());
                     }
                 }
                 self.bind_var(env, &var_name, final_v);
@@ -1209,34 +1793,141 @@ impl<'a> SsaBuilder<'a> {
             }
         }
 
-        // 2. IDA pointer-offset load: `*(_QWORD *)(a1 + 24)` or `*((_QWORD *)a1 + 3)`
-        if let Some(oc) = p.ida_ptr_offset_expr.captures(expr) {
-            if oc.get(0).unwrap().as_str().len() >= expr.len().saturating_sub(4) {
-                let (base_name, byte_off) = if let (Some(bm), Some(om)) = (oc.get(1), oc.get(2)) {
-                    (bm.as_str(), parse_int_any(om.as_str()).unwrap_or(0))
-                } else if let (Some(tm), Some(bm), Some(im)) = (oc.get(3), oc.get(4), oc.get(5)) {
-                    (
-                        bm.as_str(),
-                        parse_int_any(im.as_str()).unwrap_or(0) * ida_type_stride(tm.as_str()),
-                    )
-                } else {
-                    ("", 0)
-                };
-                if !base_name.is_empty() {
-                    let dst = self.alloc_val(false);
-                    self.blocks[bb].insts.push(IrInst::LoadField {
-                        dst,
-                        base: env.get(base_name).copied(),
-                        owner_hint: base_name.to_string(),
-                        field: format!("off_{byte_off}"),
-                    });
-                    return dst;
+        // 1b. Non-JNI indirect function-pointer / struct-vtable call in C/IDA:
+        //     `(*fp)(a1)` or `(*(__int64 (__fastcall **)(const char *))(ops + 16))(a1)`
+        if !self.is_java {
+            if let Some((callee_expr, args_raw)) = parse_indirect_c_call(expr) {
+                let ic_vid = self.lower_expr_text(&callee_expr, bb, env, line);
+                let arg_strs = split_top_level_args(args_raw);
+                let mut arg_vids = Vec::with_capacity(arg_strs.len());
+                let mut out_writes = Vec::new();
+                for (i, a) in arg_strs.iter().enumerate() {
+                    let at = a.trim();
+                    if let Some(ov_name) = at.strip_prefix('&').map(str::trim).filter(|s| is_valid_ident(s)) {
+                        let prev_v = env.get(ov_name).copied();
+                        let av = prev_v.unwrap_or_else(|| {
+                            let z = self.alloc_val(true);
+                            self.blocks[bb].insts.push(IrInst::Const { dst: z });
+                            z
+                        });
+                        arg_vids.push(av);
+                        let new_out = self.alloc_val(false);
+                        out_writes.push((i, new_out, prev_v));
+                    } else {
+                        arg_vids.push(self.lower_expr_text(at, bb, env, line));
+                    }
+                }
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::Call {
+                    dst: Some(dst),
+                    receiver: None,
+                    receiver_type_hint: String::new(),
+                    callee_name: "<indirect>".to_string(),
+                    indirect_callee: Some(ic_vid),
+                    args: arg_vids,
+                    out_writes: out_writes.clone(),
+                    line,
+                    is_constructor: false,
+                });
+                for (i, new_out, _) in out_writes {
+                    if let Some(ov_name) = arg_strs[i].trim().strip_prefix('&').map(str::trim) {
+                        self.known_const_lits.remove(ov_name);
+                        self.bind_var(env, ov_name, new_out);
+                    }
+                }
+                return dst;
+            }
+        }
+
+        // 2. Recursive IDA pointer-offset load (`*(_QWORD *)(a1 + 24)` or nested `*(_QWORD *)(*(_QWORD *)(a1 + 24) + 16)`)
+        //    and SVF local pointer dereference load (`*p`)
+        if expr.starts_with('*') {
+            if let Some((inner_base, byte_off)) = parse_ida_deref_offset(expr) {
+                let base_v = self.lower_expr_text(inner_base, bb, env, line);
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::LoadField {
+                    dst,
+                    base: Some(base_v),
+                    owner_hint: inner_base.trim().to_string(),
+                    field: format!("off_{byte_off}"),
+                });
+                return dst;
+            }
+            let mut deref_t = expr[1..].trim();
+            while deref_t.starts_with('(') && deref_t.ends_with(')') && matching_outer_parens(deref_t) {
+                deref_t = deref_t[1..deref_t.len() - 1].trim();
+            }
+            if is_valid_ident(deref_t) {
+                if let Some(targets) = self.ptr_targets.get(deref_t).cloned() {
+                    let srcs: Vec<ValueId> = targets.iter().filter_map(|t| env.get(t).copied()).collect();
+                    if srcs.len() == 1 {
+                        return srcs[0];
+                    } else if !srcs.is_empty() {
+                        let all_c = srcs.iter().all(|&v| self.is_const_val[v]);
+                        let dst = self.alloc_val(all_c);
+                        self.blocks[bb].insts.push(IrInst::Copy {
+                            dst,
+                            srcs,
+                            add_guard: GUARD_NONE,
+                        });
+                        return dst;
+                    }
                 }
             }
         }
 
-        // 3. Object creation `new Cls(arg0, arg1)` (Jadx anonymous/inner callback capture, `new File(dir, name)`, `new FileInputStream(p)`, `new ProcessBuilder(cmd)`)
+        // 2b. Ternary expression `cond ? then_e : else_e`
+        if let Some((c_part, t_part, f_part)) = split_top_level_ternary(expr) {
+            let cond_guards = self.extract_cond_guards(c_part, env);
+            let mut tv = self.lower_expr_text(t_part, bb, env, line);
+            let mut fv = self.lower_expr_text(f_part, bb, env, line);
+            for (vname, gt, gf) in cond_guards {
+                if gt != GUARD_NONE && t_part.trim() == vname {
+                    let rv = self.alloc_val(self.is_const_val[tv]);
+                    self.blocks[bb].insts.push(IrInst::RefineGuard {
+                        dst: rv,
+                        src: tv,
+                        add_guard: gt,
+                        clamp_lo: None,
+                        clamp_hi: None,
+                    });
+                    tv = rv;
+                }
+                if gf != GUARD_NONE && f_part.trim() == vname {
+                    let rv = self.alloc_val(self.is_const_val[fv]);
+                    self.blocks[bb].insts.push(IrInst::RefineGuard {
+                        dst: rv,
+                        src: fv,
+                        add_guard: gf,
+                        clamp_lo: None,
+                        clamp_hi: None,
+                    });
+                    fv = rv;
+                }
+            }
+            let dst = self.alloc_val(self.is_const_val[tv] && self.is_const_val[fv]);
+            self.blocks[bb].insts.push(IrInst::Copy {
+                dst,
+                srcs: vec![tv, fv],
+                add_guard: GUARD_NONE,
+            });
+            return dst;
+        }
+
+        // 3. Object & Fixed-Array creation `new Cls(arg0, arg1)` or `new byte[64]` / `new String[4]`
         if let Some(rest) = expr.strip_prefix("new ") {
+            if !rest.contains('(') && rest.contains('[') && rest.ends_with(']') {
+                if let Some((ty_part, sz_part)) = rest.split_once('[') {
+                    let sz_inner = sz_part.trim_end_matches(']').trim();
+                    let cap_opt = parse_int_any(sz_inner).map(|n| (n * ida_type_stride(ty_part.trim())) as u64);
+                    let dst = self.alloc_val(false);
+                    self.blocks[bb].insts.push(IrInst::FixedBuffer {
+                        dst,
+                        cap_bytes: cap_opt,
+                    });
+                    return dst;
+                }
+            }
             if let Some(lp) = rest.find('(') {
                 if let Some(rp) = rest.rfind(')') {
                     if rp >= lp {
@@ -1290,7 +1981,9 @@ impl<'a> SsaBuilder<'a> {
                             receiver: None,
                             receiver_type_hint: short_cls.to_string(),
                             callee_name: "<init>".to_string(),
+                            indirect_callee: None,
                             args: arg_vids.clone(),
+                            out_writes: Vec::new(),
                             line,
                             is_constructor: true,
                         });
@@ -1309,7 +2002,7 @@ impl<'a> SsaBuilder<'a> {
             }
         }
 
-        // 4. Top-level string/arithmetic concatenation `a + b` (or ternary `c ? a : b`)
+        // 4. Top-level string/arithmetic concatenation `a + b`
         let plus_parts = split_top_level_binary_plus(expr);
         if plus_parts.len() >= 2 {
             let mut srcs = Vec::new();
@@ -1330,15 +2023,30 @@ impl<'a> SsaBuilder<'a> {
             return dst;
         }
 
-        // 5. Function / Method Invocation `recv.method(args)` / `(*env)->GetStringUTFChars(...)` / `sub_14A0(a1, a2)`
+        // 5. Function / Method Invocation
         if let Some((recv_opt, callee_name, args_slice)) = parse_top_level_call(expr) {
             let arg_strs = split_top_level_args(args_slice);
-            let arg_vids: Vec<ValueId> = arg_strs
-                .iter()
-                .map(|a| self.lower_expr_text(a, bb, env, line))
-                .collect();
+            let mut arg_vids = Vec::with_capacity(arg_strs.len());
+            let mut out_writes: Vec<(usize, ValueId, Option<ValueId>)> = Vec::new();
+            for (i, a) in arg_strs.iter().enumerate() {
+                let at = a.trim();
+                if !self.is_java {
+                    if let Some(ov_name) = at.strip_prefix('&').map(str::trim).filter(|s| is_valid_ident(s)) {
+                        let prev_v = env.get(ov_name).copied();
+                        let av = prev_v.unwrap_or_else(|| {
+                            let z = self.alloc_val(true);
+                            self.blocks[bb].insts.push(IrInst::Const { dst: z });
+                            z
+                        });
+                        arg_vids.push(av);
+                        let new_out = self.alloc_val(false);
+                        out_writes.push((i, new_out, prev_v));
+                        continue;
+                    }
+                }
+                arg_vids.push(self.lower_expr_text(at, bb, env, line));
+            }
 
-            // 5a. Symbolic JNI API calls (`(*env)->GetStringUTFChars(env, jstr, 0)` or `env->GetStringUTFChars(jstr, 0)`)
             if is_jni_data_or_bridge_api(&callee_name) {
                 let has_env_arg0 = recv_opt
                     .as_deref()
@@ -1350,7 +2058,26 @@ impl<'a> SsaBuilder<'a> {
                 return self.handle_jni_api_call(&callee_name, &arg_strs, &arg_vids, has_env_arg0, bb, env, line);
             }
 
-            // 5b. Untrusted external source read (`getIntent().getStringExtra(...)`, `uri.getQueryParameter(...)`, `ReadString(...)`, `getenv(...)`)
+            let recv_is_local_carrier = recv_opt
+                .as_deref()
+                .map(|r| self.local_constructed_vars.contains(r.trim()))
+                .unwrap_or(false);
+            if matches!(callee_name.as_str(), "get" | "getOrDefault" | "getString" | "optString")
+                || (recv_is_local_carrier && matches!(callee_name.as_str(), "getStringExtra" | "getIntExtra" | "getLongExtra"))
+            {
+                if let (Some(r_str), Some(k_lit)) = (recv_opt.as_deref(), arg_strs.first().and_then(|s| extract_string_lit(s))) {
+                    let rv = self.lower_expr_text(r_str, bb, env, line);
+                    let dst = self.alloc_val(false);
+                    self.blocks[bb].insts.push(IrInst::LoadField {
+                        dst,
+                        base: Some(rv),
+                        owner_hint: r_str.trim().to_string(),
+                        field: format!("key:{k_lit}"),
+                    });
+                    return dst;
+                }
+            }
+
             if p.untrusted_source_call.is_match(&format!("{callee_name}(")) {
                 let dst = self.alloc_val(false);
                 self.blocks[bb].insts.push(IrInst::DirectSource {
@@ -1370,13 +2097,26 @@ impl<'a> SsaBuilder<'a> {
                 return dst;
             }
 
-            // 5c. Dynamic memory allocations (`malloc(n)`, `calloc(cnt, sz)`, `realloc(p, n)`)
             if matches!(callee_name.as_str(), "malloc" | "alloca" | "valloc" | "kmalloc" | "kzalloc" | "vmalloc") {
                 if let Some(&sz_v) = arg_vids.first() {
+                    let (base_sz_v, mul_scale, add_offset, wraps_32bit) = if let Some(arg0_s) = arg_strs.first() {
+                        if let Some(f) = self.parse_alloc_size_formula(arg0_s, false, env) {
+                            f
+                        } else if let Some(&f2) = self.alloc_formula_by_val.get(&sz_v) {
+                            f2
+                        } else {
+                            (sz_v, 1, 0, false)
+                        }
+                    } else {
+                        (sz_v, 1, 0, false)
+                    };
                     let dst = self.alloc_val(false);
                     self.blocks[bb].insts.push(IrInst::AllocDynamic {
                         dst,
-                        size_val: sz_v,
+                        size_val: base_sz_v,
+                        mul_scale,
+                        add_offset,
+                        wraps_32bit,
                     });
                     return dst;
                 }
@@ -1391,15 +2131,16 @@ impl<'a> SsaBuilder<'a> {
                 self.blocks[bb].insts.push(IrInst::AllocDynamic {
                     dst,
                     size_val: sz_v,
+                    mul_scale: 1,
+                    add_offset: 0,
+                    wraps_32bit: false,
                 });
                 return dst;
             }
 
-            // 5d. Known Security Sinks (Java, Kotlin & C/C++/IDA)
             let recv_vid = recv_opt.as_deref().map(|r| self.lower_expr_text(r, bb, env, line));
             self.emit_direct_sink_if_applicable(&callee_name, recv_vid, &arg_vids, bb, line);
 
-            // 5e. Sanitizing transform functions (`getCanonicalPath`, `realpath`, `escapeshellarg`, `JSONObject.quote`)
             if matches!(callee_name.as_str(), "getCanonicalPath" | "getCanonicalFile" | "toRealPath" | "realpath" | "CanonicalizePath") {
                 let mut srcs = arg_vids.clone();
                 if let Some(rv) = recv_vid {
@@ -1423,7 +2164,38 @@ impl<'a> SsaBuilder<'a> {
                 return dst;
             }
 
-            // 5f. Fluent / mutating data carriers (`sb.append(x)`, `uri.toString()`, `Base64.decode(x)`, `Uri.parse(x)`, `intent.putExtra(k, x)`, `intent.setData(x)`, `str.substring(...)`, `LODWORD(x)`)
+            if matches!(callee_name.as_str(), "put" | "putString" | "putCharSequence" | "putInt" | "putLong" | "putExtra")
+                && arg_vids.len() >= 2
+            {
+                if let (Some(r_v), Some(r_str), Some(k_lit)) = (
+                    recv_vid,
+                    recv_opt.as_deref(),
+                    arg_strs.first().and_then(|s| extract_string_lit(s)),
+                ) {
+                    self.blocks[bb].insts.push(IrInst::StoreField {
+                        base: Some(r_v),
+                        owner_hint: r_str.trim().to_string(),
+                        field: format!("key:{k_lit}"),
+                        val: arg_vids[1],
+                        line,
+                    });
+                    let r_ty = self.local_var_types.get(r_str.trim()).map(|s| s.as_str()).unwrap_or("");
+                    if callee_name == "putExtra" || r_ty == "Intent" {
+                        let dst = self.alloc_val(self.is_const_val[r_v] && self.is_const_val[arg_vids[1]]);
+                        self.blocks[bb].insts.push(IrInst::Copy {
+                            dst,
+                            srcs: vec![r_v, arg_vids[1]],
+                            add_guard: GUARD_NONE,
+                        });
+                        if env.contains_key(r_str.trim()) {
+                            self.bind_var(env, r_str.trim(), dst);
+                        }
+                        return dst;
+                    }
+                    return r_v;
+                }
+            }
+
             if matches!(
                 callee_name.as_str(),
                 "append" | "putExtra" | "setData" | "replace" | "substring" | "trim"
@@ -1442,7 +2214,13 @@ impl<'a> SsaBuilder<'a> {
                     srcs,
                     add_guard: GUARD_NONE,
                 });
-                // Mutate receiver variable in SSA env (`sb.append(x)` updates `sb` to `sb_next`!)
+                if callee_name == "LODWORD" {
+                    if let Some(a0) = arg_strs.first() {
+                        if let Some(f) = self.parse_alloc_size_formula(a0, true, env) {
+                            self.alloc_formula_by_val.insert(dst, f);
+                        }
+                    }
+                }
                 if matches!(callee_name.as_str(), "append" | "putExtra" | "setData") {
                     if let Some(rname) = recv_opt.as_deref() {
                         let rt = rname.trim();
@@ -1453,7 +2231,7 @@ impl<'a> SsaBuilder<'a> {
                 }
                 return dst;
             }
-            // C/IDA buffer copy mutators (`snprintf(dst, sizeof(dst), "%s", src)` vs `strcpy(dst, src)`)
+
             if matches!(callee_name.as_str(), "strcpy" | "__strcpy_chk" | "strcat" | "strncpy" | "memcpy" | "memmove" | "qmemcpy" | "__memcpy_chk" | "_memcpy_chk" | "sprintf" | "__sprintf_chk" | "snprintf")
                 && arg_vids.len() >= 2
             {
@@ -1476,7 +2254,23 @@ impl<'a> SsaBuilder<'a> {
                 }
             }
 
-            // 5g. General Interprocedural Call (resolved via Tarjan SCC Function Summary!)
+            let mut indirect_callee = None;
+            if !self.is_java {
+                if recv_opt.is_none() {
+                    if let Some(&fp_v) = env.get(&callee_name) {
+                        indirect_callee = Some(fp_v);
+                    }
+                } else if let Some(rv) = recv_vid {
+                    let fp_v = self.alloc_val(false);
+                    self.blocks[bb].insts.push(IrInst::LoadField {
+                        dst: fp_v,
+                        base: Some(rv),
+                        owner_hint: recv_opt.as_deref().unwrap_or("").trim().to_string(),
+                        field: callee_name.clone(),
+                    });
+                    indirect_callee = Some(fp_v);
+                }
+            }
             let recv_type_hint = recv_opt
                 .as_deref()
                 .map(|r| {
@@ -1497,16 +2291,38 @@ impl<'a> SsaBuilder<'a> {
                 receiver: recv_vid,
                 receiver_type_hint: recv_type_hint,
                 callee_name,
+                indirect_callee,
                 args: arg_vids,
+                out_writes: out_writes.clone(),
                 line,
                 is_constructor: false,
             });
+            for (i, new_out, _) in out_writes {
+                if let Some(ov_name) = arg_strs[i].trim().strip_prefix('&').map(str::trim) {
+                    self.known_const_lits.remove(ov_name);
+                    self.bind_var(env, ov_name, new_out);
+                }
+            }
             return dst;
         }
 
-        // 6. Field / member access (`this.f1445b`, `obj.field`, `ptr->field`, Kotlin `intent.data`)
+        // 5h. Array / indexed slot read (`arr[0]`)
+        if let Some((arr_base, idx_key)) = parse_indexed_slot(expr) {
+            if let Some(&bv) = env.get(arr_base) {
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::LoadField {
+                    dst,
+                    base: Some(bv),
+                    owner_hint: arr_base.to_string(),
+                    field: format!("idx:{idx_key}"),
+                });
+                return dst;
+            }
+        }
+
+        // 6. Field / member access (`this.f1445b`, `obj.field`, `a.b.c`, `ptr->field`, Kotlin `intent.data`)
         if !expr.contains('(') && (expr.contains('.') || expr.contains("->")) {
-            let sep = if expr.contains("->") { "->" } else { "." };
+            let sep = if expr.rfind("->").unwrap_or(0) > expr.rfind('.').unwrap_or(0) { "->" } else { "." };
             if let Some((base_s, fld_s)) = expr.rsplit_once(sep) {
                 let b_trim = base_s.trim().trim_end_matches('?');
                 let f_trim = fld_s.trim();
@@ -1522,13 +2338,16 @@ impl<'a> SsaBuilder<'a> {
                 let dst = self.alloc_val(false);
                 let (base_v, owner_hint) = if b_trim == "this" || b_trim.ends_with(".this") {
                     (None, self.class_name.to_string())
-                } else {
+                } else if env.contains_key(b_trim) {
                     let oh = self
                         .local_var_types
                         .get(b_trim)
                         .cloned()
                         .unwrap_or_else(|| b_trim.to_string());
                     (env.get(b_trim).copied(), oh)
+                } else {
+                    let bv = self.lower_expr_text(b_trim, bb, env, line);
+                    (Some(bv), b_trim.to_string())
                 };
                 self.blocks[bb].insts.push(IrInst::LoadField {
                     dst,
@@ -1540,16 +2359,24 @@ impl<'a> SsaBuilder<'a> {
             }
         }
 
-        // Bare member field reference (e.g. `freePtr(ptr)` reading `this.ptr` when `ptr` is not in local `env`)
-        if is_valid_ident(expr) && !env.contains_key(expr) && !self.class_name.is_empty() {
-            let dst = self.alloc_val(false);
-            self.blocks[bb].insts.push(IrInst::LoadField {
-                dst,
-                base: None,
-                owner_hint: self.class_name.to_string(),
-                field: expr.to_string(),
-            });
-            return dst;
+        if is_valid_ident(expr) && !env.contains_key(expr) {
+            if self.is_java && !self.class_name.is_empty() {
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::LoadField {
+                    dst,
+                    base: None,
+                    owner_hint: self.class_name.to_string(),
+                    field: expr.to_string(),
+                });
+                return dst;
+            } else if !self.is_java {
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::FuncRef {
+                    dst,
+                    fn_name: expr.to_string(),
+                });
+                return dst;
+            }
         }
 
         // Fallback: aggregate referenced SSA variables in complex expression (e.g. `buf[i]`, `(a & 0xFF)`, Kotlin string template `"${x}"`)
@@ -2199,6 +3026,241 @@ fn parse_top_level_call(expr: &str) -> Option<(Option<String>, String, &str)> {
     None
 }
 
+fn normalize_const_atom_lit(raw: &str) -> String {
+    let t = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(n) = parse_int_any(t) {
+        return n.to_string();
+    }
+    t.to_string()
+}
+
+fn extract_string_lit(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') && !t[1..t.len() - 1].contains('"') {
+        Some(t[1..t.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_switch_case_literal(arm_txt: &str) -> Option<String> {
+    let rest = arm_txt.strip_prefix("case ")?.trim();
+    let end_idx = rest.find(|c| matches!(c, ':' | '-'))?;
+    let lit = rest[..end_idx].trim();
+    if lit.is_empty() || lit.contains(',') {
+        return None;
+    }
+    Some(normalize_const_atom_lit(lit))
+}
+
+fn parse_indexed_slot(s: &str) -> Option<(&str, String)> {
+    let t = s.trim();
+    if !t.ends_with(']') {
+        return None;
+    }
+    let lb = t.find('[')?;
+    let base = t[..lb].trim();
+    if !is_valid_ident(base) {
+        return None;
+    }
+    let inner = t[lb + 1..t.len() - 1].trim();
+    if inner.is_empty() || inner.contains('[') {
+        return None;
+    }
+    if let Some(n) = parse_int_any(inner) {
+        return Some((base, n.to_string()));
+    }
+    if let Some(sl) = extract_string_lit(inner) {
+        return Some((base, sl));
+    }
+    None
+}
+
+fn parse_ida_deref_offset(s: &str) -> Option<(&str, usize)> {
+    let rest = s.trim().strip_prefix('*')?.trim();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut first_rp = None;
+    for (i, b) in rest.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    first_rp = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let rp = first_rp?;
+    let inside_first = rest[1..rp].trim();
+    let after_first = rest[rp + 1..].trim();
+
+    if !after_first.is_empty() {
+        let mut inner = after_first;
+        if inner.starts_with('(') && inner.ends_with(')') && matching_outer_parens(inner) {
+            inner = inner[1..inner.len() - 1].trim();
+        }
+        let parts = split_top_level_binary_plus(inner);
+        if parts.len() == 2 {
+            if let Some(off_n) = parse_int_any(parts[1]) {
+                let mut base_s = parts[0].trim();
+                let mut mult = 1usize;
+                if let Some(after_c) = strip_leading_c_cast(base_s) {
+                    if let Some(lp_c) = base_s.find(')') {
+                        let cast_ty = base_s[1..lp_c].trim().trim_end_matches('*').trim();
+                        mult = ida_type_stride(cast_ty);
+                    }
+                    base_s = after_c.trim();
+                }
+                return Some((base_s, off_n * mult));
+            }
+        } else if is_valid_ident(inner) && inside_first.contains('*') {
+            return Some((inner, 0));
+        }
+    } else if matching_outer_parens(rest) {
+        let parts = split_top_level_binary_plus(inside_first);
+        if parts.len() == 2 {
+            if let Some(off_n) = parse_int_any(parts[1]) {
+                let mut base_s = parts[0].trim();
+                let mut mult = 1usize;
+                if let Some(after_c) = strip_leading_c_cast(base_s) {
+                    if let Some(lp_c) = base_s.find(')') {
+                        let cast_ty = base_s[1..lp_c].trim().trim_end_matches('*').trim();
+                        mult = ida_type_stride(cast_ty);
+                    }
+                    base_s = after_c.trim();
+                }
+                return Some((base_s, off_n * mult));
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_ternary(expr: &str) -> Option<(&str, &str, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth = 0i32;
+    let mut in_q = 0u8;
+    let mut q_pos = None;
+    let mut nested_q = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_q != 0 {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == in_q {
+                in_q = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_q = b,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b'?' if depth == 0 => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'.' {
+                    i += 2;
+                    continue;
+                }
+                if q_pos.is_none() {
+                    q_pos = Some(i);
+                } else {
+                    nested_q += 1;
+                }
+            }
+            b':' if depth == 0 && q_pos.is_some() => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    continue;
+                }
+                if nested_q > 0 {
+                    nested_q -= 1;
+                } else {
+                    let qp = q_pos.unwrap();
+                    return Some((expr[..qp].trim(), expr[qp + 1..i].trim(), expr[i + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_indirect_c_call(expr: &str) -> Option<(String, &str)> {
+    let t = expr.trim();
+    if !t.starts_with('(') || !t.ends_with(')') {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let mut depth = 0i32;
+    let mut in_q = 0u8;
+    let mut first_close = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_q != 0 {
+            if b == in_q && (i == 0 || bytes[i - 1] != b'\\') {
+                in_q = 0;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_q = b,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    first_close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let fc = first_close?;
+    if fc + 2 > t.len() {
+        return None;
+    }
+    let after = t[fc + 1..].trim();
+    if !after.starts_with('(') || !after.ends_with(')') || !matching_outer_parens(after) {
+        return None;
+    }
+    let callee_inner = t[1..fc].trim();
+    if let Some(stripped) = callee_inner.strip_prefix('*') {
+        let st = stripped.trim();
+        if is_valid_ident(st) {
+            return Some((st.to_string(), &after[1..after.len() - 1]));
+        }
+        // Normalize IDA function-pointer cast `*(__int64 (__fastcall **)(const char *))(ops + 16)` -> `*(_QWORD *)(ops + 16)`
+        if st.starts_with('(') {
+            let mut d = 0i32;
+            for (k, ch) in st.bytes().enumerate() {
+                if ch == b'(' {
+                    d += 1;
+                } else if ch == b')' {
+                    d -= 1;
+                    if d == 0 {
+                        let tail = st[k + 1..].trim();
+                        if !tail.is_empty() {
+                            return Some((format!("*(_QWORD *){tail}"), &after[1..after.len() - 1]));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some((callee_inner.to_string(), &after[1..after.len() - 1]))
+}
+
 // ============================================================================
 // 8. Per-File AST / Fallback Function Lowering (`Java`, `Kotlin`, `C/C++/IDA`)
 // ============================================================================
@@ -2537,7 +3599,7 @@ fn lower_single_ast_function(
     } else {
         current_cls.to_string()
     };
-    let mut builder = SsaBuilder::new(src, &fqcn);
+    let mut builder = SsaBuilder::new(src, &fqcn, lang == "java");
     let mut env = HashMap::new();
     for (idx, (pname, pty)) in params.iter().zip(param_types.iter()).enumerate() {
         let vid = builder.alloc_val(false);
@@ -2545,6 +3607,7 @@ fn lower_single_ast_function(
             dst: vid,
             idx,
         });
+        builder.param_idx_map.insert(pname.clone(), idx);
         if !pty.is_empty() {
             builder.local_var_types.insert(pname.clone(), pty.clone());
         }
@@ -2634,7 +3697,7 @@ fn lower_kotlin_or_fallback_file(
         }
 
         let fqcn = if pkg.is_empty() { cls_name.clone() } else { format!("{pkg}.{cls_name}") };
-        let mut builder = SsaBuilder::new(&clean, &fqcn);
+        let mut builder = SsaBuilder::new(&clean, &fqcn, true);
         let mut env = HashMap::new();
         for (idx, (pname, pty)) in params.iter().zip(param_types.iter()).enumerate() {
             let vid = builder.alloc_val(false);
@@ -2642,6 +3705,7 @@ fn lower_kotlin_or_fallback_file(
                 dst: vid,
                 idx,
             });
+            builder.param_idx_map.insert(pname.clone(), idx);
             if !pty.is_empty() {
                 builder.local_var_types.insert(pname.clone(), pty.clone());
             }
@@ -2674,6 +3738,8 @@ fn lower_kotlin_or_fallback_file(
                                             dst: rv,
                                             src: old_v,
                                             add_guard: gf,
+                                            clamp_lo: None,
+                                            clamp_hi: None,
                                         });
                                         env.insert(vname, rv);
                                     }
@@ -2770,6 +3836,8 @@ struct ParamSinkPath {
     param_idx: usize,
     sink_kind: SinkKind,
     guards: GuardMask,
+    dst_fixed_cap: Option<u64>,
+    alloc_overflow_scale: Option<(u64, i64)>, // Some((mul_scale, add_offset)) when 32-bit alloc wraparound applies
     hops: usize,
     has_partial_phi_guard: bool,
     sink_func_id: usize,
@@ -2782,7 +3850,7 @@ struct ParamSinkPath {
 struct FieldSinkPath {
     owner_class: String,
     field: String,
-    is_arg_offset: Option<usize>, // Some(param_idx) for IDA `*(param + off)`
+    is_arg_offset: Option<usize>, // Some(param_idx) for IDA `*(param + off)` or key/index carrier
     sink_kind: SinkKind,
     guards: GuardMask,
     hops: usize,
@@ -2795,21 +3863,69 @@ struct FieldSinkPath {
 struct FuncSummary {
     param_to_ret: Vec<(usize, GuardMask)>,
     source_to_ret: Vec<(String, usize, GuardMask)>,
+    ret_concrete_types: BTreeSet<String>,
     param_guards: Vec<(usize, GuardMask)>,
-    param_to_class_field: Vec<(usize, String, String, GuardMask, usize)>, // (param_idx, cls, field, guard, line)
-    param_to_arg_offset: Vec<(usize, usize, String, GuardMask, usize)>,   // (src_param, base_param, off_field, guard, line)
+    out_param_from_param: Vec<(usize, usize, GuardMask)>,          // (src_param, dst_out_param, guard)
+    out_param_from_source: Vec<(usize, String, usize, GuardMask)>, // (dst_out_param, src_lbl, line, guard)
+    param_to_class_field: Vec<(usize, String, String, GuardMask, usize)>,
+    param_to_arg_offset: Vec<(usize, usize, String, GuardMask, usize)>,
     param_to_sinks: Vec<ParamSinkPath>,
     field_to_sinks: Vec<FieldSinkPath>,
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 struct SsaValFact {
     origins: BTreeSet<Origin>,
     guards: GuardMask,
     is_const: bool,
     is_fixed_buffer: bool,
+    fixed_buf_cap: Option<u64>,
+    lo: i128,
+    hi: i128,
+    has_upper_clamp: bool,
     alloc_sized_by: BTreeSet<Origin>,
+    alloc_mul_scale: u64,
+    alloc_add_offset: i64,
+    alloc_wraps_32bit: bool,
+    taint_atoms: BTreeSet<PathAtom>,
+    concrete_types: BTreeSet<String>,
+    fn_targets: BTreeSet<usize>,
     has_partial_phi_guard: bool,
+}
+
+impl Default for SsaValFact {
+    fn default() -> Self {
+        Self {
+            origins: BTreeSet::new(),
+            guards: GUARD_NONE,
+            is_const: false,
+            is_fixed_buffer: false,
+            fixed_buf_cap: None,
+            lo: i64::MIN as i128,
+            hi: i64::MAX as i128,
+            has_upper_clamp: false,
+            alloc_sized_by: BTreeSet::new(),
+            alloc_mul_scale: 1,
+            alloc_add_offset: 0,
+            alloc_wraps_32bit: false,
+            taint_atoms: BTreeSet::new(),
+            concrete_types: BTreeSet::new(),
+            fn_targets: BTreeSet::new(),
+            has_partial_phi_guard: false,
+        }
+    }
+}
+
+fn can_alloc_wrap_32bit(tf: &SsaValFact, mul_scale: u64, add_offset: i64) -> bool {
+    if mul_scale >= 2 {
+        let max_safe = (u32::MAX as i128) / (mul_scale as i128);
+        !tf.has_upper_clamp || tf.hi > max_safe || tf.lo < 0
+    } else if add_offset > 0 {
+        let max_safe = (u32::MAX as i128) - (add_offset as i128);
+        !tf.has_upper_clamp || tf.hi > max_safe || tf.lo < 0
+    } else {
+        false
+    }
 }
 
 fn unmangle_jni_export(c_name: &str) -> Option<String> {
@@ -3075,61 +4191,113 @@ fn compute_cfg_rpo(blocks: &[BasicBlock]) -> Vec<BlockId> {
     post
 }
 
+fn compose_access_path(
+    bv: ValueId,
+    field: &str,
+    val_access_path: &[Option<(ValueId, String)>],
+) -> (ValueId, String) {
+    if let Some((root_v, ref prefix)) = val_access_path[bv] {
+        let depth = prefix.split('.').count();
+        if depth < 3 {
+            return (root_v, format!("{prefix}.{field}"));
+        }
+    }
+    (bv, field.to_string())
+}
+
 fn evaluate_function_ssa(
     fid: usize,
     idx: &GlobalIrIndex,
     summaries: &[FuncSummary],
-    global_tainted_fields: &HashMap<(String, String), (String, usize, usize, GuardMask)>, // (cls, fld) -> (src_label, writer_fid, line, guard)
+    global_tainted_fields: &HashMap<(String, String), (String, usize, usize, GuardMask)>,
     max_hops: usize,
 ) -> (
     FuncSummary,
-    Vec<(String, String, String, usize, usize, GuardMask)>, // new tainted class fields: (cls, fld, label, writer_fid, line, guard)
+    Vec<(String, String, String, usize, usize, GuardMask)>,
     Vec<IrSsaFinding>,
     Option<SsaConstDisproof>,
 ) {
     let f = &idx.funcs[fid];
     let mut facts: Vec<SsaValFact> = vec![SsaValFact::default(); f.num_ssa_values];
+    let mut val_access_path: Vec<Option<(ValueId, String)>> = vec![None; f.num_ssa_values];
     let is_ext_entry = idx.is_external_entry_function(fid);
     let mut local_arg_offset_taint: HashMap<(ValueId, String), BTreeSet<Origin>> = HashMap::new();
+    let mut local_arg_offset_fn_targets: HashMap<(ValueId, String), BTreeSet<usize>> = HashMap::new();
     let mut new_tainted_fields = Vec::new();
     let mut findings = Vec::new();
     let mut any_sink_saw_taint = false;
     let mut any_sink_present = false;
+    let mut saw_infeasible_pruned_sink = false;
 
     let rpo_order = compute_cfg_rpo(&f.blocks);
-    // 2-pass RPO SSA evaluation over CFG blocks to resolve loop-header Phi back-edges cleanly
     for pass in 0..2 {
         let emit_side_effects = pass == 1;
         for &bb_id in &rpo_order {
             let bb = &f.blocks[bb_id];
+            let bb_is_feasible = is_atom_set_sat(&bb.path_atoms);
+
             for phi in &bb.phis {
                 let mut merged = SsaValFact {
                     is_const: true,
+                    lo: i128::MAX,
+                    hi: i128::MIN,
                     ..Default::default()
                 };
                 let mut first_tainted_guard: Option<GuardMask> = None;
+                let mut first_tainted_atoms: Option<BTreeSet<PathAtom>> = None;
                 let mut saw_guarded_branch = false;
                 let mut saw_unguarded_tainted_branch = false;
-                for &(_pbb, iv) in &phi.incoming {
+                let mut all_tainted_have_upper = true;
+                let mut any_tainted_in = false;
+
+                for &(pbb, iv) in &phi.incoming {
+                    if !is_atom_set_sat(&f.blocks[pbb].path_atoms) {
+                        continue;
+                    }
                     let inf = &facts[iv];
                     if !inf.is_const {
                         merged.is_const = false;
                     }
+                    merged.concrete_types.extend(inf.concrete_types.iter().cloned());
+                    merged.fn_targets.extend(inf.fn_targets.iter().copied());
+                    if inf.fixed_buf_cap.is_some() {
+                        merged.is_fixed_buffer = true;
+                        merged.fixed_buf_cap = inf.fixed_buf_cap;
+                    }
                     if !inf.origins.is_empty() {
+                        any_tainted_in = true;
                         merged.origins.extend(inf.origins.iter().cloned());
                         merged.alloc_sized_by.extend(inf.alloc_sized_by.iter().cloned());
+                        merged.lo = merged.lo.min(inf.lo);
+                        merged.hi = merged.hi.max(inf.hi);
+                        if !inf.has_upper_clamp {
+                            all_tainted_have_upper = false;
+                        }
                         if inf.guards != GUARD_NONE {
                             saw_guarded_branch = true;
                         } else {
                             saw_unguarded_tainted_branch = true;
                         }
                         first_tainted_guard = Some(match first_tainted_guard {
-                            Some(g) => g & inf.guards, // Intersection over incoming paths!
+                            Some(g) => g & inf.guards,
                             None => inf.guards,
+                        });
+                        let mut edge_atoms = inf.taint_atoms.clone();
+                        edge_atoms.extend(f.blocks[pbb].path_atoms.iter().cloned());
+                        first_tainted_atoms = Some(match first_tainted_atoms {
+                            Some(prev_a) => prev_a.intersection(&edge_atoms).cloned().collect(),
+                            None => edge_atoms,
                         });
                     }
                 }
+                if !any_tainted_in {
+                    merged.lo = i64::MIN as i128;
+                    merged.hi = i64::MAX as i128;
+                } else {
+                    merged.has_upper_clamp = all_tainted_have_upper;
+                }
                 merged.guards = first_tainted_guard.unwrap_or(GUARD_NONE);
+                merged.taint_atoms = first_tainted_atoms.unwrap_or_default();
                 merged.has_partial_phi_guard = saw_guarded_branch && saw_unguarded_tainted_branch;
                 facts[phi.dst] = merged;
             }
@@ -3142,11 +4310,23 @@ fn evaluate_function_ssa(
                             ..Default::default()
                         };
                     }
-                    IrInst::Param { dst, idx: pidx, .. } => {
+                    IrInst::FuncRef { dst, fn_name } => {
+                        let mut targets = BTreeSet::new();
+                        if let Some(ids) = idx.by_bare_name.get(fn_name) {
+                            for &cid in ids {
+                                if idx.funcs[cid].lang != "java" {
+                                    targets.insert(cid);
+                                }
+                            }
+                        }
+                        facts[*dst] = SsaValFact {
+                            fn_targets: targets,
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::Param { dst, idx: pidx } => {
                         let mut origs = BTreeSet::new();
                         origs.insert(Origin::Param(*pidx));
-                        // If standalone JNI entry (`Java_*` / `RegisterNatives` without Java callers) or `@JavascriptInterface` / HTTP route,
-                        // formal parameters (for JNI: index >= 2 skipping JNIEnv* and jobject) are also external untrusted sources!
                         let is_tainted_entry_param = if f.lang != "java" && (f.is_jni_export || idx.jni_registered_c_funcs.contains(&fid)) {
                             is_ext_entry && *pidx >= 2
                         } else if f.annotations.iter().any(|a| {
@@ -3169,17 +4349,23 @@ fn evaluate_function_ssa(
                             ..Default::default()
                         };
                     }
-                    IrInst::FixedBuffer { dst, .. } => {
+                    IrInst::FixedBuffer { dst, cap_bytes } => {
                         facts[*dst] = SsaValFact {
                             is_fixed_buffer: true,
+                            fixed_buf_cap: *cap_bytes,
                             ..Default::default()
                         };
                     }
                     IrInst::DirectSource { dst, label, line } => {
                         let mut origs = BTreeSet::new();
-                        origs.insert(Origin::DirectSource(label.clone(), *line));
+                        let mut t_atoms = BTreeSet::new();
+                        if bb_is_feasible {
+                            origs.insert(Origin::DirectSource(label.clone(), *line));
+                            t_atoms.extend(bb.path_atoms.iter().cloned());
+                        }
                         facts[*dst] = SsaValFact {
                             origins: origs,
+                            taint_atoms: t_atoms,
                             ..Default::default()
                         };
                     }
@@ -3189,78 +4375,157 @@ fn evaluate_function_ssa(
                             ..Default::default()
                         };
                         let mut g_acc: Option<GuardMask> = None;
+                        let mut atoms_acc: Option<BTreeSet<PathAtom>> = None;
                         for &sv in srcs {
                             let sf = &facts[sv];
+                            out_f.concrete_types.extend(sf.concrete_types.iter().cloned());
+                            out_f.fn_targets.extend(sf.fn_targets.iter().copied());
+                            if sf.fixed_buf_cap.is_some() {
+                                out_f.is_fixed_buffer = true;
+                                out_f.fixed_buf_cap = sf.fixed_buf_cap;
+                            }
                             if !sf.origins.is_empty() {
                                 out_f.origins.extend(sf.origins.iter().cloned());
                                 out_f.has_partial_phi_guard |= sf.has_partial_phi_guard;
+                                if sf.has_upper_clamp {
+                                    out_f.has_upper_clamp = true;
+                                    out_f.hi = sf.hi;
+                                    out_f.lo = sf.lo;
+                                }
                                 g_acc = Some(match g_acc {
                                     Some(g) => g & sf.guards,
                                     None => sf.guards,
                                 });
+                                atoms_acc = Some(match atoms_acc {
+                                    Some(pa) => pa.intersection(&sf.taint_atoms).cloned().collect(),
+                                    None => sf.taint_atoms.clone(),
+                                });
                             }
                             out_f.alloc_sized_by.extend(sf.alloc_sized_by.iter().cloned());
+                            if sf.alloc_wraps_32bit {
+                                out_f.alloc_wraps_32bit = true;
+                                out_f.alloc_mul_scale = sf.alloc_mul_scale;
+                                out_f.alloc_add_offset = sf.alloc_add_offset;
+                            }
+                        }
+                        if srcs.len() == 1 && val_access_path[srcs[0]].is_some() {
+                            val_access_path[*dst] = val_access_path[srcs[0]].clone();
                         }
                         out_f.guards = g_acc.unwrap_or(GUARD_NONE) | *add_guard;
+                        out_f.taint_atoms = atoms_acc.unwrap_or_default();
                         facts[*dst] = out_f;
                     }
-                    IrInst::RefineGuard { dst, src, add_guard } => {
+                    IrInst::RefineGuard {
+                        dst,
+                        src,
+                        add_guard,
+                        clamp_lo,
+                        clamp_hi,
+                    } => {
                         let mut out_f = facts[*src].clone();
                         out_f.guards |= *add_guard;
+                        if let Some(clo) = clamp_lo {
+                            out_f.lo = out_f.lo.max(*clo);
+                        }
+                        if let Some(chi) = clamp_hi {
+                            out_f.hi = if out_f.has_upper_clamp {
+                                out_f.hi.min(*chi)
+                            } else {
+                                *chi
+                            };
+                            out_f.has_upper_clamp = true;
+                        }
                         facts[*dst] = out_f;
                     }
-                    IrInst::AllocDynamic { dst, size_val } => {
+                    IrInst::AllocDynamic {
+                        dst,
+                        size_val,
+                        mul_scale,
+                        add_offset,
+                        wraps_32bit,
+                    } => {
                         let sf = &facts[*size_val];
                         facts[*dst] = SsaValFact {
                             alloc_sized_by: sf.origins.clone(),
+                            alloc_mul_scale: *mul_scale,
+                            alloc_add_offset: *add_offset,
+                            alloc_wraps_32bit: *wraps_32bit,
                             ..Default::default()
                         };
                     }
                     IrInst::LoadField { dst, base, owner_hint, field } => {
                         let mut origs = BTreeSet::new();
                         let mut g = GUARD_NONE;
+                        let mut fn_targs = BTreeSet::new();
+                        let is_local_slot = base.is_some()
+                            && (field.starts_with("key:") || field.starts_with("idx:") || field.starts_with("off_"));
+
                         if let Some(bv) = base {
-                            if let Some(off_origs) = local_arg_offset_taint.get(&(*bv, field.clone())) {
+                            let (root_v, chained_fld) = compose_access_path(*bv, field, &val_access_path);
+                            val_access_path[*dst] = Some((root_v, chained_fld.clone()));
+                            if let Some(off_origs) = local_arg_offset_taint.get(&(root_v, chained_fld.clone())) {
+                                origs.extend(off_origs.iter().cloned());
+                            } else if let Some(off_origs) = local_arg_offset_taint.get(&(*bv, field.clone())) {
                                 origs.extend(off_origs.iter().cloned());
                             }
-                            for o in &facts[*bv].origins {
+                            if let Some(fts) = local_arg_offset_fn_targets.get(&(root_v, chained_fld.clone())) {
+                                fn_targs.extend(fts.iter().copied());
+                            } else if let Some(fts) = local_arg_offset_fn_targets.get(&(*bv, field.clone())) {
+                                fn_targs.extend(fts.iter().copied());
+                            }
+                            for o in &facts[root_v].origins {
                                 if let Origin::Param(pidx) = o {
-                                    origs.insert(Origin::ArgOffset(*pidx, field.clone()));
+                                    origs.insert(Origin::ArgOffset(*pidx, chained_fld.clone()));
                                 }
                             }
                         }
-                        let eff_cls = if base.is_none() || owner_hint.is_empty() || *owner_hint == f.class_name || *owner_hint == f.fqcn {
-                            f.fqcn.clone()
-                        } else {
-                            idx.resolve_java_target_fqcns(f, owner_hint).into_iter().next().unwrap_or_else(|| owner_hint.clone())
-                        };
-                        if !eff_cls.is_empty() {
-                            origs.insert(Origin::ClassField(eff_cls.clone(), field.clone()));
-                            if f.is_serializable_cls && matches!(f.method_name.as_str(), "finalize" | "readObject" | "readResolve") {
-                                origs.insert(Origin::DirectSource(format!("serializable_field:{field}"), f.start_line));
-                            }
-                            if let Some((src_lbl, _wfid, wline, wg)) = global_tainted_fields.get(&(eff_cls, field.clone())) {
-                                origs.insert(Origin::DirectSource(src_lbl.clone(), *wline));
-                                g |= *wg;
+
+                        if !is_local_slot {
+                            let eff_cls = if base.is_none() || owner_hint.is_empty() || *owner_hint == f.class_name || *owner_hint == f.fqcn {
+                                f.fqcn.clone()
+                            } else {
+                                idx.resolve_java_target_fqcns(f, owner_hint).into_iter().next().unwrap_or_else(|| owner_hint.clone())
+                            };
+                            if !eff_cls.is_empty() {
+                                origs.insert(Origin::ClassField(eff_cls.clone(), field.clone()));
+                                if f.is_serializable_cls && matches!(f.method_name.as_str(), "finalize" | "readObject" | "readResolve") {
+                                    origs.insert(Origin::DirectSource(format!("serializable_field:{field}"), f.start_line));
+                                }
+                                if let Some((src_lbl, _wfid, wline, wg)) = global_tainted_fields.get(&(eff_cls, field.clone())) {
+                                    origs.insert(Origin::DirectSource(src_lbl.clone(), *wline));
+                                    g |= *wg;
+                                }
                             }
                         }
                         facts[*dst] = SsaValFact {
                             origins: origs,
                             guards: g,
+                            fn_targets: fn_targs,
                             ..Default::default()
                         };
                     }
                     IrInst::StoreField { base, owner_hint, field, val, line } => {
                         let vf = &facts[*val];
+                        let is_local_slot = base.is_some()
+                            && (field.starts_with("key:") || field.starts_with("idx:") || field.starts_with("off_"));
                         if let Some(bv) = base {
-                            if !vf.origins.is_empty() {
+                            let (root_v, chained_fld) = compose_access_path(*bv, field, &val_access_path);
+                            if vf.is_const && vf.origins.is_empty() {
+                                local_arg_offset_taint.remove(&(root_v, chained_fld.clone()));
+                            } else if !vf.origins.is_empty() && bb_is_feasible {
                                 local_arg_offset_taint
-                                    .entry((*bv, field.clone()))
+                                    .entry((root_v, chained_fld.clone()))
                                     .or_default()
                                     .extend(vf.origins.iter().cloned());
                             }
+                            if !vf.fn_targets.is_empty() {
+                                local_arg_offset_fn_targets
+                                    .entry((root_v, chained_fld))
+                                    .or_default()
+                                    .extend(vf.fn_targets.iter().copied());
+                            }
                         }
-                        if emit_side_effects && !vf.origins.is_empty() {
+                        if emit_side_effects && !vf.origins.is_empty() && !is_local_slot && bb_is_feasible {
                             let eff_cls = if base.is_none() || owner_hint.is_empty() || *owner_hint == f.class_name || *owner_hint == f.fqcn {
                                 f.fqcn.clone()
                             } else {
@@ -3282,16 +4547,18 @@ fn evaluate_function_ssa(
                             }
                         }
                     }
+                    IrInst::StoreOutParam { .. } => {}
                     IrInst::Call {
                         dst,
                         receiver,
                         receiver_type_hint,
                         callee_name,
+                        indirect_callee,
                         args,
+                        out_writes,
                         line,
                         is_constructor,
                     } => {
-                        // Interprocedural guard refinement marker (`if (!customCheck(x)) return;` / `if (!v.a(x)) return;`)
                         if let Some(real_spec) = receiver_type_hint.strip_prefix("__GUARD_REFINE__:") {
                             let (g_recv, g_callee) = real_spec.split_once("::").unwrap_or(("", real_spec));
                             if let (Some(d), Some(&av)) = (dst, args.first()) {
@@ -3308,20 +4575,51 @@ fn evaluate_function_ssa(
                             continue;
                         }
 
-                        let callees = idx.resolve_callees(fid, receiver_type_hint, callee_name, *is_constructor);
+                        // Resolve callees via: 0-CFA concrete receiver type (Java), indirect fn-ptr / vtable SSA target (C/IDA), or static signature
+                        let mut callees: Vec<(usize, bool)> = Vec::new();
+                        if !*is_constructor && f.lang == "java" {
+                            if let Some(rv) = receiver {
+                                if !facts[*rv].concrete_types.is_empty() {
+                                    for ct in &facts[*rv].concrete_types {
+                                        for pair in idx.resolve_callees(fid, ct, callee_name, false) {
+                                            if !callees.contains(&pair) {
+                                                callees.push(pair);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if callees.is_empty() {
+                            callees = idx.resolve_callees(fid, receiver_type_hint, callee_name, *is_constructor);
+                        }
+                        if let Some(ic_v) = indirect_callee {
+                            for &tfid in &facts[*ic_v].fn_targets {
+                                if !callees.contains(&(tfid, false)) {
+                                    callees.push((tfid, false));
+                                }
+                            }
+                        }
+
                         let mut ret_fact = SsaValFact::default();
+                        if *is_constructor && !receiver_type_hint.is_empty() {
+                            ret_fact.concrete_types.insert(receiver_type_hint.clone());
+                        }
+                        let mut out_accum: Vec<(SsaValFact, bool)> = vec![(SsaValFact::default(), false); out_writes.len()];
 
                         for (cfid, is_jni_hop) in callees {
                             let csum = &summaries[cfid];
                             let arg_shift = if is_jni_hop { 2usize } else { 0usize };
 
-                            // 1. Compose `param_to_ret` & `source_to_ret`
+                            // 1. Compose return summaries & 0-CFA concrete return types
+                            ret_fact.concrete_types.extend(csum.ret_concrete_types.iter().cloned());
                             for &(p_idx, cg) in &csum.param_to_ret {
                                 if p_idx >= arg_shift {
                                     if let Some(&caller_arg_v) = args.get(p_idx - arg_shift) {
                                         let af = &facts[caller_arg_v];
                                         ret_fact.origins.extend(af.origins.iter().cloned());
                                         ret_fact.guards |= af.guards | cg;
+                                        ret_fact.taint_atoms.extend(af.taint_atoms.iter().cloned());
                                     }
                                 }
                             }
@@ -3330,8 +4628,30 @@ fn evaluate_function_ssa(
                                 ret_fact.guards |= *sg;
                             }
 
-                            // 2. Compose `param_to_class_field` (e.g. `new Callback(tainted)` constructor capture!)
-                            if emit_side_effects {
+                            // 1b. Compose SVF Output-Pointer Summaries (`extract_pkt(pkt, &cmd_ptr)`)
+                            for (ow_slot, &(caller_out_idx, _out_v, _prev_v)) in out_writes.iter().enumerate() {
+                                let callee_pidx = caller_out_idx + arg_shift;
+                                for &(dst_p, ref slbl, sline, sg) in &csum.out_param_from_source {
+                                    if dst_p == callee_pidx {
+                                        out_accum[ow_slot].0.origins.insert(Origin::DirectSource(slbl.clone(), sline));
+                                        out_accum[ow_slot].0.guards |= sg;
+                                        out_accum[ow_slot].1 = true;
+                                    }
+                                }
+                                for &(src_p, dst_p, og) in &csum.out_param_from_param {
+                                    if dst_p == callee_pidx && src_p >= arg_shift {
+                                        if let Some(&src_av) = args.get(src_p - arg_shift) {
+                                            let sf = &facts[src_av];
+                                            out_accum[ow_slot].0.origins.extend(sf.origins.iter().cloned());
+                                            out_accum[ow_slot].0.guards |= sf.guards | og;
+                                            out_accum[ow_slot].1 = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Compose `param_to_class_field`
+                            if emit_side_effects && bb_is_feasible {
                                 for (p_idx, fcls, ffld, fg, fline) in &csum.param_to_class_field {
                                     if *p_idx >= arg_shift {
                                         if let Some(&caller_arg_v) = args.get(*p_idx - arg_shift) {
@@ -3353,12 +4673,12 @@ fn evaluate_function_ssa(
                                 }
                             }
 
-                            // 3. Compose `param_to_arg_offset` (e.g. IDA `sub_fill(ctx, tainted)` storing into `*(ctx + 24)`)
+                            // 3. Compose `param_to_arg_offset` (including nested k=3 & key/index carriers)
                             for (src_p, base_p, off_fld, _og, _oline) in &csum.param_to_arg_offset {
                                 if *src_p >= arg_shift && *base_p >= arg_shift {
                                     if let (Some(&sv), Some(&bv)) = (args.get(*src_p - arg_shift), args.get(*base_p - arg_shift)) {
                                         let sf = &facts[sv];
-                                        if !sf.origins.is_empty() {
+                                        if !sf.origins.is_empty() && bb_is_feasible {
                                             local_arg_offset_taint
                                                 .entry((bv, off_fld.clone()))
                                                 .or_default()
@@ -3368,8 +4688,8 @@ fn evaluate_function_ssa(
                                 }
                             }
 
-                            // 4. Compose `field_to_sinks` for class fields (`helper()` reading `this.f1445b`) & IDA struct-offset args (`sub_consume(ctx)` reading `*(ctx + 24)`)
-                            if emit_side_effects {
+                            // 4. Compose `field_to_sinks` (class fields + struct offsets + key/index containers)
+                            if emit_side_effects && bb_is_feasible {
                                 for fsink in &csum.field_to_sinks {
                                     if fsink.is_arg_offset.is_none() && !fsink.owner_class.is_empty() {
                                         if let Some((slbl, _wfid, sline, wg)) = global_tainted_fields.get(&(fsink.owner_class.clone(), fsink.field.clone())) {
@@ -3400,6 +4720,7 @@ fn evaluate_function_ssa(
                                                     is_jni_hop,
                                                     Some(format!("{}.{}", fsink.owner_class, fsink.field)),
                                                     "unguarded_class_field_flow".to_string(),
+                                                    None,
                                                     chain,
                                                 ));
                                             }
@@ -3419,7 +4740,7 @@ fn evaluate_function_ssa(
                                                                     rel_path: f.rel_path.clone(),
                                                                     line: *sline,
                                                                     role: "entry_source".to_string(),
-                                                                    detail: format!("source `{slbl}` stored into struct slot `{}`", fsink.field),
+                                                                    detail: format!("source `{slbl}` stored into slot `{}`", fsink.field),
                                                                 }];
                                                                 chain.push(IrWitnessStep {
                                                                     symbol: idx.funcs[cfid].symbol.clone(),
@@ -3438,6 +4759,7 @@ fn evaluate_function_ssa(
                                                                     is_jni_hop,
                                                                     Some(fsink.field.clone()),
                                                                     "unguarded_struct_offset_flow".to_string(),
+                                                                    None,
                                                                     chain,
                                                                 ));
                                                             }
@@ -3450,7 +4772,7 @@ fn evaluate_function_ssa(
                                 }
                             }
 
-                            // 5. Compose `param_to_sinks` -> Concrete End-to-End Multi-Hop Findings!
+                            // 5. Compose `param_to_sinks` (with Path-Predicate Feasibility + Symbolic Interval Capacity/Overflow!)
                             if emit_side_effects {
                                 for psink in &csum.param_to_sinks {
                                     if psink.param_idx < arg_shift || psink.hops >= max_hops {
@@ -3465,10 +4787,42 @@ fn evaluate_function_ssa(
                                         continue;
                                     }
                                     any_sink_present = true;
-                                    any_sink_saw_taint = true;
+                                    if !are_atoms_compatible(&af.taint_atoms, &bb.path_atoms) {
+                                        saw_infeasible_pruned_sink = true;
+                                        continue;
+                                    }
+
+                                    let mut override_vkind: Option<&'static str> = None;
+                                    let mut override_gnote: Option<String> = None;
+
+                                    if let Some((m_scale, a_off)) = psink.alloc_overflow_scale {
+                                        if can_alloc_wrap_32bit(af, m_scale, a_off) {
+                                            override_vkind = Some("ir_ssa_integer_overflow_alloc");
+                                            override_gnote = Some(format!("alloc_size_integer_overflow_wraparound_scale_{m_scale}_add_{a_off}"));
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+
                                     let total_guards = af.guards | psink.guards;
                                     let req_g = psink.sink_kind.required_guards();
-                                    if (total_guards & req_g) != 0 {
+                                    let cap_exceeded = if psink.sink_kind == SinkKind::MemCopyLength {
+                                        if let Some(cap) = psink.dst_fixed_cap {
+                                            if af.has_upper_clamp && af.hi > (cap as i128) {
+                                                override_gnote = Some(format!("upper_bound_{}_exceeds_fixed_buffer_{cap}", af.hi));
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+
+                                    any_sink_saw_taint = true;
+                                    if override_vkind.is_none() && !cap_exceeded && (total_guards & req_g) != 0 {
                                         continue;
                                     }
                                     for o in &af.origins {
@@ -3479,11 +4833,13 @@ fn evaluate_function_ssa(
                                             } else {
                                                 None
                                             };
-                                            let gnote = describe_guard_gap(
-                                                total_guards,
-                                                af.has_partial_phi_guard || psink.has_partial_phi_guard,
-                                                psink.sink_kind,
-                                            );
+                                            let gnote = override_gnote.clone().unwrap_or_else(|| {
+                                                describe_guard_gap(
+                                                    total_guards,
+                                                    af.has_partial_phi_guard || psink.has_partial_phi_guard,
+                                                    psink.sink_kind,
+                                                )
+                                            });
                                             let sink_fn = &idx.funcs[psink.sink_func_id];
                                             let mut chain = vec![IrWitnessStep {
                                                 symbol: f.symbol.clone(),
@@ -3512,6 +4868,7 @@ fn evaluate_function_ssa(
                                                 crosses_jni,
                                                 via_fld,
                                                 gnote,
+                                                override_vkind,
                                                 chain,
                                             ));
                                         }
@@ -3520,9 +4877,16 @@ fn evaluate_function_ssa(
                             }
                         }
 
+                        for (ow_slot, &(_arg_i, out_v, prev_opt)) in out_writes.iter().enumerate() {
+                            if out_accum[ow_slot].1 {
+                                facts[out_v] = out_accum[ow_slot].0.clone();
+                            } else if let Some(pv) = prev_opt {
+                                facts[out_v] = facts[pv].clone();
+                            }
+                        }
+
                         if let Some(d) = dst {
                             if let Some(rv) = receiver {
-                                // Preserve receiver taint when calling unknown getter/wrapper on tainted object (e.g. `uri.getPath()`, `intent.getExtras()`)
                                 if ret_fact.origins.is_empty()
                                     && matches!(
                                         callee_name.as_str(),
@@ -3531,6 +4895,7 @@ fn evaluate_function_ssa(
                                 {
                                     ret_fact.origins.extend(facts[*rv].origins.iter().cloned());
                                     ret_fact.guards |= facts[*rv].guards;
+                                    ret_fact.taint_atoms.extend(facts[*rv].taint_atoms.iter().cloned());
                                 }
                             }
                             facts[*d] = ret_fact;
@@ -3551,6 +4916,10 @@ fn evaluate_function_ssa(
                         if tf.is_const || tf.origins.is_empty() {
                             continue;
                         }
+                        if !are_atoms_compatible(&tf.taint_atoms, &bb.path_atoms) {
+                            saw_infeasible_pruned_sink = true;
+                            continue;
+                        }
                         if *kind == SinkKind::ArbitraryFree {
                             if let Some(bv) = dst_buf {
                                 if !facts[*bv].alloc_sized_by.is_empty() {
@@ -3558,39 +4927,59 @@ fn evaluate_function_ssa(
                                 }
                             }
                         }
-                        // Dynamic buffer allocation match check (`buf = malloc(len + 1); memcpy(buf, src, len);`)
+
+                        let mut override_vkind: Option<&'static str> = None;
+                        let mut override_gnote: Option<String> = None;
+
                         if *kind == SinkKind::MemCopyLength {
                             if let Some(bv) = dst_buf {
                                 let bf = &facts[*bv];
                                 if !bf.is_fixed_buffer && !bf.alloc_sized_by.is_empty() && !bf.alloc_sized_by.is_disjoint(&tf.origins) {
-                                    continue;
+                                    if bf.alloc_wraps_32bit && can_alloc_wrap_32bit(tf, bf.alloc_mul_scale, bf.alloc_add_offset) {
+                                        override_vkind = Some("ir_ssa_integer_overflow_alloc");
+                                        override_gnote = Some(format!(
+                                            "alloc_size_integer_overflow_wraparound_scale_{}_add_{}",
+                                            bf.alloc_mul_scale, bf.alloc_add_offset
+                                        ));
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                if let Some(cap) = bf.fixed_buf_cap {
+                                    if tf.has_upper_clamp && tf.hi > (cap as i128) {
+                                        override_gnote = Some(format!("upper_bound_{}_exceeds_fixed_buffer_{cap}", tf.hi));
+                                    }
                                 }
                             }
                         }
                         any_sink_saw_taint = true;
-                        if (tf.guards & kind.required_guards()) != 0 {
+                        if override_vkind.is_none() && override_gnote.is_none() && (tf.guards & kind.required_guards()) != 0 {
                             continue;
                         }
 
-                        // Emit direct finding when intra-procedural SSA uncovered a cross-field flow, JNI entry flow,
-                        // partial Phi-branch guard bypass, or signedness-only IDA C bound bypass!
                         for o in &tf.origins {
                             if let Origin::DirectSource(slbl, sline) = o {
                                 let via_fld = if slbl.contains(" -> ") {
                                     Some(slbl.split(" -> ").nth(1).unwrap_or("").to_string())
                                 } else {
-                                    None
+                                    val_access_path[*tainted_val].as_ref().map(|(_, ap)| ap.clone())
                                 };
                                 let is_signedness_bypass = matches!(kind, SinkKind::MemCopyLength | SinkKind::MemCopyUnboundedSrc)
                                     && (tf.guards & GUARD_LOWER_BOUND) != 0;
                                 let is_jni_c_entry = f.lang != "java" && (f.is_jni_export || idx.jni_registered_c_funcs.contains(&fid));
+                                let in_switch_or_pred = !bb.path_atoms.is_empty();
                                 if via_fld.is_some()
+                                    || override_vkind.is_some()
+                                    || override_gnote.is_some()
                                     || tf.has_partial_phi_guard
+                                    || in_switch_or_pred
                                     || is_signedness_bypass
                                     || is_jni_c_entry
                                     || matches!(kind, SinkKind::MemCopyLength | SinkKind::MemCopyUnboundedSrc | SinkKind::FormatString)
                                 {
-                                    let gnote = describe_guard_gap(tf.guards, tf.has_partial_phi_guard, *kind);
+                                    let gnote = override_gnote.clone().unwrap_or_else(|| {
+                                        describe_guard_gap(tf.guards, tf.has_partial_phi_guard, *kind)
+                                    });
                                     let chain = vec![
                                         IrWitnessStep {
                                             symbol: f.symbol.clone(),
@@ -3616,6 +5005,7 @@ fn evaluate_function_ssa(
                                         is_jni_c_entry,
                                         via_fld,
                                         gnote,
+                                        override_vkind,
                                         chain,
                                     ));
                                 }
@@ -3630,10 +5020,13 @@ fn evaluate_function_ssa(
     // Build modular `FuncSummary` from converged SSA `facts`!
     let mut sum = FuncSummary::default();
 
-    // 1. Return summaries (`param_to_ret` & `source_to_ret`)
     for bb in &f.blocks {
+        if !is_atom_set_sat(&bb.path_atoms) {
+            continue;
+        }
         if let Terminator::Return(Some(rv), _rline) = bb.term {
             let rf = &facts[rv];
+            sum.ret_concrete_types.extend(rf.concrete_types.iter().cloned());
             for o in &rf.origins {
                 match o {
                     Origin::Param(pidx) => {
@@ -3652,7 +5045,6 @@ fn evaluate_function_ssa(
         }
     }
 
-    // 2. Derived sanitizer summaries (`param_guards` from `returned_guard_checks`)
     for &(gv, gm) in &f.returned_guard_checks {
         for o in &facts[gv].origins {
             if let Origin::Param(pidx) = o {
@@ -3663,21 +5055,45 @@ fn evaluate_function_ssa(
         }
     }
 
-    // 3. Field/struct-offset writer summaries & Param/Field -> Sink summaries
     for bb in &f.blocks {
+        if !is_atom_set_sat(&bb.path_atoms) {
+            continue;
+        }
         for inst in &bb.insts {
             match inst {
+                IrInst::StoreOutParam { param_idx, val, line: store_ln } => {
+                    let vf = &facts[*val];
+                    for o in &vf.origins {
+                        match o {
+                            Origin::Param(src_p) => {
+                                if !sum.out_param_from_param.iter().any(|&(sp, dp, _)| sp == *src_p && dp == *param_idx) {
+                                    sum.out_param_from_param.push((*src_p, *param_idx, vf.guards));
+                                }
+                            }
+                            Origin::DirectSource(lbl, sline) => {
+                                if !sum.out_param_from_source.iter().any(|&(dp, ref l, _, _)| dp == *param_idx && l == lbl) {
+                                    let eff_ln = if *sline > 0 { *sline } else { *store_ln };
+                                    sum.out_param_from_source.push((*param_idx, lbl.clone(), eff_ln, vf.guards));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 IrInst::StoreField { base, owner_hint, field, val, line } => {
                     let vf = &facts[*val];
+                    let is_local_slot = base.is_some()
+                        && (field.starts_with("key:") || field.starts_with("idx:") || field.starts_with("off_"));
                     for o in &vf.origins {
                         if let Origin::Param(pidx) = o {
                             if let Some(bv) = base {
-                                for bo in &facts[*bv].origins {
+                                let (root_v, chained_fld) = compose_access_path(*bv, field, &val_access_path);
+                                for bo in &facts[root_v].origins {
                                     if let Origin::Param(base_p) = bo {
-                                        sum.param_to_arg_offset.push((*pidx, *base_p, field.clone(), vf.guards, *line));
+                                        sum.param_to_arg_offset.push((*pidx, *base_p, chained_fld.clone(), vf.guards, *line));
                                     }
                                 }
-                            } else if !f.fqcn.is_empty() {
+                            } else if !f.fqcn.is_empty() && !is_local_slot {
                                 let eff_cls = if owner_hint.is_empty() || *owner_hint == f.class_name || *owner_hint == f.fqcn {
                                     f.fqcn.clone()
                                 } else {
@@ -3696,16 +5112,27 @@ fn evaluate_function_ssa(
                     sink_api,
                 } => {
                     let tf = &facts[*tainted_val];
-                    if tf.is_const || (tf.guards & kind.required_guards()) != 0 {
+                    if tf.is_const || !are_atoms_compatible(&tf.taint_atoms, &bb.path_atoms) {
                         continue;
                     }
+                    let mut dst_cap: Option<u64> = None;
+                    let mut alloc_ovf: Option<(u64, i64)> = None;
                     if *kind == SinkKind::MemCopyLength {
                         if let Some(bv) = dst_buf {
                             let bf = &facts[*bv];
+                            dst_cap = bf.fixed_buf_cap;
                             if !bf.is_fixed_buffer && !bf.alloc_sized_by.is_empty() && !bf.alloc_sized_by.is_disjoint(&tf.origins) {
-                                continue;
+                                if bf.alloc_wraps_32bit && can_alloc_wrap_32bit(tf, bf.alloc_mul_scale, bf.alloc_add_offset) {
+                                    alloc_ovf = Some((bf.alloc_mul_scale, bf.alloc_add_offset));
+                                } else {
+                                    continue;
+                                }
                             }
                         }
+                    }
+                    let cap_exceeded = dst_cap.map(|c| tf.has_upper_clamp && tf.hi > c as i128).unwrap_or(false);
+                    if alloc_ovf.is_none() && !cap_exceeded && (tf.guards & kind.required_guards()) != 0 {
+                        continue;
                     }
                     let step = IrWitnessStep {
                         symbol: f.symbol.clone(),
@@ -3722,6 +5149,8 @@ fn evaluate_function_ssa(
                                         param_idx: *pidx,
                                         sink_kind: *kind,
                                         guards: tf.guards,
+                                        dst_fixed_cap: dst_cap,
+                                        alloc_overflow_scale: alloc_ovf,
                                         hops: 0,
                                         has_partial_phi_guard: tf.has_partial_phi_guard,
                                         sink_func_id: fid,
@@ -3766,8 +5195,10 @@ fn evaluate_function_ssa(
                     }
                 }
                 IrInst::Call {
+                    receiver,
                     receiver_type_hint,
                     callee_name,
+                    indirect_callee,
                     args,
                     line,
                     is_constructor,
@@ -3776,24 +5207,50 @@ fn evaluate_function_ssa(
                     if receiver_type_hint.starts_with("__GUARD_REFINE__:") {
                         continue;
                     }
-                    for (cfid, is_jni_hop) in idx.resolve_callees(fid, receiver_type_hint, callee_name, *is_constructor) {
+                    let mut callees: Vec<(usize, bool)> = Vec::new();
+                    if !*is_constructor && f.lang == "java" {
+                        if let Some(rv) = receiver {
+                            if !facts[*rv].concrete_types.is_empty() {
+                                for ct in &facts[*rv].concrete_types {
+                                    for pair in idx.resolve_callees(fid, ct, callee_name, false) {
+                                        if !callees.contains(&pair) {
+                                            callees.push(pair);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if callees.is_empty() {
+                        callees = idx.resolve_callees(fid, receiver_type_hint, callee_name, *is_constructor);
+                    }
+                    if let Some(ic_v) = indirect_callee {
+                        for &tfid in &facts[*ic_v].fn_targets {
+                            if !callees.contains(&(tfid, false)) {
+                                callees.push((tfid, false));
+                            }
+                        }
+                    }
+
+                    for (cfid, is_jni_hop) in callees {
                         let csum = &summaries[cfid];
                         let arg_shift = if is_jni_hop { 2usize } else { 0usize };
                         for fsink in &csum.field_to_sinks {
                             if let Some(bp) = fsink.is_arg_offset {
                                 if bp >= arg_shift && fsink.hops + 1 < max_hops {
                                     if let Some(&bv) = args.get(bp - arg_shift) {
+                                        let hop_step = IrWitnessStep {
+                                            symbol: idx.funcs[cfid].symbol.clone(),
+                                            rel_path: f.rel_path.clone(),
+                                            line: *line,
+                                            role: "struct_offset_hop".to_string(),
+                                            detail: format!("passes `{}` into `{}`", fsink.field, idx.funcs[cfid].symbol),
+                                        };
+                                        let mut next_steps = vec![hop_step];
+                                        next_steps.extend(fsink.steps.clone());
+
                                         if let Some(tainted_origs) = local_arg_offset_taint.get(&(bv, fsink.field.clone())) {
                                             if (fsink.guards & fsink.sink_kind.required_guards()) == 0 {
-                                                let hop_step = IrWitnessStep {
-                                                    symbol: idx.funcs[cfid].symbol.clone(),
-                                                    rel_path: f.rel_path.clone(),
-                                                    line: *line,
-                                                    role: "struct_offset_hop".to_string(),
-                                                    detail: format!("passes `{}` into `{}`", fsink.field, idx.funcs[cfid].symbol),
-                                                };
-                                                let mut next_steps = vec![hop_step];
-                                                next_steps.extend(fsink.steps.clone());
                                                 for o in tainted_origs {
                                                     if let Origin::Param(pidx) = o {
                                                         if !sum.param_to_sinks.iter().any(|x| x.param_idx == *pidx && x.sink_kind == fsink.sink_kind)
@@ -3803,6 +5260,8 @@ fn evaluate_function_ssa(
                                                                 param_idx: *pidx,
                                                                 sink_kind: fsink.sink_kind,
                                                                 guards: fsink.guards,
+                                                                dst_fixed_cap: None,
+                                                                alloc_overflow_scale: None,
                                                                 hops: fsink.hops + 1,
                                                                 has_partial_phi_guard: false,
                                                                 sink_func_id: fsink.sink_func_id,
@@ -3812,6 +5271,24 @@ fn evaluate_function_ssa(
                                                             });
                                                         }
                                                     }
+                                                }
+                                            }
+                                        }
+                                        // Also forward `field_to_sinks` upward if `bv` itself is a formal container/struct parameter (`Map m` / `ctx`)!
+                                        if (fsink.guards & fsink.sink_kind.required_guards()) == 0 && sum.field_to_sinks.len() < 8 {
+                                            for bo in &facts[bv].origins {
+                                                if let Origin::Param(caller_base_p) = bo {
+                                                    sum.field_to_sinks.push(FieldSinkPath {
+                                                        owner_class: String::new(),
+                                                        field: fsink.field.clone(),
+                                                        is_arg_offset: Some(*caller_base_p),
+                                                        sink_kind: fsink.sink_kind,
+                                                        guards: fsink.guards,
+                                                        hops: fsink.hops + 1,
+                                                        sink_func_id: fsink.sink_func_id,
+                                                        sink_line: fsink.sink_line,
+                                                        steps: next_steps.clone(),
+                                                    });
                                                 }
                                             }
                                         }
@@ -3828,8 +5305,22 @@ fn evaluate_function_ssa(
                                 continue;
                             };
                             let af = &facts[av];
+                            if af.is_const || !are_atoms_compatible(&af.taint_atoms, &bb.path_atoms) {
+                                continue;
+                            }
                             let comb_g = af.guards | psink.guards;
-                            if af.is_const || (comb_g & psink.sink_kind.required_guards()) != 0 {
+                            let cap_ex = psink
+                                .dst_fixed_cap
+                                .map(|c| af.has_upper_clamp && af.hi > c as i128)
+                                .unwrap_or(false);
+                            let ovf_ok = psink
+                                .alloc_overflow_scale
+                                .map(|(ms, ao)| can_alloc_wrap_32bit(af, ms, ao))
+                                .unwrap_or(false);
+                            if psink.alloc_overflow_scale.is_some() && !ovf_ok {
+                                continue;
+                            }
+                            if psink.alloc_overflow_scale.is_none() && !cap_ex && (comb_g & psink.sink_kind.required_guards()) != 0 {
                                 continue;
                             }
                             let hop_step = IrWitnessStep {
@@ -3852,6 +5343,8 @@ fn evaluate_function_ssa(
                                                 param_idx: *pidx,
                                                 sink_kind: psink.sink_kind,
                                                 guards: comb_g,
+                                                dst_fixed_cap: psink.dst_fixed_cap,
+                                                alloc_overflow_scale: psink.alloc_overflow_scale,
                                                 hops: psink.hops + 1,
                                                 has_partial_phi_guard: af.has_partial_phi_guard || psink.has_partial_phi_guard,
                                                 sink_func_id: psink.sink_func_id,
@@ -3909,6 +5402,16 @@ fn evaluate_function_ssa(
             method_name: f.method_name.clone(),
             start_line: f.start_line,
             overwritten_vars: f.reassigned_from_nonconst_to_const.clone(),
+            disproof_kind: "const_overwrite".to_string(),
+        })
+    } else if any_sink_present && !any_sink_saw_taint && saw_infeasible_pruned_sink && findings.is_empty() {
+        Some(SsaConstDisproof {
+            rel_path: f.rel_path.clone(),
+            symbol: f.symbol.clone(),
+            method_name: f.method_name.clone(),
+            start_line: f.start_line,
+            overwritten_vars: vec!["<infeasible_branch_predicate>".to_string()],
+            disproof_kind: "infeasible_path".to_string(),
         })
     } else {
         None
@@ -3936,9 +5439,12 @@ fn build_finding(
     crosses_jni: bool,
     via_field_or_offset: Option<String>,
     guard_note: String,
+    override_vkind: Option<&'static str>,
     witness_chain: Vec<IrWitnessStep>,
 ) -> IrSsaFinding {
-    let violation_kind = if crosses_jni {
+    let violation_kind = if let Some(ov) = override_vkind {
+        ov
+    } else if crosses_jni {
         "ir_ssa_jni_native_taint_to_sink"
     } else if matches!(sink_kind, SinkKind::MemCopyLength | SinkKind::MemCopyUnboundedSrc | SinkKind::FormatString) {
         "ir_ssa_ida_unbounded_memcpy"
@@ -4179,24 +5685,51 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_funcs];
     for fid in 0..n_funcs {
         let mut seen_c = HashSet::new();
+        let mut local_concrete_cls: Vec<String> = Vec::new();
+        let mut called_methods: Vec<String> = Vec::new();
         for bb in &gidx.funcs[fid].blocks {
             for inst in &bb.insts {
-                if let IrInst::Call {
-                    receiver_type_hint,
-                    callee_name,
-                    is_constructor,
-                    ..
-                } = inst
-                {
-                    let (eff_hint, eff_callee) = if let Some(spec) = receiver_type_hint.strip_prefix("__GUARD_REFINE__:") {
-                        spec.split_once("::").unwrap_or(("", spec))
-                    } else {
-                        (receiver_type_hint.as_str(), callee_name.as_str())
-                    };
-                    for (cfid, _) in gidx.resolve_callees(fid, eff_hint, eff_callee, *is_constructor) {
-                        if cfid != fid && seen_c.insert(cfid) {
-                            adj[fid].push(cfid);
+                match inst {
+                    IrInst::FuncRef { fn_name, .. } => {
+                        if let Some(ids) = gidx.by_bare_name.get(fn_name) {
+                            for &cfid in ids {
+                                if gidx.funcs[cfid].lang != "java" && cfid != fid && seen_c.insert(cfid) {
+                                    adj[fid].push(cfid);
+                                }
+                            }
                         }
+                    }
+                    IrInst::Call {
+                        receiver_type_hint,
+                        callee_name,
+                        is_constructor,
+                        ..
+                    } => {
+                        if *is_constructor && !receiver_type_hint.is_empty() {
+                            local_concrete_cls.push(receiver_type_hint.clone());
+                        } else {
+                            called_methods.push(callee_name.clone());
+                        }
+                        let (eff_hint, eff_callee) = if let Some(spec) = receiver_type_hint.strip_prefix("__GUARD_REFINE__:") {
+                            spec.split_once("::").unwrap_or(("", spec))
+                        } else {
+                            (receiver_type_hint.as_str(), callee_name.as_str())
+                        };
+                        for (cfid, _) in gidx.resolve_callees(fid, eff_hint, eff_callee, *is_constructor) {
+                            if cfid != fid && seen_c.insert(cfid) {
+                                adj[fid].push(cfid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for ct in &local_concrete_cls {
+            for cm in &called_methods {
+                for (cfid, _) in gidx.resolve_callees(fid, ct, cm, false) {
+                    if cfid != fid && seen_c.insert(cfid) {
+                        adj[fid].push(cfid);
                     }
                 }
             }

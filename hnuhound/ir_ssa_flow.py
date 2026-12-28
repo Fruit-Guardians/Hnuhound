@@ -1,4 +1,4 @@
-"""v2.7.0 Multi-Hop Fault-Tolerant Micro-IR / CFG-SSA & Jadx-to-IDA JNI Flow Integration.
+"""v2.8.0 Single-Language Deep Micro-IR / CFG-SSA & Jadx-to-IDA JNI Flow Integration.
 
 Bridges `rust_core::ir_ssa` (`hnuhound_analyze_ir_ssa_json`) into Hnuhound's `SurfaceNode`
 graph, Kleene K3 formal verdicts, and `chains.json` witness bundles, with a self-contained
@@ -14,6 +14,7 @@ from typing import Any
 
 from .models import SurfaceNode
 from .rust_bridge import rust_analyze_ir_ssa
+
 _PY_COMMENT_OR_STR_RE = re.compile(
     r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|//[^\n]*|/\*[\s\S]*?\*/'
 )
@@ -24,6 +25,7 @@ def _strip_comments_keep_strings_py(text: str) -> str:
         lambda m: m.group(1) if m.group(1) is not None else ("\n" * m.group(0).count("\n")),
         text,
     )
+
 
 # Subset of official Oracle/NDK 233-slot JNINativeInterface vtable indices used in pure-Python fallback
 _PY_JNI_VTABLE_SLOTS: dict[int, str] = {
@@ -136,8 +138,285 @@ _PY_SRC_API_RE = re.compile(
     r"\b(getIntent|getData|getDataString|getStringExtra|getIntExtra|getLongExtra|getByteArrayExtra|getStringArrayExtra|getParcelableExtra|getSerializableExtra|getQueryParameter|parseUri|ReadString|ReadBuffer|ReadRawData|copy_from_user|recv|getenv)\s*\("
 )
 _PY_FIXED_ARR_RE = re.compile(
-    r"\b(?:char|unsigned\s+char|uint8_t|int8_t|_BYTE|wchar_t|short|int|_DWORD)\s+([A-Za-z_]\w*)\s*\[\s*(?:0x[0-9A-Fa-f]+|\d+)\s*\]"
+    r"\b(char|unsigned\s+char|uint8_t|int8_t|_BYTE|wchar_t|short|_WORD|int|uint32_t|int32_t|_DWORD|long|uint64_t|int64_t|__int64|_QWORD)\s+([A-Za-z_]\w*)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]"
 )
+
+
+def _py_type_stride(ty: str) -> int:
+    t = " ".join(ty.strip().split())
+    if "*" in t or t in {"_QWORD", "long", "uint64_t", "int64_t", "__int64"}:
+        return 8
+    if t in {"_DWORD", "int", "uint32_t", "int32_t"}:
+        return 4
+    if t in {"_WORD", "short", "wchar_t"}:
+        return 2
+    return 1
+
+
+def _py_parse_int(raw: str) -> int | None:
+    s = raw.strip().rstrip("uUlL")
+    if not s:
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def _py_norm_lit(raw: str) -> str:
+    s = raw.strip().strip('"').strip("'")
+    iv = _py_parse_int(s)
+    return str(iv) if iv is not None else s
+
+
+def _py_atoms_sat(atoms: set[tuple[str, bool, str]]) -> bool:
+    eq_map: dict[str, str] = {}
+    neq_map: dict[str, set[str]] = {}
+    for var, is_eq, lit in atoms:
+        if var == "__DEAD__":
+            return False
+        if is_eq:
+            if var in eq_map and eq_map[var] != lit:
+                return False
+            if lit in neq_map.get(var, ()):
+                return False
+            eq_map[var] = lit
+        else:
+            if eq_map.get(var) == lit:
+                return False
+            neq_map.setdefault(var, set()).add(lit)
+    return True
+
+
+def _py_atoms_compatible(a: set[tuple[str, bool, str]], b: set[tuple[str, bool, str]]) -> bool:
+    if not a and not b:
+        return True
+    return _py_atoms_sat(a | b)
+
+
+def _py_split_top_args(arg_s: str) -> list[str]:
+    out: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_q = ""
+    esc = False
+    for ch in arg_s:
+        if in_q:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_q:
+                in_q = ""
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+            cur.append(ch)
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            s = "".join(cur).strip()
+            if s:
+                out.append(s)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _py_matching_outer_parens(s: str) -> bool:
+    if len(s) < 2 or s[0] != "(" or s[-1] != ")":
+        return False
+    depth = 0
+    in_q = ""
+    esc = False
+    for idx, ch in enumerate(s):
+        if in_q:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_q:
+                in_q = ""
+            continue
+        if ch in ('"', "'"):
+            in_q = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and idx + 1 < len(s):
+                return False
+    return depth == 0
+
+
+def _py_parse_ida_nested_offset(expr: str) -> tuple[str, str] | None:
+    """Parse 1-to-3 level IDA deref offset: `*(_QWORD *)(*(_QWORD *)(ctx + 24) + 16)` -> `(ctx, 'off_24.off_16')`."""
+    s = expr.strip()
+    while _py_matching_outer_parens(s):
+        s = s[1:-1].strip()
+    if not s.startswith("*"):
+        return None
+    rest = s[1:].strip()
+    if not rest.startswith("("):
+        return None
+    depth = 0
+    rp = -1
+    for i, ch in enumerate(rest):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                rp = i
+                break
+    if rp == -1:
+        return None
+    inside_first = rest[1:rp].strip()
+    after_first = rest[rp + 1 :].strip()
+    target = after_first if after_first else (inside_first if _py_matching_outer_parens(rest) else "")
+    if not target:
+        return None
+    if _py_matching_outer_parens(target):
+        target = target[1:-1].strip()
+    # Split top-level `+`
+    d2 = 0
+    plus_pos = -1
+    for i, ch in enumerate(target):
+        if ch == "(":
+            d2 += 1
+        elif ch == ")":
+            d2 = max(0, d2 - 1)
+        elif ch == "+" and d2 == 0:
+            plus_pos = i
+    if plus_pos == -1:
+        if re.fullmatch(r"[A-Za-z_]\w*", target) and "*" in inside_first:
+            return (target, "off_0")
+        return None
+    lhs_b = target[:plus_pos].strip()
+    rhs_o = _py_parse_int(target[plus_pos + 1 :])
+    if rhs_o is None:
+        return None
+    mult = 1
+    m_cast = re.match(r"^\(\s*([^()]+?)\s*\*\s*\)\s*(.+)$", lhs_b)
+    if m_cast:
+        mult = _py_type_stride(m_cast.group(1))
+        lhs_b = m_cast.group(2).strip()
+    off_tok = f"off_{rhs_o * mult}"
+    inner_res = _py_parse_ida_nested_offset(lhs_b)
+    if inner_res is not None:
+        root_b, prev_off = inner_res
+        if prev_off.count(".") < 2:
+            return (root_b, f"{prev_off}.{off_tok}")
+    if re.fullmatch(r"[A-Za-z_]\w*", lhs_b):
+        return (lhs_b, off_tok)
+    return None
+
+
+def _py_extract_cond_atom(cond_s: str, known_consts: dict[str, str]) -> tuple[str, bool, str] | None:
+    t = cond_s.strip()
+    while _py_matching_outer_parens(t):
+        t = t[1:-1].strip()
+    if "&&" in t or "||" in t:
+        return None
+    m_eq = re.fullmatch(
+        r'([A-Za-z_$][\w$]*)\s*(==|!=)\s*(-?(?:0x[0-9A-Fa-f]+|\d+)|true|false|"[A-Za-z0-9_./:-]+"|\'[A-Za-z0-9_]\')',
+        t,
+    )
+    if m_eq:
+        v, op, raw_l = m_eq.group(1), (m_eq.group(2) == "=="), _py_norm_lit(m_eq.group(3))
+        if v in known_consts:
+            ok = (known_consts[v] == raw_l) if op else (known_consts[v] != raw_l)
+            return ("__DEAD__", True, "1") if not ok else None
+        return (v, op, raw_l)
+    m_seq = re.fullmatch(r'(!?)\s*([A-Za-z_$][\w$]*)\.equals\s*\(\s*"([A-Za-z0-9_./:-]+)"\s*\)', t)
+    if m_seq:
+        neg = m_seq.group(1) == "!"
+        v, raw_l = m_seq.group(2), m_seq.group(3)
+        if v in known_consts:
+            ok = (known_consts[v] != raw_l) if neg else (known_consts[v] == raw_l)
+            return ("__DEAD__", True, "1") if not ok else None
+        return (v, not neg, raw_l)
+    neg = False
+    if t.startswith("!"):
+        neg = True
+        t = t[1:].strip()
+    if re.fullmatch(r"[A-Za-z_$][\w$]*", t) and t not in {"true", "false", "null", "NULL"}:
+        if t in known_consts:
+            kv = known_consts[t]
+            is_truthy = kv not in {"false", "0", "null", "NULL"}
+            ok = (not is_truthy) if neg else is_truthy
+            return ("__DEAD__", True, "1") if not ok else None
+        return (t, not neg, "true")
+    return None
+
+
+def _py_parse_alloc_formula(expr: str, local_types: dict[str, str], force_32: bool = False) -> tuple[str, int, int, bool] | None:
+    s = expr.strip()
+    exp32 = force_32
+    while True:
+        if _py_matching_outer_parens(s):
+            s = s[1:-1].strip()
+            continue
+        if s.startswith("LODWORD(") and s.endswith(")"):
+            exp32 = True
+            s = s[8:-1].strip()
+            continue
+        m_c = re.match(r"^\(\s*(unsigned\s+int|uint32_t|int|_DWORD|size_t|unsigned\s+long|__int64)\s*\)\s*(.+)$", s)
+        if m_c:
+            if m_c.group(1) in {"unsigned int", "uint32_t", "int", "_DWORD"}:
+                exp32 = True
+            s = m_c.group(2).strip()
+            continue
+        break
+    m_mul = re.fullmatch(r"(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*", s)
+    if m_mul:
+        k_s = m_mul.group(1) or m_mul.group(4)
+        vn = m_mul.group(2) or m_mul.group(3)
+        kv = _py_parse_int(k_s)
+        if kv is not None and kv >= 2:
+            return (vn, kv, 0, True)
+    m_sz = re.fullmatch(r"sizeof\s*\(([^)]+)\)\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*sizeof\s*\(([^)]+)\)", s)
+    if m_sz:
+        ty_s = m_sz.group(1) or m_sz.group(4)
+        vn = m_sz.group(2) or m_sz.group(3)
+        return (vn, max(4, _py_type_stride(ty_s)), 0, True)
+    m_shl = re.fullmatch(r"([A-Za-z_]\w*)\s*<<\s*(\d+)", s)
+    if m_shl:
+        sh = int(m_shl.group(2))
+        if 1 <= sh <= 16:
+            return (m_shl.group(1), 1 << sh, 0, True)
+    m_add = re.fullmatch(r"([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*", s)
+    if m_add:
+        vn = m_add.group(1)
+        kv = _py_parse_int(m_add.group(2))
+        if kv and kv > 0 and (exp32 or local_types.get(vn) in {"uint32_t", "_DWORD", "unsigned int"}):
+            return (vn, 1, kv, True)
+    return None
+
+
+def _py_can_alloc_wrap_32(vstate: dict[str, Any], scale: int, add_off: int) -> bool:
+    if scale > 1 and add_off == 0:
+        safe_max = 0xFFFFFFFF // scale
+    elif add_off > 0:
+        safe_max = (0xFFFFFFFF - add_off) // max(1, scale)
+    else:
+        return False
+    if not vstate.get("has_upper", False):
+        return True
+    lo = vstate.get("lo", -(1 << 63))
+    hi = vstate.get("hi", (1 << 63))
+    if lo < 0 and "lower" not in vstate.get("guards", set()):
+        return True
+    return hi > safe_max
 
 
 def _find_brace_py(text: str, ob: int) -> int:
@@ -172,7 +451,7 @@ def _python_analyze_ir_ssa(
     unexported_classes: list[str],
     max_hops: int = 12,
 ) -> dict[str, Any]:
-    """Self-contained pure-Python micro-SSA + Tarjan SCC multi-hop analyzer for `HNUHOUND_DISABLE_RUST=1`."""
+    """Self-contained pure-Python v2.8.0 micro-SSA + Tarjan SCC analyzer for `HNUHOUND_DISABLE_RUST=1`."""
     root = source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()
     funcs: list[dict[str, Any]] = []
     native_decls: list[tuple[str, str, str, str]] = []
@@ -212,7 +491,6 @@ def _python_analyze_ir_ssa(
                 if mname:
                     native_decls.append((fqcn, outer_cls, mname, rel))
 
-            # Collect inner classes too (`class d { ... }`)
             cls_spans: list[tuple[int, int, str]] = []
             for icm in re.finditer(r"\b(?:class|object)\s+([A-Za-z_$][\w$]*)[^{;]{0,200}\{", clean):
                 cb = _find_brace_py(clean, icm.end() - 1)
@@ -242,7 +520,7 @@ def _python_analyze_ir_ssa(
                     if ":" in b_eq and ext == "kt":
                         pnames.append(b_eq.split(":")[0].split()[-1])
                     else:
-                        toks = b_eq.replace("[]", " ").replace("...", " ").split()
+                        toks = re.sub(r"<[^<>]*>", " ", b_eq).replace("[]", " ").replace("...", " ").split()
                         if toks:
                             pnames.append(toks[-1])
                 anns = re.findall(r"@([A-Za-z_]\w*)", raw[max(0, mm.start() - 120) : mm.end()])
@@ -261,6 +539,7 @@ def _python_analyze_ir_ssa(
                         "params": pnames,
                         "annotations": anns,
                         "body": clean[ob + 1 : cb],
+                        "file_clean": clean,
                         "is_jni_export": False,
                         "is_serializable": ("implements Serializable" in clean or ": Serializable" in clean),
                     }
@@ -300,6 +579,7 @@ def _python_analyze_ir_ssa(
                         "params": pnames,
                         "annotations": [],
                         "body": clean[ob + 1 : cb],
+                        "file_clean": clean,
                         "is_jni_export": fname.startswith("Java_"),
                     }
                 )
@@ -369,36 +649,68 @@ def _python_analyze_ir_ssa(
         caller = funcs[fid]
         if is_ctor:
             return [(i, False) for i in by_cls_m.get((recv_hint, "<init>"), ())]
+        if caller["lang"] != "java":
+            if cname in c_by_name:
+                return [(c_by_name[cname], False)]
+            return []
         eff_cls = caller["class_name"] if recv_hint in {"", "this"} else recv_hint
-        if caller["lang"] == "java" and (eff_cls, cname) in jni_map:
+        if (eff_cls, cname) in jni_map:
             return [(jni_map[(eff_cls, cname)], True)]
         if (eff_cls, cname) in by_cls_m:
             return [(i, False) for i in by_cls_m[(eff_cls, cname)]]
-        if (caller["class_name"], cname) in by_cls_m:
+        if recv_hint in {"", "this"} and (caller["class_name"], cname) in by_cls_m:
             return [(i, False) for i in by_cls_m[(caller["class_name"], cname)]]
-        cands = [i for i in by_name.get(cname, ()) if (funcs[i]["lang"] == "java") == (caller["lang"] == "java")]
-        if 0 < len(cands) <= 3 and (len(cname) >= 3 or caller["lang"] != "java"):
-            return [(i, False) for i in cands]
+        if recv_hint in {"", "this"}:
+            cands = [i for i in by_name.get(cname, ()) if funcs[i]["lang"] == "java"]
+            if 0 < len(cands) <= 2 and len(cname) >= 4:
+                return [(i, False) for i in cands]
         return []
 
-    # Build adjacency & Tarjan SCC
+    # Build adjacency (including 0-CFA constructors + C function references) & Tarjan SCC
     adj: list[list[int]] = [[] for _ in funcs]
     call_tok_re = re.compile(r"\b(?:new\s+([A-Za-z_$][\w$]*)|(?:([A-Za-z_$][\w$]*)\s*(?:\.|->)\s*)?([A-Za-z_$][\w$]*))\s*\(")
     for f in funcs:
         seen_c: set[int] = set()
+        local_new_cls: set[str] = set()
+        called_mnames: set[str] = set()
         for cm in call_tok_re.finditer(f["body"]):
             if cm.group(1):
+                local_new_cls.add(cm.group(1))
                 targets = resolve_callees_py(f["id"], cm.group(1), "<init>", True)
             else:
+                called_mnames.add(cm.group(3) or "")
                 targets = resolve_callees_py(f["id"], cm.group(2) or "", cm.group(3) or "", False)
             for tid, _ in targets:
                 if tid != f["id"] and tid not in seen_c:
                     seen_c.add(tid)
                     adj[f["id"]].append(tid)
+        if f["lang"] == "java":
+            for ct in local_new_cls:
+                for mn in called_mnames:
+                    for tid in by_cls_m.get((ct, mn), ()):
+                        if tid != f["id"] and tid not in seen_c:
+                            seen_c.add(tid)
+                            adj[f["id"]].append(tid)
+        else:
+            for tok in re.findall(r"\b([A-Za-z_]\w*)\b", f["body"]):
+                if tok in c_by_name and c_by_name[tok] != f["id"] and c_by_name[tok] not in seen_c:
+                    seen_c.add(c_by_name[tok])
+                    adj[f["id"]].append(c_by_name[tok])
 
     sccs = _tarjan_scc_py(len(funcs), adj)
     summaries: list[dict[str, Any]] = [
-        {"param_to_ret": set(), "source_to_ret": [], "param_guards": {}, "param_to_field": [], "param_to_offset": [], "param_to_sinks": [], "field_to_sinks": []}
+        {
+            "param_to_ret": set(),
+            "source_to_ret": [],
+            "ret_concrete_types": set(),
+            "param_guards": {},
+            "param_to_field": [],
+            "param_to_offset": [],
+            "out_param_from_param": [],
+            "out_param_from_source": [],
+            "param_to_sinks": [],
+            "field_to_sinks": [],
+        }
         for _ in funcs
     ]
     tainted_fields: dict[tuple[str, str], tuple[str, int]] = {}
@@ -409,6 +721,7 @@ def _python_analyze_ir_ssa(
         "exec": ("command_exec", "command_exec"),
         "system": ("command_exec", "command_exec"),
         "popen": ("command_exec", "command_exec"),
+        "ProcessBuilder": ("command_exec", "command_exec"),
         "dlopen": ("dlopen_load", "command_process"),
         "loadUrl": ("web_view_load", "webview_config"),
         "loadData": ("web_view_load", "webview_config"),
@@ -429,6 +742,39 @@ def _python_analyze_ir_ssa(
         "free": ("arbitrary_free", "alloc_lifecycle"),
     }
 
+    def _new_vstate(
+        origins: set[Any] | None = None,
+        guards: set[str] | None = None,
+        *,
+        const: bool = False,
+        fixed_buf_cap: int | None = None,
+        alloc_by: set[Any] | None = None,
+        alloc_wraps: tuple[int, int] | None = None,
+        partial_phi: bool = False,
+        atoms: set[tuple[str, bool, str]] | None = None,
+        lo: int = -(1 << 62),
+        hi: int = (1 << 62),
+        has_upper: bool = False,
+        fn_targets: set[int] | None = None,
+        via_ap: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "origins": set(origins or ()),
+            "guards": set(guards or ()),
+            "const": const,
+            "fixed_buf": fixed_buf_cap is not None,
+            "fixed_buf_cap": fixed_buf_cap,
+            "alloc_by": set(alloc_by or ()),
+            "alloc_wraps": alloc_wraps,
+            "partial_phi": partial_phi,
+            "atoms": set(atoms or ()),
+            "lo": lo,
+            "hi": hi,
+            "has_upper": has_upper,
+            "fn_targets": set(fn_targets or ()),
+            "via_ap": via_ap,
+        }
+
     for sweep in range(2):
         for comp in sccs:
             for fid in comp:
@@ -442,56 +788,239 @@ def _python_analyze_ir_ssa(
                         and (f["class_name"] in exp_short or (not exp_short and f["class_name"] not in unexp_short))
                     )
                 )
-                # Lightweight line-by-line SSA state: var -> {"origins": set, "guards": set, "const": bool, "fixed_buf": bool, "alloc_by": set, "partial_phi": bool}
+
                 env: dict[str, dict[str, Any]] = {}
                 local_types: dict[str, str] = {}
+                local_constructed: set[str] = set()
+                known_consts: dict[str, str] = {}
+                pts_to: dict[str, str] = {}
+                var_access_path: dict[str, tuple[str, str]] = {}
+                local_offsets: dict[tuple[str, str], set[Any]] = {}
+                local_offset_fns: dict[tuple[str, str], set[int]] = {}
+                param_idx_by_name = {pn: idx_p for idx_p, pn in enumerate(f["params"])}
+
                 ever_tainted: set[str] = set()
                 overwritten_const: set[str] = set()
                 any_sink = False
                 any_tainted_sink = False
+                saw_infeasible_sink = False
+
+                # Check static final boolean/int class constants in enclosing file
+                for fcm_k in re.finditer(
+                    r"\bfinal\s+(?:static\s+)?(?:boolean|int|String)\s+([A-Za-z_$][\w$]*)\s*=\s*(true|false|-?\d+|\"[^\"]*\")\s*;",
+                    f["file_clean"],
+                ):
+                    known_consts[fcm_k.group(1)] = _py_norm_lit(fcm_k.group(2))
 
                 if f.get("is_serializable") and f["method_name"] in {"finalize", "readObject"}:
-                    for fm_s in re.finditer(r"\bprivate\s+(?:long|int|String)\s+([A-Za-z_$][\w$]*)\s*;", clean):
+                    for fm_s in re.finditer(r"\bprivate\s+(?:long|int|String)\s+([A-Za-z_$][\w$]*)\s*;", f["file_clean"]):
                         fn_s = fm_s.group(1)
-                        env[fn_s] = {"origins": {("src", f"serializable_field:{fn_s}", f["start_line"])}, "guards": set(), "const": False, "fixed_buf": False, "alloc_by": set(), "partial_phi": False}
+                        env[fn_s] = _new_vstate({("src", f"serializable_field:{fn_s}", f["start_line"])})
+
                 for idx_p, pn in enumerate(f["params"]):
-                    origs = {("param", idx_p)}
+                    origs: set[Any] = {("param", idx_p)}
                     if (f["lang"] != "java" and is_entry and idx_p >= 2) or (
                         f["lang"] == "java" and set(f["annotations"]) & {"JavascriptInterface", "RequestMapping", "GetMapping", "PostMapping"}
                     ):
                         origs.add(("src", f"param:{pn}", f["start_line"]))
-                    env[pn] = {"origins": origs, "guards": set(), "const": False, "fixed_buf": False, "alloc_by": set(), "partial_phi": False}
+                    env[pn] = _new_vstate(origs)
 
                 s_p2r: set[int] = set()
                 s_s2r: list[tuple[str, int]] = []
+                s_ret_types: set[str] = set()
                 s_pguards: dict[int, set[str]] = {}
                 s_p2f: list[tuple[int, str, str, int]] = []
                 s_p2off: list[tuple[int, int, str, int]] = []
+                s_out_p2p: list[tuple[int, int]] = []
+                s_out_src: list[tuple[int, str, int]] = []
                 s_p2sinks: list[dict[str, Any]] = []
                 s_f2sinks: list[dict[str, Any]] = []
-                local_offsets: dict[tuple[str, str], set[Any]] = {}
 
                 lines = f["body"].splitlines()
-                block_kinds: list[str] = []
+                # Stack of (kind, optional PathAtom)
+                block_stack: list[tuple[str, tuple[str, bool, str] | None]] = []
+                switch_var_stack: list[str] = []
+                active_case_atom: tuple[str, bool, str] | None = None
                 in_partial_if = False
                 partial_if_vars: set[str] = set()
+
+                def _cur_atoms() -> set[tuple[str, bool, str]]:
+                    ats = {a for _, a in block_stack if a is not None}
+                    if active_case_atom is not None:
+                        ats.add(active_case_atom)
+                    return ats
 
                 for l_off, raw_ln in enumerate(lines):
                     ln = f["start_line"] + l_off + 1
                     st = raw_ln.strip()
                     if not st:
                         continue
-                    pre_depth = sum(1 for k in block_kinds if k == "cond")
+
+                    pre_depth = sum(1 for k, _ in block_stack if k == "cond")
                     closes_b = st.count("}")
+                    last_popped_atom: tuple[str, bool, str] | None = None
                     for _ in range(closes_b):
-                        if block_kinds:
-                            block_kinds.pop()
+                        if block_stack:
+                            pk, pa = block_stack.pop()
+                            last_popped_atom = pa
+                            if pk == "switch":
+                                active_case_atom = None
+                                popped_sw = switch_var_stack.pop() if switch_var_stack else ""
+                                if popped_sw:
+                                    for ev_st in env.values():
+                                        ev_st["atoms"] = {a for a in ev_st["atoms"] if a[0] != popped_sw}
+
+                    # Switch statement header `switch (sel) {`
+                    m_sw = re.match(r"^switch\s*\((.+)\)\s*\{?", st)
+                    if m_sw:
+                        sel_s = m_sw.group(1).strip()
+                        sw_var = sel_s if re.fullmatch(r"[A-Za-z_$][\w$]*", sel_s) else ""
+                        switch_var_stack.append(sw_var)
+                        if "{" in st:
+                            block_stack.append(("switch", None))
+                        active_case_atom = None
+                        continue
+
+                    # Switch case label `case X:` / `default:`
+                    m_case = re.match(r"^case\s+([^:]+?)\s*:\s*(.*)$", st)
+                    if m_case:
+                        clit = _py_norm_lit(m_case.group(1))
+                        sw_v = switch_var_stack[-1] if switch_var_stack else ""
+                        if sw_v:
+                            if sw_v in known_consts and known_consts[sw_v] != clit:
+                                active_case_atom = ("__DEAD__", True, "1")
+                            else:
+                                active_case_atom = (sw_v, True, clit)
+                        st = m_case.group(2).strip()
+                        if not st or st == "break;":
+                            if st == "break;":
+                                active_case_atom = None
+                            continue
+                    elif st.startswith("default:"):
+                        active_case_atom = None
+                        st = st[8:].strip()
+                        if not st or st == "break;":
+                            continue
+                    elif st == "break;":
+                        active_case_atom = None
+                        continue
+
+                    # Parse `if (...)` / `else if (...)` / `else`
+                    pushed_this_line = False
+                    if re.match(r"^(?:\}\s*)?else\s+if\s*\(", st) or st.startswith(("if ", "if(")):
+                        lp_c = st.find("(")
+                        rp_c = st.rfind(")")
+                        if "{" in st:
+                            rp_c = st[: st.find("{")].rfind(")")
+                        cond_s = st[lp_c + 1 : rp_c].strip() if (lp_c != -1 and rp_c > lp_c) else ""
+                        b_atom = _py_extract_cond_atom(cond_s, known_consts) if cond_s else None
+
+                        has_exit = any(
+                            ("return" in lines[j] or "throw " in lines[j])
+                            for j in range(l_off, min(len(lines), l_off + 4))
+                        )
+
+                        if "{" in st and not has_exit:
+                            for _ in range(st.count("{")):
+                                block_stack.append(("cond", b_atom))
+                            pushed_this_line = True
+                        elif "{" in st:
+                            for _ in range(st.count("{")):
+                                block_stack.append(("cond", b_atom))
+                            pushed_this_line = True
+
+                        # Numeric interval & upper/lower guard extraction on early-return or condition
+                        gkind = None
+                        clamp_hi_val: int | None = None
+                        clamp_lo_val: int | None = None
+                        if re.search(r"\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|equals)\b|\.endsWith\s*\(\s*\"\.", st):
+                            gkind = "host"
+                        elif re.search(r"\b(?:getCanonicalPath|realpath|PathToRealPath)\b", st):
+                            gkind = "path"
+                        else:
+                            # Check numeric bounds e.g. `if ((unsigned int)n > 256) return;` or `if (n < 0 || n > 64) return;`
+                            for m_nb in re.finditer(
+                                r"(?:\(\s*(unsigned[^)]*|uint32_t|size_t)\s*\)\s*)?\b([A-Za-z_]\w*)\s*(<=|<|>=|>)\s*(?:sizeof\s*\(\s*([A-Za-z_]\w*)\s*\)|(-?(?:0x[0-9A-Fa-f]+|\d+))[uUlL]*)",
+                                cond_s,
+                            ):
+                                is_u = bool(m_nb.group(1))
+                                vn_b = m_nb.group(2)
+                                op_b = m_nb.group(3)
+                                if m_nb.group(4) and m_nb.group(4) in env and env[m_nb.group(4)]["fixed_buf_cap"] is not None:
+                                    bound_v = int(env[m_nb.group(4)]["fixed_buf_cap"])
+                                else:
+                                    bound_v = _py_parse_int(m_nb.group(5) or "")
+                                if bound_v is None or vn_b not in env:
+                                    continue
+                                if has_exit and pre_depth == 0:
+                                    # Negated fall-through after early exit!
+                                    if op_b in {">", ">="} and bound_v > 0:
+                                        eff_hi = bound_v if op_b == ">" else bound_v - 1
+                                        clamp_hi_val = eff_hi
+                                        gkind = "upper"
+                                        if is_u:
+                                            clamp_lo_val = 0
+                                    elif op_b in {"<", "<="} and bound_v <= 0:
+                                        clamp_lo_val = bound_v if op_b == "<" else bound_v + 1
+                                        if gkind != "upper":
+                                            gkind = "lower"
+                                else:
+                                    # Inside true branch `if (n <= 64) { memcpy(..., n); }`
+                                    if op_b in {"<=", "<"} and bound_v > 0:
+                                        clamp_hi_val = bound_v if op_b == "<=" else bound_v - 1
+                                        gkind = "upper"
+                                        if is_u:
+                                            clamp_lo_val = 0
+                            if not gkind:
+                                for cm_g in re.finditer(r"(?:([A-Za-z_$][\w$]*)\.)?([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)", st):
+                                    r_g = local_types.get(cm_g.group(1) or "", cm_g.group(1) or "")
+                                    for cf_g, _ in resolve_callees_py(fid, r_g, cm_g.group(2), False):
+                                        if 0 in summaries[cf_g]["param_guards"]:
+                                            gkind = next(iter(summaries[cf_g]["param_guards"][0]))
+                        if gkind:
+                            for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond_s):
+                                if tok in env:
+                                    if has_exit and pre_depth == 0:
+                                        ng = set(env[tok]["guards"]) | {gkind}
+                                        if clamp_lo_val is not None and clamp_lo_val >= 0:
+                                            ng.add("lower")
+                                        nhi = min(env[tok]["hi"], clamp_hi_val) if (clamp_hi_val is not None and env[tok]["has_upper"]) else (clamp_hi_val if clamp_hi_val is not None else env[tok]["hi"])
+                                        nlo = max(env[tok]["lo"], clamp_lo_val) if clamp_lo_val is not None else env[tok]["lo"]
+                                        env[tok] = {
+                                            **env[tok],
+                                            "guards": ng,
+                                            "hi": nhi,
+                                            "lo": nlo,
+                                            "has_upper": env[tok]["has_upper"] or (clamp_hi_val is not None),
+                                        }
+                                    elif gkind != "lower":
+                                        in_partial_if = True
+                                        partial_if_vars.add(tok)
+                        # If inline single-line `if (cond) stmt;` without `{`, execute trailing stmt under `b_atom`!
+                        if "{" not in st and rp_c != -1 and rp_c + 1 < len(st):
+                            trailing = st[rp_c + 1 :].strip()
+                            if trailing and not trailing.startswith(("return", "throw")):
+                                block_stack.append(("inline_if", b_atom))
+                                st = trailing
+                                pushed_this_line = True
+                            else:
+                                continue
+                        else:
+                            continue
+                    elif re.match(r"^(?:\}\s*)?else\b", st) and "{" in st:
+                        neg_atom = (last_popped_atom[0], not last_popped_atom[1], last_popped_atom[2]) if (last_popped_atom and last_popped_atom[0] != "__DEAD__") else None
+                        for _ in range(st.count("{")):
+                            block_stack.append(("cond", neg_atom))
+                        pushed_this_line = True
+                        continue
+
                     opens_b = st.count("{")
-                    if opens_b > 0:
+                    if opens_b > 0 and not pushed_this_line:
                         bkind = "try" if (st.startswith("try") or "catch" in st or "finally" in st) else "cond"
                         for _ in range(opens_b):
-                            block_kinds.append(bkind)
-                    post_cond_depth = sum(1 for k in block_kinds if k == "cond")
+                            block_stack.append((bkind, None))
+
+                    post_cond_depth = sum(1 for k, _ in block_stack if k == "cond")
                     if post_cond_depth == 0 and in_partial_if:
                         for pv in partial_if_vars:
                             if pv in env:
@@ -501,286 +1030,801 @@ def _python_analyze_ir_ssa(
                     if st == "}":
                         continue
 
+                    cur_atoms = _cur_atoms()
+                    bb_feasible = _py_atoms_sat(cur_atoms)
+
+                    # Pop inline one-line `if` atom at end of this iteration via helper flag
+                    has_inline_if = bool(block_stack and block_stack[-1][0] == "inline_if")
+
+                    def _pop_inline() -> None:
+                        if has_inline_if and block_stack and block_stack[-1][0] == "inline_if":
+                            block_stack.pop()
+
                     m_arr = _PY_FIXED_ARR_RE.search(st)
-                    if m_arr:
-                        env[m_arr.group(1)] = {"origins": set(), "guards": set(), "const": False, "fixed_buf": True, "alloc_by": set(), "partial_phi": False}
+                    if m_arr and "=" not in st:
+                        elem_stride = _py_type_stride(m_arr.group(1))
+                        cnt_v = _py_parse_int(m_arr.group(3))
+                        cap_b = (cnt_v * elem_stride) if cnt_v is not None else 64
+                        env[m_arr.group(2)] = _new_vstate(fixed_buf_cap=cap_b)
+                        _pop_inline()
                         continue
 
-                    # Early-return vs partial-branch guard detection
-                    if st.startswith("if ") or st.startswith("if("):
-                        has_exit = "return" in st or (l_off + 1 < len(lines) and "return" in lines[l_off + 1])
-                        gkind = None
-                        if re.search(r"\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|equals)\b|\.endsWith\s*\(\s*\"\.", st):
-                            gkind = "host"
-                        elif re.search(r"\b(?:getCanonicalPath|realpath|PathToRealPath)\b", st):
-                            gkind = "path"
-                        elif re.search(r"\(\s*unsigned[^)]*\)\s*[A-Za-z_]\w*\s*(?:<=|<|>|>=)|[A-Za-z_]\w*\s*(?:<=|<|>|>=)\s*(?:0x[0-9A-Fa-f]+|[1-9]\d*|sizeof)", st):
-                            gkind = "upper"
-                        elif re.search(r"\b[A-Za-z_]\w*\s*(?:<|>=)\s*0\b", st):
-                            gkind = "lower"
-                        else:
-                            for cm_g in re.finditer(r"(?:([A-Za-z_$][\w$]*)\.)?([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)", st):
-                                r_g = local_types.get(cm_g.group(1) or "", cm_g.group(1) or "")
-                                for cf_g, _ in resolve_callees_py(fid, r_g, cm_g.group(2), False):
-                                    if 0 in summaries[cf_g]["param_guards"]:
-                                        gkind = next(iter(summaries[cf_g]["param_guards"][0]))
-                        if gkind:
-                            for tok in re.findall(r"\b([A-Za-z_]\w*)\b", st):
-                                if tok in env:
-                                    if has_exit and pre_depth == 0:
-                                        env[tok] = {**env[tok], "guards": set(env[tok]["guards"]) | {gkind}}
-                                    elif gkind != "lower":
-                                        in_partial_if = True
-                                        partial_if_vars.add(tok)
+                    # 1. Nested or 1-level IDA pointer-offset store `*(_QWORD *)(...) = rhs;`
+                    if st.startswith("*") and "=" in st and not st.startswith("*(") is False or (st.startswith("*") and "=" in st):
+                        eq_i = st.find("=")
+                        if eq_i > 0 and st[eq_i - 1] not in "!<>=" and (eq_i + 1 >= len(st) or st[eq_i + 1] != "="):
+                            lhs_p = st[:eq_i].strip()
+                            rhs_p = st[eq_i + 1 :].rstrip(";").strip()
+                            off_parsed = _py_parse_ida_nested_offset(lhs_p)
+                            if off_parsed is not None:
+                                bvar, boff = off_parsed
+                                if bvar in var_access_path:
+                                    r_v, p_ap = var_access_path[bvar]
+                                    if p_ap.count(".") < 2:
+                                        bvar, boff = r_v, f"{p_ap}.{boff}"
+                                if _PY_CONST_RE.match(rhs_p):
+                                    local_offsets.pop((bvar, boff), None)
+                                else:
+                                    origs_r: set[Any] = set()
+                                    fn_t_r: set[int] = set()
+                                    for t in re.findall(r"\b([A-Za-z_]\w*)\b", rhs_p):
+                                        if t in env and not env[t]["const"]:
+                                            origs_r |= env[t]["origins"]
+                                            fn_t_r |= env[t]["fn_targets"]
+                                        elif t in c_by_name:
+                                            fn_t_r.add(c_by_name[t])
+                                    if bb_feasible and origs_r:
+                                        local_offsets.setdefault((bvar, boff), set()).update(origs_r)
+                                    if fn_t_r:
+                                        local_offset_fns.setdefault((bvar, boff), set()).update(fn_t_r)
+                                    if bvar in env and bb_feasible:
+                                        for bo in env[bvar]["origins"]:
+                                            if bo[0] == "param":
+                                                for ro in origs_r:
+                                                    if ro[0] == "param":
+                                                        s_p2off.append((ro[1], bo[1], boff, ln))
+                                _pop_inline()
+                                continue
+
+                            # SVF dereference store `*p = rhs;` (local strong update or formal out-parameter!)
+                            deref_v = lhs_p[1:].strip().strip("()")
+                            if re.fullmatch(r"[A-Za-z_]\w*", deref_v):
+                                if deref_v in pts_to:
+                                    targ_v = pts_to[deref_v]
+                                    if _PY_CONST_RE.match(rhs_p):
+                                        if targ_v in ever_tainted:
+                                            overwritten_const.add(targ_v)
+                                        known_consts[targ_v] = _py_norm_lit(rhs_p)
+                                        env[targ_v] = _new_vstate(const=True)
+                                    else:
+                                        ro_set: set[Any] = set()
+                                        rg_set: set[str] = set()
+                                        if _PY_SRC_API_RE.search(rhs_p):
+                                            ro_set.add(("src", _PY_SRC_API_RE.search(rhs_p).group(1), ln))
+                                        for t in re.findall(r"\b([A-Za-z_]\w*)\b", rhs_p):
+                                            if t in env and not env[t]["const"]:
+                                                ro_set |= env[t]["origins"]
+                                                rg_set |= env[t]["guards"]
+                                        if ro_set:
+                                            ever_tainted.add(targ_v)
+                                        known_consts.pop(targ_v, None)
+                                        env[targ_v] = _new_vstate(ro_set, rg_set, atoms=cur_atoms if ro_set else set())
+                                    _pop_inline()
+                                    continue
+                                if deref_v in param_idx_by_name and bb_feasible:
+                                    out_pidx = param_idx_by_name[deref_v]
+                                    if _PY_SRC_API_RE.search(rhs_p):
+                                        s_out_src.append((out_pidx, _PY_SRC_API_RE.search(rhs_p).group(1), ln))
+                                    for t in re.findall(r"\b([A-Za-z_]\w*)\b", rhs_p):
+                                        if t in env and not env[t]["const"]:
+                                            for ro in env[t]["origins"]:
+                                                if ro[0] == "param":
+                                                    s_out_p2p.append((ro[1], out_pidx))
+                                                elif ro[0] == "src":
+                                                    s_out_src.append((out_pidx, ro[1], ro[2]))
+                                    _pop_inline()
+                                    continue
+
+                    # 2. Array index store `arr[0] = rhs;`
+                    m_ais = re.match(r"^([A-Za-z_$][\w$]*)\s*\[\s*(\d+|\"[^\"]+\")\s*\]\s*=\s*(.+?);?$", st)
+                    if m_ais:
+                        ab, aidx, rhs_s = m_ais.group(1), _py_norm_lit(m_ais.group(2)), m_ais.group(3).strip()
+                        slot_k = f"idx:{aidx}"
+                        if _PY_CONST_RE.match(rhs_s):
+                            local_offsets.pop((ab, slot_k), None)
+                        elif bb_feasible:
+                            ro_s: set[Any] = set()
+                            if _PY_SRC_API_RE.search(rhs_s):
+                                ro_s.add(("src", _PY_SRC_API_RE.search(rhs_s).group(1), ln))
+                            for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rhs_s):
+                                if t in env and not env[t]["const"]:
+                                    ro_s |= env[t]["origins"]
+                            if ro_s:
+                                local_offsets.setdefault((ab, slot_k), set()).update(ro_s)
+                        _pop_inline()
                         continue
 
-                    # IDA pointer-offset store `*(_QWORD *)(a1 + 24) = v6`
-                    m_poff = re.match(r"^\*\s*\(\s*(?:const\s+|unsigned\s+)*(?:_QWORD|_DWORD|__int64|long|int|char|void)(?:\s*\*)+(?:\s*)\)\s*\(\s*([A-Za-z_]\w*)\s*\+\s*(\d+)[uUlL]*\s*\)\s*=\s*(.+?);?$", st)
-                    if m_poff:
-                        bvar, boff, rhs_s = m_poff.group(1), f"off_{m_poff.group(2)}", m_poff.group(3)
-                        origs_r = set()
-                        for t in re.findall(r"\b([A-Za-z_]\w*)\b", rhs_s):
-                            if t in env:
-                                origs_r |= env[t]["origins"]
-                        local_offsets.setdefault((bvar, boff), set()).update(origs_r)
-                        if bvar in env:
-                            for bo in env[bvar]["origins"]:
-                                if bo[0] == "param":
-                                    for ro in origs_r:
-                                        if ro[0] == "param":
-                                            s_p2off.append((ro[1], bo[1], boff, ln))
-                        continue
-
-                    # Class field store `this.f = rhs;`
+                    # 3. Class field store `this.f = rhs;`
                     m_fstore = re.match(r"^(?:this|[A-Za-z_$][\w$]*\.this)\.([A-Za-z_$][\w$]*)\s*=\s*(.+?);?$", st)
                     if m_fstore:
                         fld_n, rhs_s = m_fstore.group(1), m_fstore.group(2)
-                        for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rhs_s):
-                            if t in env:
-                                for ro in env[t]["origins"]:
-                                    if ro[0] == "param":
-                                        s_p2f.append((ro[1], f["class_name"], fld_n, ln))
-                                    elif ro[0] == "src":
-                                        tainted_fields[(f["class_name"], fld_n)] = (f"{ro[1]} -> {f['class_name']}.{fld_n}", ln)
+                        if bb_feasible:
+                            for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rhs_s):
+                                if t in env:
+                                    for ro in env[t]["origins"]:
+                                        if ro[0] == "param":
+                                            s_p2f.append((ro[1], f["class_name"], fld_n, ln))
+                                        elif ro[0] == "src":
+                                            tainted_fields[(f["class_name"], fld_n)] = (f"{ro[1]} -> {f['class_name']}.{fld_n}", ln)
+                        _pop_inline()
                         continue
 
-                    # Return statement
+                    # 4. Return statement
                     if st.startswith("return "):
                         rexpr = st[7:].rstrip(";").strip()
-                        if re.search(r"\b(?:getCanonicalPath|realpath)\b", rexpr):
+                        if bb_feasible:
+                            m_rnew = re.search(r"\bnew\s+([A-Za-z_$][\w$]*)\s*\(", rexpr)
+                            if m_rnew:
+                                s_ret_types.add(m_rnew.group(1))
+                            if re.search(r"\b(?:getCanonicalPath|realpath)\b", rexpr):
+                                for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
+                                    if t in env:
+                                        for ro in env[t]["origins"]:
+                                            if ro[0] == "param":
+                                                s_pguards.setdefault(ro[1], set()).add("path")
+                            if re.search(r"\.(?:equals|equalsIgnoreCase)\s*\(\s*\"(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\"]*\"", rexpr) or re.search(r"(?:<=|<)\s*(?:0x[0-9A-Fa-f]+|[1-9]\d*)", rexpr):
+                                gk = "host" if "equals" in rexpr else "upper"
+                                for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
+                                    if t in env:
+                                        for ro in env[t]["origins"]:
+                                            if ro[0] == "param":
+                                                s_pguards.setdefault(ro[1], set()).add(gk)
+                            if _PY_SRC_API_RE.search(rexpr):
+                                s_s2r.append((_PY_SRC_API_RE.search(rexpr).group(1), ln))
                             for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
+                                if t in local_types:
+                                    s_ret_types.add(local_types[t])
                                 if t in env:
                                     for ro in env[t]["origins"]:
                                         if ro[0] == "param":
-                                            s_pguards.setdefault(ro[1], set()).add("path")
-                        if re.search(r"\.(?:equals|equalsIgnoreCase)\s*\(\s*\"(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\"]*\"", rexpr) or re.search(r"(?:<=|<)\s*(?:0x[0-9A-Fa-f]+|[1-9]\d*)", rexpr):
-                            gk = "host" if "equals" in rexpr else "upper"
-                            for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
-                                if t in env:
-                                    for ro in env[t]["origins"]:
-                                        if ro[0] == "param":
-                                            s_pguards.setdefault(ro[1], set()).add(gk)
-                        if _PY_SRC_API_RE.search(rexpr):
-                            s_s2r.append((_PY_SRC_API_RE.search(rexpr).group(1), ln))
-                        for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
-                            if t in env:
-                                for ro in env[t]["origins"]:
-                                    if ro[0] == "param":
-                                        s_p2r.add(ro[1])
-                                    elif ro[0] == "src":
-                                        s_s2r.append((ro[1], ro[2]))
+                                            s_p2r.add(ro[1])
+                                        elif ro[0] == "src":
+                                            s_s2r.append((ro[1], ro[2]))
 
-                    # Assignment `lhs = rhs`
-                    if "=" in st and not st.startswith(("if", "while", "for")):
+                    # 5. Assignment `lhs = rhs`
+                    if "=" in st and not st.startswith(("if", "while", "for", "switch")):
                         parts_eq = st.rstrip(";").split("=", 1)
                         if len(parts_eq) == 2 and not parts_eq[0].endswith(("!", "<", ">", "=")) and not parts_eq[1].startswith("="):
                             lhs_s, rhs_s = parts_eq[0].strip(), parts_eq[1].strip()
-                            lhs_toks = lhs_s.replace("*", " ").split()
+                            op_plus_eq = lhs_s.endswith("+")
+                            if op_plus_eq:
+                                lhs_s = lhs_s[:-1].strip()
+                            lhs_clean = re.sub(r"<[^<>]*>", " ", lhs_s).replace("[]", " ")
+                            lhs_toks = lhs_clean.replace("*", " ").split()
                             vname = lhs_toks[-1] if lhs_toks else ""
-                            if len(lhs_toks) >= 2 and lhs_toks[0] not in {"val", "var", "const", "final"}:
+                            if len(lhs_toks) >= 2 and lhs_toks[-2] not in {"val", "var", "const", "final", "unsigned", "signed"}:
                                 local_types[vname] = lhs_toks[-2]
-                            m_new = re.search(r"\bnew\s+([A-Za-z_$][\w$]*)\s*\(", rhs_s)
+                            if "uint32_t" in lhs_s or "unsigned int" in lhs_s or "_DWORD" in lhs_s:
+                                local_types[vname] = "uint32_t"
+
+                            m_new = re.match(r"^new\s+([A-Za-z_$][\w$]*)", rhs_s)
                             if m_new:
                                 local_types[vname] = m_new.group(1)
+                                local_constructed.add(vname)
+                                m_new_arr = re.match(r"^new\s+([A-Za-z_$][\w$]*)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]$", rhs_s)
+                                if m_new_arr:
+                                    cnt_a = _py_parse_int(m_new_arr.group(2)) or 0
+                                    env[vname] = _new_vstate(fixed_buf_cap=cnt_a * _py_type_stride(m_new_arr.group(1)))
+                                    _pop_inline()
+                                    continue
 
-                            if _PY_CONST_RE.match(rhs_s):
-                                if vname in ever_tainted:
-                                    overwritten_const.add(vname)
-                                env[vname] = {"origins": set(), "guards": set(), "const": True, "fixed_buf": False, "alloc_by": set(), "partial_phi": False}
+                            # Address-of `pp = &cmd;`
+                            rhs_nocast = re.sub(r"^\(\s*[^()]+\s*\)\s*", "", rhs_s).strip()
+                            if rhs_nocast.startswith("&") and re.fullmatch(r"[A-Za-z_]\w*", rhs_nocast[1:].strip()):
+                                pts_to[vname] = rhs_nocast[1:].strip()
+                                env[vname] = _new_vstate()
+                                _pop_inline()
                                 continue
 
+                            if _PY_CONST_RE.match(rhs_s) and not op_plus_eq:
+                                if switch_var_stack and vname in env and env[vname]["origins"]:
+                                    # Phi-union across sibling `switch` arms preserves taint from earlier `case` arm
+                                    _pop_inline()
+                                    continue
+                                if vname in ever_tainted and not cur_atoms:
+                                    overwritten_const.add(vname)
+                                if not cur_atoms:
+                                    known_consts[vname] = _py_norm_lit(rhs_s)
+                                env[vname] = _new_vstate(const=True)
+                                _pop_inline()
+                                continue
+
+                            known_consts.pop(vname, None)
                             new_origs: set[Any] = set()
                             new_guards: set[str] = set()
                             alloc_by: set[Any] = set()
+                            alloc_wraps: tuple[int, int] | None = None
                             p_phi = False
+                            fn_targs: set[int] = set()
+                            via_ap: str | None = None
+                            v_lo, v_hi, v_has_up = -(1 << 62), (1 << 62), False
+                            taint_atoms: set[tuple[str, bool, str]] = set(cur_atoms) if bb_feasible else {("__DEAD__", True, "1")}
 
-                            # IDA JNI vtable call on RHS
-                            mv = _PY_JNI_VTABLE_RE.search(rhs_s)
-                            if mv:
-                                off_i = int(mv.group(3), 0)
-                                japi = _py_lookup_jni_offset(off_i, mv.group(1) in {"_DWORD", "int"}, mv.group(1) in {"_QWORD", "long"} or "LL" in rhs_s)
-                                vargs = [a.strip() for a in mv.group(4).split(",")]
-                                if japi and len(vargs) >= 2 and vargs[1] in env:
-                                    new_origs |= env[vargs[1]]["origins"]
-                                    new_guards |= env[vargs[1]]["guards"]
+                            # Ternary `cond ? a : b`
+                            if "?" in rhs_s and ":" in rhs_s:
+                                q_i = rhs_s.find("?")
+                                c_i = rhs_s.rfind(":")
+                                if 0 < q_i < c_i:
+                                    c_part, t_part, f_part = rhs_s[:q_i].strip(), rhs_s[q_i + 1 : c_i].strip(), rhs_s[c_i + 1 :].strip()
+                                    c_atom = _py_extract_cond_atom(c_part, known_consts)
+                                    if c_atom == ("__DEAD__", True, "1"):
+                                        rhs_s = f_part
+                                    elif c_atom is None and c_part.strip() in known_consts and known_consts[c_part.strip()] == "true":
+                                        rhs_s = t_part
 
-                            if _PY_SRC_API_RE.search(rhs_s) or "intent.data" in rhs_s:
-                                lbl = _PY_SRC_API_RE.search(rhs_s).group(1) if _PY_SRC_API_RE.search(rhs_s) else "intent.data"
-                                new_origs.add(("src", lbl, ln))
+                            # Function-pointer symbol assignment `fp = sub_sink;`
+                            if f["lang"] != "java" and rhs_nocast in c_by_name:
+                                fn_targs.add(c_by_name[rhs_nocast])
 
-                            # Pointer offset load `*(_QWORD *)(a1 + 24)`
-                            m_pload = re.search(r"\*\s*\(\s*(?:const\s+|unsigned\s+)*(?:_QWORD|_DWORD|__int64|long|int|char|void)(?:\s*\*)+(?:\s*)\)\s*\(\s*([A-Za-z_]\w*)\s*\+\s*(\d+)[uUlL]*\s*\)", rhs_s)
-                            if m_pload:
-                                b_n, b_o = m_pload.group(1), f"off_{m_pload.group(2)}"
+                            # Dereference load `x = *p;`
+                            if rhs_nocast.startswith("*") and re.fullmatch(r"[A-Za-z_]\w*", rhs_nocast[1:].strip()):
+                                pt_var = pts_to.get(rhs_nocast[1:].strip())
+                                if pt_var and pt_var in env:
+                                    st_pt = env[pt_var]
+                                    env[vname] = dict(st_pt, origins=set(st_pt["origins"]), guards=set(st_pt["guards"]), atoms=set(st_pt["atoms"]))
+                                    _pop_inline()
+                                    continue
+
+                            # Key-sensitive container read `m.get("payload")` / `b.getString("payload")` / local `intent.getStringExtra("k")`
+                            m_kget = re.match(
+                                r'^([A-Za-z_$][\w$]*)\.(get|getOrDefault|getString|optString|getStringExtra|getIntExtra|getLongExtra)\s*\(\s*"([^"]+)"',
+                                rhs_s,
+                            )
+                            handled_slot_read = False
+                            if m_kget:
+                                r_var, m_api, k_str = m_kget.group(1), m_kget.group(2), m_kget.group(3)
+                                if not m_api.endswith("Extra") or r_var in local_constructed:
+                                    handled_slot_read = True
+                                    slot_f = f"key:{k_str}"
+                                    via_ap = slot_f
+                                    new_origs |= local_offsets.get((r_var, slot_f), set())
+                                    if r_var in env:
+                                        for bo in env[r_var]["origins"]:
+                                            if bo[0] == "param":
+                                                new_origs.add(("offset", bo[1], slot_f))
+
+                            # Array index read `arr[0]`
+                            m_aget = re.match(r'^([A-Za-z_$][\w$]*)\s*\[\s*(\d+|"[^"]+")\s*\]$', rhs_s)
+                            if m_aget and not handled_slot_read:
+                                r_var, idx_s = m_aget.group(1), _py_norm_lit(m_aget.group(2))
+                                handled_slot_read = True
+                                slot_f = f"idx:{idx_s}"
+                                via_ap = slot_f
+                                new_origs |= local_offsets.get((r_var, slot_f), set())
+                                if r_var in env:
+                                    for bo in env[r_var]["origins"]:
+                                        if bo[0] == "param":
+                                            new_origs.add(("offset", bo[1], slot_f))
+
+                            # Nested or single IDA pointer offset load `*(_QWORD *)(...)`
+                            off_load = _py_parse_ida_nested_offset(rhs_s) if not handled_slot_read else None
+                            if off_load is not None:
+                                handled_slot_read = True
+                                b_n, b_o = off_load
+                                if b_n in var_access_path:
+                                    r_v, p_ap = var_access_path[b_n]
+                                    if p_ap.count(".") < 2:
+                                        b_n, b_o = r_v, f"{p_ap}.{b_o}"
+                                var_access_path[vname] = (b_n, b_o)
+                                via_ap = b_o
                                 new_origs |= local_offsets.get((b_n, b_o), set())
+                                fn_targs |= local_offset_fns.get((b_n, b_o), set())
                                 if b_n in env:
                                     for bo in env[b_n]["origins"]:
                                         if bo[0] == "param":
                                             new_origs.add(("offset", bo[1], b_o))
 
-                            # Class field load `this.f`
-                            for fm_l in re.finditer(r"(?:this\.)?([A-Za-z_$][\w$]*)", rhs_s):
-                                fn_cand = fm_l.group(1)
-                                if (f["class_name"], fn_cand) in tainted_fields:
-                                    sl, swl = tainted_fields[(f["class_name"], fn_cand)]
-                                    new_origs.add(("src", sl, swl))
+                            if not handled_slot_read:
+                                mv = _PY_JNI_VTABLE_RE.search(rhs_s)
+                                if mv:
+                                    off_i = int(mv.group(3), 0)
+                                    japi = _py_lookup_jni_offset(
+                                        off_i,
+                                        mv.group(1) in {"_DWORD", "int"},
+                                        mv.group(1) in {"_QWORD", "long"} or "LL" in rhs_s,
+                                    )
+                                    vargs = [a.strip() for a in mv.group(4).split(",")]
+                                    if japi and len(vargs) >= 2 and vargs[1] in env:
+                                        new_origs |= env[vargs[1]]["origins"]
+                                        new_guards |= env[vargs[1]]["guards"]
 
-                            if re.search(r"\b(?:malloc|calloc|alloca)\s*\(", rhs_s):
-                                for t in re.findall(r"\b([A-Za-z_]\w*)\b", rhs_s):
-                                    if t in env:
-                                        alloc_by |= env[t]["origins"]
-                            else:
-                                for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rhs_s):
-                                    if t in env and not env[t]["const"]:
+                                if _PY_SRC_API_RE.search(rhs_s) or "intent.data" in rhs_s:
+                                    lbl = _PY_SRC_API_RE.search(rhs_s).group(1) if _PY_SRC_API_RE.search(rhs_s) else "intent.data"
+                                    if bb_feasible:
+                                        new_origs.add(("src", lbl, ln))
+
+                                for fm_l in re.finditer(r"(?:this\.)?([A-Za-z_$][\w$]*)", rhs_s):
+                                    fn_cand = fm_l.group(1)
+                                    if (f["class_name"], fn_cand) in tainted_fields:
+                                        sl, swl = tainted_fields[(f["class_name"], fn_cand)]
+                                        new_origs.add(("src", sl, swl))
+
+                                m_alloc = re.search(r"\b(malloc|calloc|alloca|kmalloc)\s*\((.+)\)", rhs_s)
+                                if m_alloc:
+                                    acall, ainner = m_alloc.group(1), m_alloc.group(2).strip()
+                                    for t in re.findall(r"\b([A-Za-z_]\w*)\b", ainner):
+                                        if t in env:
+                                            alloc_by |= env[t]["origins"]
+                                    if acall != "calloc":
+                                        afm = _py_parse_alloc_formula(ainner, local_types)
+                                        if afm is not None:
+                                            _, sc, ao, wr = afm
+                                            if wr:
+                                                alloc_wraps = (sc, ao)
+                                        elif ainner in env and env[ainner].get("alloc_wraps"):
+                                            alloc_wraps = env[ainner]["alloc_wraps"]
+                                else:
+                                    afm_var = _py_parse_alloc_formula(rhs_s, local_types, force_32=(local_types.get(vname) == "uint32_t"))
+                                    if afm_var is not None:
+                                        _, sc, ao, wr = afm_var
+                                        if wr:
+                                            alloc_wraps = (sc, ao)
+                                    tainted_refs = [t for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rhs_s) if t in env and not env[t]["const"] and env[t]["origins"]]
+                                    for idx_tr, t in enumerate(tainted_refs):
                                         new_origs |= env[t]["origins"]
                                         new_guards |= env[t]["guards"]
                                         p_phi |= env[t]["partial_phi"]
+                                        fn_targs |= env[t]["fn_targets"]
+                                        if env[t]["has_upper"]:
+                                            v_has_up = True
+                                            v_hi = env[t]["hi"]
+                                            v_lo = env[t]["lo"]
+                                        if env[t].get("via_ap") and via_ap is None:
+                                            via_ap = env[t]["via_ap"]
+                                        if idx_tr == 0:
+                                            taint_atoms = set(env[t]["atoms"]) | (cur_atoms if not env[t]["atoms"] else set())
+                                        else:
+                                            taint_atoms &= env[t]["atoms"]
 
-                            # Interprocedural return summary on RHS call
-                            for cm_r in call_tok_re.finditer(rhs_s):
-                                is_c = bool(cm_r.group(1))
-                                cname_r = "<init>" if is_c else (cm_r.group(3) or "")
-                                recv_r = cm_r.group(1) if is_c else (local_types.get(cm_r.group(2) or "", cm_r.group(2) or ""))
-                                lp_i = rhs_s.find("(", cm_r.start())
-                                rp_i = rhs_s.rfind(")")
-                                cargs = [a.strip() for a in rhs_s[lp_i + 1 : rp_i].split(",")] if (lp_i != -1 and rp_i > lp_i) else []
-                                for cf_r, is_j in resolve_callees_py(fid, recv_r, cname_r, is_c):
-                                    sh = 2 if is_j else 0
-                                    for p_i in summaries[cf_r]["param_to_ret"]:
-                                        if p_i >= sh and (p_i - sh) < len(cargs):
-                                            ca = cargs[p_i - sh]
-                                            if ca in env:
-                                                new_origs |= env[ca]["origins"]
-                                    for sl, swl in summaries[cf_r]["source_to_ret"]:
-                                        new_origs.add(("src", sl, swl))
-                                    for p_i, fcls, ffld, fln in summaries[cf_r]["param_to_field"]:
-                                        if p_i >= sh and (p_i - sh) < len(cargs):
-                                            for ca_t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", cargs[p_i - sh]):
-                                                if ca_t in env:
-                                                    for ro in env[ca_t]["origins"]:
-                                                        if ro[0] == "src":
-                                                            tainted_fields[(fcls, ffld)] = (f"{ro[1]} -> {fcls}.{ffld}", fln)
+                                # Interprocedural return & 0-CFA concrete return types on RHS call
+                                for cm_r in call_tok_re.finditer(rhs_s):
+                                    is_c = bool(cm_r.group(1))
+                                    cname_r = "<init>" if is_c else (cm_r.group(3) or "")
+                                    recv_r = cm_r.group(1) if is_c else (local_types.get(cm_r.group(2) or "", cm_r.group(2) or ""))
+                                    lp_i = rhs_s.find("(", cm_r.start())
+                                    rp_i = rhs_s.rfind(")")
+                                    cargs = _py_split_top_args(rhs_s[lp_i + 1 : rp_i]) if (lp_i != -1 and rp_i > lp_i) else []
+                                    for cf_r, is_j in resolve_callees_py(fid, recv_r, cname_r, is_c):
+                                        sh = 2 if is_j else 0
+                                        if summaries[cf_r]["ret_concrete_types"]:
+                                            local_types[vname] = next(iter(summaries[cf_r]["ret_concrete_types"]))
+                                        for p_i in summaries[cf_r]["param_to_ret"]:
+                                            if p_i >= sh and (p_i - sh) < len(cargs):
+                                                ca = cargs[p_i - sh]
+                                                if ca in env:
+                                                    new_origs |= env[ca]["origins"]
+                                                    taint_atoms |= env[ca]["atoms"]
+                                        for sl, swl in summaries[cf_r]["source_to_ret"]:
+                                            new_origs.add(("src", sl, swl))
+                                        for p_i, fcls, ffld, fln in summaries[cf_r]["param_to_field"]:
+                                            if p_i >= sh and (p_i - sh) < len(cargs):
+                                                for ca_t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", cargs[p_i - sh]):
+                                                    if ca_t in env:
+                                                        for ro in env[ca_t]["origins"]:
+                                                            if ro[0] == "src":
+                                                                tainted_fields[(fcls, ffld)] = (f"{ro[1]} -> {fcls}.{ffld}", fln)
+
+                            if op_plus_eq and vname in env and not env[vname]["const"]:
+                                new_origs |= env[vname]["origins"]
 
                             if re.search(r"\b(?:getCanonicalPath|realpath)\b", rhs_s):
                                 new_guards.add("path")
                             if re.search(r"\b(?:escapeshellarg|quote)\b", rhs_s):
                                 new_guards.add("escape")
+                            if not bb_feasible:
+                                new_origs.clear()
                             if new_origs:
                                 ever_tainted.add(vname)
-                            env[vname] = {"origins": new_origs, "guards": new_guards, "const": False, "fixed_buf": False, "alloc_by": alloc_by, "partial_phi": p_phi}
+                            env[vname] = _new_vstate(
+                                new_origs,
+                                new_guards,
+                                alloc_by=alloc_by,
+                                alloc_wraps=alloc_wraps,
+                                partial_phi=p_phi,
+                                atoms=taint_atoms if new_origs else set(),
+                                lo=v_lo,
+                                hi=v_hi,
+                                has_upper=v_has_up,
+                                fn_targets=fn_targs,
+                                via_ap=via_ap,
+                            )
 
-                    # Mutator `sb.append(x)`
-                    m_app = re.search(r"\b([A-Za-z_$][\w$]*)\.(?:append|putExtra|setData)\s*\((.+)\)", st)
-                    if m_app and m_app.group(1) in env:
+                    # 6. Key-sensitive container mutator `m.put("k", val)` / `b.putString("k", val)` / `intent.putExtra("k", val)`
+                    m_kput = re.search(r'\b([A-Za-z_$][\w$]*)\.(put|putString|putCharSequence|putInt|putLong|putExtra)\s*\(\s*"([^"]+)"\s*,\s*(.+)\)\s*;?$', st)
+                    if m_kput:
+                        rv_n, papi, k_str, v_expr = m_kput.group(1), m_kput.group(2), m_kput.group(3), m_kput.group(4).strip()
+                        slot_f = f"key:{k_str}"
+                        if _PY_CONST_RE.match(v_expr):
+                            local_offsets.pop((rv_n, slot_f), None)
+                        elif bb_feasible:
+                            vo: set[Any] = set()
+                            if _PY_SRC_API_RE.search(v_expr):
+                                vo.add(("src", _PY_SRC_API_RE.search(v_expr).group(1), ln))
+                            for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", v_expr):
+                                if t in env and not env[t]["const"]:
+                                    vo |= env[t]["origins"]
+                            if vo:
+                                local_offsets.setdefault((rv_n, slot_f), set()).update(vo)
+                                if rv_n in env:
+                                    for bo in env[rv_n]["origins"]:
+                                        if bo[0] == "param":
+                                            for ro in vo:
+                                                if ro[0] == "param":
+                                                    s_p2off.append((ro[1], bo[1], slot_f, ln))
+                                if papi == "putExtra" and rv_n in env:
+                                    env[rv_n]["origins"] |= vo
+                                    ever_tainted.add(rv_n)
+                        _pop_inline()
+                        continue
+
+                    # Mutator `sb.append(x)` / `intent.setData(x)`
+                    m_app = re.search(r"\b([A-Za-z_$][\w$]*)\.(?:append|setData)\s*\((.+)\)", st)
+                    if m_app and m_app.group(1) in env and bb_feasible:
                         rv_n = m_app.group(1)
                         for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", m_app.group(2)):
-                            if t in env and t != rv_n:
+                            if t in env and t != rv_n and not env[t]["const"]:
                                 env[rv_n]["origins"] |= env[t]["origins"]
                                 if env[rv_n]["origins"]:
                                     ever_tainted.add(rv_n)
 
-                    # Check direct & multi-hop calls on this line
+                    # 7. Indirect C/IDA function-pointer / struct-offset call `(*fp)(arg)` or `(*(void (**)(...))(ops + 16))(arg)`
+                    indirect_targets_line: list[tuple[int, list[str]]] = []
+                    if f["lang"] != "java" and st.startswith("(") and ")(" in st:
+                        # Find split between `(<callee_expr>)` and `(<args>)`
+                        d_p = 0
+                        split_idx = -1
+                        for idx_ch, ch in enumerate(st):
+                            if ch == "(":
+                                d_p += 1
+                            elif ch == ")":
+                                d_p -= 1
+                                if d_p == 0:
+                                    split_idx = idx_ch
+                                    break
+                        if split_idx != -1:
+                            callee_e = st[1:split_idx].strip()
+                            rest_args = st[split_idx + 1 :].rstrip(";").strip()
+                            if rest_args.startswith("(") and rest_args.endswith(")"):
+                                i_args = _py_split_top_args(rest_args[1:-1])
+                                off_ic = _py_parse_ida_nested_offset(callee_e)
+                                if off_ic is not None:
+                                    for tfid in local_offset_fns.get(off_ic, set()):
+                                        indirect_targets_line.append((tfid, i_args))
+                                else:
+                                    ic_clean = callee_e.lstrip("*").strip().strip("()")
+                                    if ic_clean in env:
+                                        for tfid in env[ic_clean]["fn_targets"]:
+                                            indirect_targets_line.append((tfid, i_args))
+
+                    # 8. Check direct, 0-CFA, function-pointer, & multi-hop calls on this line
+                    call_sites_on_line: list[tuple[bool, str, str, list[str], list[tuple[int, bool]]]] = []
+                    for tfid_ic, i_args in indirect_targets_line:
+                        call_sites_on_line.append((False, "", "<indirect>", i_args, [(tfid_ic, False)]))
+
                     for cm_c in call_tok_re.finditer(st):
                         is_c = bool(cm_c.group(1))
                         cname_c = cm_c.group(1) if is_c else (cm_c.group(3) or "")
+                        if cname_c in {"if", "for", "while", "switch", "return", "sizeof", "LODWORD"}:
+                            continue
                         lp_i = st.find("(", cm_c.start())
                         rp_i = st.rfind(")")
-                        cargs = [a.strip() for a in st[lp_i + 1 : rp_i].split(",") if a.strip()] if (lp_i != -1 and rp_i > lp_i) else []
+                        cargs = _py_split_top_args(st[lp_i + 1 : rp_i]) if (lp_i != -1 and rp_i > lp_i) else []
+                        raw_recv = cm_c.group(2) or ""
+                        recv_c = cm_c.group(1) if is_c else local_types.get(raw_recv, raw_recv)
+                        resolved = resolve_callees_py(fid, recv_c, "<init>" if is_c else cname_c, is_c)
+                        if f["lang"] != "java" and not resolved:
+                            if not raw_recv and cname_c in env and env[cname_c]["fn_targets"]:
+                                resolved = [(tf, False) for tf in env[cname_c]["fn_targets"]]
+                            elif raw_recv and (raw_recv, cname_c) in local_offset_fns:
+                                resolved = [(tf, False) for tf in local_offset_fns[(raw_recv, cname_c)]]
+                        call_sites_on_line.append((is_c, recv_c, cname_c, cargs, resolved))
 
+                    for is_c, _recv_c, cname_c, cargs, resolved_targets in call_sites_on_line:
                         if cname_c in sink_map:
                             any_sink = True
                             skind, ssig = sink_map[cname_c]
-                            t_idx = 2 if skind == "mem_copy_length" else (1 if cname_c in {"strcpy", "sqlite3_exec", "loadDataWithBaseURL"} else (2 if cname_c == "sprintf" else 0))
+                            t_idx = (
+                                2
+                                if skind == "mem_copy_length"
+                                else (1 if cname_c in {"strcpy", "sqlite3_exec", "loadDataWithBaseURL"} else (2 if cname_c == "sprintf" else 0))
+                            )
                             if t_idx < len(cargs):
                                 targ_expr = cargs[t_idx]
-                                if skind == "mem_copy_length" and cargs[0] in env and env[cargs[0]]["alloc_by"]:
-                                    continue
                                 t_origs: set[Any] = set()
                                 t_guards: set[str] = set()
                                 p_phi = False
-                                for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", targ_expr):
-                                    if t in env and not env[t]["const"]:
-                                        t_origs |= env[t]["origins"]
-                                        t_guards |= env[t]["guards"]
-                                        p_phi |= env[t]["partial_phi"]
-                                req_g = {"mem_copy_length": "upper", "mem_copy_unbounded_src": "upper", "path_file_io": "path", "web_view_load": "host", "command_exec": "escape", "dlopen_load": "path", "sql_raw": "escape"}.get(skind, "auth")
+                                t_atoms: set[tuple[str, bool, str]] = set()
+                                has_any_t_var = False
+                                t_has_up = False
+                                t_hi = 1 << 62
+                                t_lo = -(1 << 62)
+                                via_ap_sink: str | None = None
+
+                                # Inline key/index read inside sink argument (`exec(m.get("payload"))`, `exec(arr[0])`)
+                                m_in_k = re.match(r'^([A-Za-z_$][\w$]*)\.(get|getOrDefault|getString|optString|getStringExtra)\s*\(\s*"([^"]+)"\s*\)$', targ_expr)
+                                m_in_a = re.match(r'^([A-Za-z_$][\w$]*)\s*\[\s*(\d+|"[^"]+")\s*\]$', targ_expr)
+                                off_in_p = _py_parse_ida_nested_offset(targ_expr)
+                                if m_in_k and (not m_in_k.group(2).endswith("Extra") or m_in_k.group(1) in local_constructed):
+                                    via_ap_sink = f"key:{m_in_k.group(3)}"
+                                    t_origs |= local_offsets.get((m_in_k.group(1), via_ap_sink), set())
+                                    if m_in_k.group(1) in env:
+                                        for bo in env[m_in_k.group(1)]["origins"]:
+                                            if bo[0] == "param":
+                                                t_origs.add(("offset", bo[1], via_ap_sink))
+                                elif m_in_a:
+                                    via_ap_sink = f"idx:{_py_norm_lit(m_in_a.group(2))}"
+                                    t_origs |= local_offsets.get((m_in_a.group(1), via_ap_sink), set())
+                                elif off_in_p is not None:
+                                    b_in, o_in = off_in_p
+                                    if b_in in var_access_path:
+                                        r_v, p_ap = var_access_path[b_in]
+                                        if p_ap.count(".") < 2:
+                                            b_in, o_in = r_v, f"{p_ap}.{o_in}"
+                                    via_ap_sink = o_in
+                                    t_origs |= local_offsets.get((b_in, o_in), set())
+                                    if b_in in env:
+                                        for bo in env[b_in]["origins"]:
+                                            if bo[0] == "param":
+                                                t_origs.add(("offset", bo[1], o_in))
+                                else:
+                                    for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", targ_expr):
+                                        if t in env and not env[t]["const"] and env[t]["origins"]:
+                                            t_origs |= env[t]["origins"]
+                                            t_guards |= env[t]["guards"]
+                                            p_phi |= env[t]["partial_phi"]
+                                            if env[t]["has_upper"]:
+                                                t_has_up = True
+                                                t_hi = env[t]["hi"]
+                                                t_lo = env[t]["lo"]
+                                            if env[t].get("via_ap") and via_ap_sink is None:
+                                                via_ap_sink = env[t]["via_ap"]
+                                            if not has_any_t_var:
+                                                t_atoms = set(env[t]["atoms"])
+                                                has_any_t_var = True
+                                            else:
+                                                t_atoms &= env[t]["atoms"]
+
+                                if t_origs and (not bb_feasible or not _py_atoms_compatible(t_atoms, cur_atoms)):
+                                    saw_infeasible_sink = True
+                                    continue
+
+                                override_vkind: str | None = None
+                                override_gnote: str | None = None
+                                dst_cap_for_sum: int | None = None
+                                alloc_ovf_for_sum: tuple[int, int] | None = None
+
+                                if skind == "mem_copy_length" and cargs:
+                                    dst_b = cargs[0].strip()
+                                    if dst_b in env:
+                                        bf = env[dst_b]
+                                        dst_cap_for_sum = bf.get("fixed_buf_cap")
+                                        if not bf["fixed_buf"] and bf["alloc_by"] and (bf["alloc_by"] & t_origs):
+                                            aw = bf.get("alloc_wraps")
+                                            probe_st = {"has_upper": t_has_up, "lo": t_lo, "hi": t_hi, "guards": t_guards}
+                                            if aw and _py_can_alloc_wrap_32(probe_st, aw[0], aw[1]):
+                                                override_vkind = "ir_ssa_integer_overflow_alloc"
+                                                override_gnote = f"alloc_size_integer_overflow_wraparound_scale_{aw[0]}_add_{aw[1]}"
+                                                alloc_ovf_for_sum = aw
+                                            else:
+                                                continue
+                                        if dst_cap_for_sum is not None and t_has_up and t_hi > dst_cap_for_sum:
+                                            override_gnote = f"upper_bound_{t_hi}_exceeds_fixed_buffer_{dst_cap_for_sum}"
+
+                                req_g = {
+                                    "mem_copy_length": "upper",
+                                    "mem_copy_unbounded_src": "upper",
+                                    "path_file_io": "path",
+                                    "web_view_load": "host",
+                                    "intent_redirect": "host",
+                                    "command_exec": "escape",
+                                    "dlopen_load": "path",
+                                    "sql_raw": "escape",
+                                }.get(skind, "auth")
                                 if t_origs:
                                     any_tainted_sink = True
-                                if t_origs and req_g not in t_guards:
+                                if t_origs and (override_vkind or override_gnote or req_g not in t_guards):
                                     for o in t_origs:
                                         if o[0] == "param":
-                                            s_p2sinks.append({"param_idx": o[1], "sink_kind": skind, "sink_sig": ssig, "hops": 0, "sink_fid": fid, "sink_line": ln, "crosses_jni": False, "partial_phi": p_phi, "steps": [{"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": f"sink `{cname_c}`"}]})
+                                            s_p2sinks.append(
+                                                {
+                                                    "param_idx": o[1],
+                                                    "sink_kind": skind,
+                                                    "sink_sig": ssig,
+                                                    "hops": 0,
+                                                    "sink_fid": fid,
+                                                    "sink_line": ln,
+                                                    "crosses_jni": False,
+                                                    "partial_phi": p_phi,
+                                                    "dst_fixed_cap": dst_cap_for_sum,
+                                                    "alloc_ovf": alloc_ovf_for_sum,
+                                                    "steps": [{"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": f"sink `{cname_c}`"}],
+                                                }
+                                            )
                                         elif o[0] == "offset":
-                                            s_f2sinks.append({"base_param": o[1], "field": o[2], "sink_kind": skind, "sink_sig": ssig, "hops": 0, "sink_fid": fid, "sink_line": ln, "steps": [{"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": f"sink `{cname_c}`"}]})
+                                            s_f2sinks.append(
+                                                {
+                                                    "base_param": o[1],
+                                                    "field": o[2],
+                                                    "sink_kind": skind,
+                                                    "sink_sig": ssig,
+                                                    "hops": 0,
+                                                    "sink_fid": fid,
+                                                    "sink_line": ln,
+                                                    "steps": [{"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": f"sink `{cname_c}`"}],
+                                                }
+                                            )
                                         elif o[0] == "src" and sweep == 1:
-                                            via_f = o[1].split(" -> ")[1] if " -> " in o[1] else None
+                                            via_f = (o[1].split(" -> ")[1] if " -> " in o[1] else None) or via_ap_sink
                                             is_jni_e = f["lang"] != "java" and (f["is_jni_export"] or fid in jni_reg_c)
-                                            gnote = "partial_phi_branch_guard_bypass" if p_phi else ("signedness_only_lower_bound_without_upper_cap" if "lower" in t_guards else "unguarded_ssa_taint_path")
-                                            if via_f or p_phi or "lower" in t_guards or is_jni_e or skind.startswith("mem_copy"):
-                                                vkind = "ir_ssa_jni_native_taint_to_sink" if is_jni_e else ("ir_ssa_ida_unbounded_memcpy" if skind.startswith("mem_copy") else ("ir_ssa_field_lifecycle_taint_to_sink" if via_f else "ir_ssa_multihop_taint_to_sink"))
-                                                findings.append({
-                                                    "violation_kind": vkind, "sink_kind": skind, "sink_signal": ssig,
-                                                    "entry_symbol": f["symbol"], "entry_class": f["class_name"], "entry_method": f["method_name"],
-                                                    "entry_rel_path": f["rel_path"], "entry_start_line": f["start_line"], "entry_end_line": f["end_line"], "entry_language": f["lang"],
-                                                    "sink_symbol": f["symbol"], "sink_class": f["class_name"], "sink_method": f["method_name"],
-                                                    "sink_rel_path": f["rel_path"], "sink_start_line": f["start_line"], "sink_end_line": f["end_line"], "sink_line": ln, "sink_language": f["lang"],
-                                                    "hop_count": 0, "crosses_jni": is_jni_e, "via_field_or_offset": via_f, "guard_note": gnote,
-                                                    "witness_chain": [{"symbol": f["symbol"], "rel_path": f["rel_path"], "line": o[2], "role": "entry_source", "detail": o[1]}, {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": cname_c}],
-                                                })
+                                            gnote = override_gnote or (
+                                                "partial_phi_branch_guard_bypass"
+                                                if p_phi
+                                                else ("signedness_only_lower_bound_without_upper_cap" if "lower" in t_guards else "unguarded_ssa_taint_path")
+                                            )
+                                            if via_f or override_vkind or override_gnote or p_phi or "lower" in t_guards or is_jni_e or skind.startswith("mem_copy"):
+                                                vkind = override_vkind or (
+                                                    "ir_ssa_jni_native_taint_to_sink"
+                                                    if is_jni_e
+                                                    else (
+                                                        "ir_ssa_ida_unbounded_memcpy"
+                                                        if skind.startswith("mem_copy")
+                                                        else ("ir_ssa_field_lifecycle_taint_to_sink" if via_f else "ir_ssa_multihop_taint_to_sink")
+                                                    )
+                                                )
+                                                findings.append(
+                                                    {
+                                                        "violation_kind": vkind,
+                                                        "sink_kind": skind,
+                                                        "sink_signal": ssig,
+                                                        "entry_symbol": f["symbol"],
+                                                        "entry_class": f["class_name"],
+                                                        "entry_method": f["method_name"],
+                                                        "entry_rel_path": f["rel_path"],
+                                                        "entry_start_line": f["start_line"],
+                                                        "entry_end_line": f["end_line"],
+                                                        "entry_language": f["lang"],
+                                                        "sink_symbol": f["symbol"],
+                                                        "sink_class": f["class_name"],
+                                                        "sink_method": f["method_name"],
+                                                        "sink_rel_path": f["rel_path"],
+                                                        "sink_start_line": f["start_line"],
+                                                        "sink_end_line": f["end_line"],
+                                                        "sink_line": ln,
+                                                        "sink_language": f["lang"],
+                                                        "hop_count": 0,
+                                                        "crosses_jni": is_jni_e,
+                                                        "via_field_or_offset": via_f,
+                                                        "guard_note": gnote,
+                                                        "witness_chain": [
+                                                            {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": o[2], "role": "entry_source", "detail": o[1]},
+                                                            {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": cname_c},
+                                                        ],
+                                                    }
+                                                )
 
-                        recv_c = cm_c.group(1) if is_c else local_types.get(cm_c.group(2) or "", cm_c.group(2) or "")
-                        for cf_c, is_j in resolve_callees_py(fid, recv_c, "<init>" if is_c else cname_c, is_c):
+                        for cf_c, is_j in resolved_targets:
                             sh = 2 if is_j else 0
+                            # Compose SVF output-pointer summaries (`extract_pkt(pkt, &cmd_ptr)`)
+                            if f["lang"] != "java" and bb_feasible:
+                                for idx_ca, ca_raw in enumerate(cargs):
+                                    ca_t = ca_raw.strip()
+                                    if ca_t.startswith("&") and re.fullmatch(r"[A-Za-z_]\w*", ca_t[1:].strip()):
+                                        out_var = ca_t[1:].strip()
+                                        callee_p = idx_ca + sh
+                                        out_o: set[Any] = set()
+                                        for dst_p, slbl, sln in summaries[cf_c]["out_param_from_source"]:
+                                            if dst_p == callee_p:
+                                                out_o.add(("src", slbl, sln))
+                                        for src_p, dst_p in summaries[cf_c]["out_param_from_param"]:
+                                            if dst_p == callee_p and src_p >= sh and (src_p - sh) < len(cargs):
+                                                for st_tok in re.findall(r"\b([A-Za-z_]\w*)\b", cargs[src_p - sh]):
+                                                    if st_tok in env and not env[st_tok]["const"]:
+                                                        out_o |= env[st_tok]["origins"]
+                                        if out_o:
+                                            ever_tainted.add(out_var)
+                                            known_consts.pop(out_var, None)
+                                            env[out_var] = _new_vstate(out_o, atoms=cur_atoms)
+
                             for src_p, base_p, boff, _oln in summaries[cf_c]["param_to_offset"]:
-                                if src_p >= sh and base_p >= sh and (src_p - sh) < len(cargs) and (base_p - sh) < len(cargs):
+                                if src_p >= sh and base_p >= sh and (src_p - sh) < len(cargs) and (base_p - sh) < len(cargs) and bb_feasible:
                                     b_toks = re.findall(r"\b([A-Za-z_]\w*)\b", cargs[base_p - sh])
                                     b_arg = b_toks[-1] if b_toks else cargs[base_p - sh]
                                     for t in re.findall(r"\b([A-Za-z_]\w*)\b", cargs[src_p - sh]):
-                                        if t in env:
+                                        if t in env and not env[t]["const"]:
                                             local_offsets.setdefault((b_arg, boff), set()).update(env[t]["origins"])
+
                             for fs in summaries[cf_c]["field_to_sinks"]:
                                 bp = fs["base_param"]
-                                if bp >= sh and (bp - sh) < len(cargs):
+                                if bp >= sh and (bp - sh) < len(cargs) and bb_feasible:
                                     b_arg_raw = cargs[bp - sh]
                                     b_toks = re.findall(r"\b([A-Za-z_]\w*)\b", b_arg_raw)
                                     b_arg = b_toks[-1] if b_toks else b_arg_raw
+                                    step_fs = {
+                                        "symbol": funcs[cf_c]["symbol"],
+                                        "rel_path": f["rel_path"],
+                                        "line": ln,
+                                        "role": "struct_offset_hop",
+                                        "detail": f"passes `{fs['field']}` into `{funcs[cf_c]['symbol']}`",
+                                    }
                                     for o in local_offsets.get((b_arg, fs["field"]), set()):
                                         if o[0] == "param":
-                                            step_fs = {"symbol": funcs[cf_c]["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "struct_offset_hop", "detail": f"passes `{fs['field']}` into `{funcs[cf_c]['symbol']}`"}
-                                            s_p2sinks.append({"param_idx": o[1], "sink_kind": fs["sink_kind"], "sink_sig": fs["sink_sig"], "hops": fs["hops"] + 1, "sink_fid": fs["sink_fid"], "sink_line": fs["sink_line"], "crosses_jni": is_j, "partial_phi": False, "steps": [step_fs, *fs["steps"]]})
+                                            s_p2sinks.append(
+                                                {
+                                                    "param_idx": o[1],
+                                                    "sink_kind": fs["sink_kind"],
+                                                    "sink_sig": fs["sink_sig"],
+                                                    "hops": fs["hops"] + 1,
+                                                    "sink_fid": fs["sink_fid"],
+                                                    "sink_line": fs["sink_line"],
+                                                    "crosses_jni": is_j,
+                                                    "partial_phi": False,
+                                                    "dst_fixed_cap": None,
+                                                    "alloc_ovf": None,
+                                                    "steps": [step_fs, *fs["steps"]],
+                                                }
+                                            )
                                         elif o[0] == "src" and sweep == 1:
-                                            if True:
-                                                sfn = funcs[fs["sink_fid"]]
-                                                findings.append({
-                                                    "violation_kind": "ir_ssa_jni_native_taint_to_sink" if is_j else ("ir_ssa_ida_unbounded_memcpy" if fs["sink_kind"].startswith("mem_copy") else "ir_ssa_field_lifecycle_taint_to_sink"),
-                                                    "sink_kind": fs["sink_kind"], "sink_signal": fs["sink_sig"],
-                                                    "entry_symbol": f["symbol"], "entry_class": f["class_name"], "entry_method": f["method_name"],
-                                                    "entry_rel_path": f["rel_path"], "entry_start_line": f["start_line"], "entry_end_line": f["end_line"], "entry_language": f["lang"],
-                                                    "sink_symbol": sfn["symbol"], "sink_class": sfn["class_name"], "sink_method": sfn["method_name"],
-                                                    "sink_rel_path": sfn["rel_path"], "sink_start_line": sfn["start_line"], "sink_end_line": sfn["end_line"], "sink_line": fs["sink_line"], "sink_language": sfn["lang"],
-                                                    "hop_count": fs["hops"] + 1, "crosses_jni": is_j, "via_field_or_offset": fs["field"], "guard_note": "unguarded_struct_offset_flow",
-                                                    "witness_chain": [{"symbol": f["symbol"], "rel_path": f["rel_path"], "line": o[2], "role": "entry_source", "detail": o[1]}, *fs["steps"]],
-                                                })
+                                            sfn = funcs[fs["sink_fid"]]
+                                            findings.append(
+                                                {
+                                                    "violation_kind": "ir_ssa_jni_native_taint_to_sink"
+                                                    if is_j
+                                                    else ("ir_ssa_ida_unbounded_memcpy" if fs["sink_kind"].startswith("mem_copy") else "ir_ssa_field_lifecycle_taint_to_sink"),
+                                                    "sink_kind": fs["sink_kind"],
+                                                    "sink_signal": fs["sink_sig"],
+                                                    "entry_symbol": f["symbol"],
+                                                    "entry_class": f["class_name"],
+                                                    "entry_method": f["method_name"],
+                                                    "entry_rel_path": f["rel_path"],
+                                                    "entry_start_line": f["start_line"],
+                                                    "entry_end_line": f["end_line"],
+                                                    "entry_language": f["lang"],
+                                                    "sink_symbol": sfn["symbol"],
+                                                    "sink_class": sfn["class_name"],
+                                                    "sink_method": sfn["method_name"],
+                                                    "sink_rel_path": sfn["rel_path"],
+                                                    "sink_start_line": sfn["start_line"],
+                                                    "sink_end_line": sfn["end_line"],
+                                                    "sink_line": fs["sink_line"],
+                                                    "sink_language": sfn["lang"],
+                                                    "hop_count": fs["hops"] + 1,
+                                                    "crosses_jni": is_j,
+                                                    "via_field_or_offset": fs["field"],
+                                                    "guard_note": "unguarded_struct_offset_flow",
+                                                    "witness_chain": [
+                                                        {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": o[2], "role": "entry_source", "detail": o[1]},
+                                                        step_fs,
+                                                        *fs["steps"],
+                                                    ],
+                                                }
+                                            )
+                                    # Also propagate container/struct carrier parameter upward
+                                    if b_arg in env:
+                                        for bo in env[b_arg]["origins"]:
+                                            if bo[0] == "param":
+                                                s_f2sinks.append(
+                                                    {
+                                                        "base_param": bo[1],
+                                                        "field": fs["field"],
+                                                        "sink_kind": fs["sink_kind"],
+                                                        "sink_sig": fs["sink_sig"],
+                                                        "hops": fs["hops"] + 1,
+                                                        "sink_fid": fs["sink_fid"],
+                                                        "sink_line": fs["sink_line"],
+                                                        "steps": [step_fs, *fs["steps"]],
+                                                    }
+                                                )
+
                             for ps in summaries[cf_c]["param_to_sinks"]:
                                 if ps["param_idx"] < sh or ps["hops"] + 1 >= max_hops or (ps["param_idx"] - sh) >= len(cargs):
                                     continue
@@ -788,58 +1832,201 @@ def _python_analyze_ir_ssa(
                                 a_origs: set[Any] = set()
                                 a_guards: set[str] = set()
                                 p_phi = ps["partial_phi"]
-                                for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", arg_e):
-                                    if t in env and not env[t]["const"]:
-                                        a_origs |= env[t]["origins"]
-                                        a_guards |= env[t]["guards"]
-                                        p_phi |= env[t]["partial_phi"]
-                                    if (f["class_name"], t) in tainted_fields:
-                                        sl_tf, swl_tf = tainted_fields[(f["class_name"], t)]
-                                        a_origs.add(("src", sl_tf, swl_tf))
-                                req_g = {"mem_copy_length": "upper", "mem_copy_unbounded_src": "upper", "path_file_io": "path", "web_view_load": "host", "command_exec": "escape", "dlopen_load": "path", "sql_raw": "escape"}.get(ps["sink_kind"], "auth")
-                                if req_g in a_guards:
+                                a_atoms: set[tuple[str, bool, str]] = set()
+                                has_a_var = False
+                                a_has_up = False
+                                a_hi = 1 << 62
+                                a_lo = -(1 << 62)
+
+                                m_ak = re.match(r'^([A-Za-z_$][\w$]*)\.(get|getOrDefault|getString|optString|getStringExtra)\s*\(\s*"([^"]+)"\s*\)$', arg_e)
+                                m_aa = re.match(r'^([A-Za-z_$][\w$]*)\s*\[\s*(\d+|"[^"]+")\s*\]$', arg_e)
+                                off_ap = _py_parse_ida_nested_offset(arg_e)
+                                if m_ak and (not m_ak.group(2).endswith("Extra") or m_ak.group(1) in local_constructed):
+                                    a_origs |= local_offsets.get((m_ak.group(1), f"key:{m_ak.group(3)}"), set())
+                                elif m_aa:
+                                    a_origs |= local_offsets.get((m_aa.group(1), f"idx:{_py_norm_lit(m_aa.group(2))}"), set())
+                                elif off_ap is not None:
+                                    b_in, o_in = off_ap
+                                    if b_in in var_access_path:
+                                        r_v, p_ap = var_access_path[b_in]
+                                        if p_ap.count(".") < 2:
+                                            b_in, o_in = r_v, f"{p_ap}.{o_in}"
+                                    a_origs |= local_offsets.get((b_in, o_in), set())
+                                    if b_in in env:
+                                        for bo in env[b_in]["origins"]:
+                                            if bo[0] == "param":
+                                                a_origs.add(("offset", bo[1], o_in))
+                                else:
+                                    for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", arg_e):
+                                        if t in env and not env[t]["const"] and env[t]["origins"]:
+                                            a_origs |= env[t]["origins"]
+                                            a_guards |= env[t]["guards"]
+                                            p_phi |= env[t]["partial_phi"]
+                                            if env[t]["has_upper"]:
+                                                a_has_up = True
+                                                a_hi = env[t]["hi"]
+                                                a_lo = env[t]["lo"]
+                                            if not has_a_var:
+                                                a_atoms = set(env[t]["atoms"])
+                                                has_a_var = True
+                                            else:
+                                                a_atoms &= env[t]["atoms"]
+                                        if (f["class_name"], t) in tainted_fields:
+                                            sl_tf, swl_tf = tainted_fields[(f["class_name"], t)]
+                                            a_origs.add(("src", sl_tf, swl_tf))
+
+                                if a_origs and (not bb_feasible or not _py_atoms_compatible(a_atoms, cur_atoms)):
+                                    any_sink = True
+                                    saw_infeasible_sink = True
                                     continue
-                                step = {"symbol": funcs[cf_c]["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "jni_bridge_call" if is_j else "call_hop", "detail": f"calls `{funcs[cf_c]['symbol']}`"}
+
+                                ov_vkind_h: str | None = None
+                                ov_gnote_h: str | None = None
+                                dcap = ps.get("dst_fixed_cap")
+                                aovf = ps.get("alloc_ovf")
+                                if aovf:
+                                    if _py_can_alloc_wrap_32({"has_upper": a_has_up, "lo": a_lo, "hi": a_hi, "guards": a_guards}, aovf[0], aovf[1]):
+                                        ov_vkind_h = "ir_ssa_integer_overflow_alloc"
+                                        ov_gnote_h = f"alloc_size_integer_overflow_wraparound_scale_{aovf[0]}_add_{aovf[1]}"
+                                    else:
+                                        continue
+                                if dcap is not None and a_has_up and a_hi > dcap:
+                                    ov_gnote_h = f"upper_bound_{a_hi}_exceeds_fixed_buffer_{dcap}"
+
+                                req_g = {
+                                    "mem_copy_length": "upper",
+                                    "mem_copy_unbounded_src": "upper",
+                                    "path_file_io": "path",
+                                    "web_view_load": "host",
+                                    "intent_redirect": "host",
+                                    "command_exec": "escape",
+                                    "dlopen_load": "path",
+                                    "sql_raw": "escape",
+                                }.get(ps["sink_kind"], "auth")
+                                if a_origs:
+                                    any_sink = True
+                                    any_tainted_sink = True
+                                if not ov_vkind_h and not ov_gnote_h and req_g in a_guards:
+                                    continue
+                                step = {
+                                    "symbol": funcs[cf_c]["symbol"],
+                                    "rel_path": f["rel_path"],
+                                    "line": ln,
+                                    "role": "jni_bridge_call" if is_j else "call_hop",
+                                    "detail": f"calls `{funcs[cf_c]['symbol']}`",
+                                }
                                 for o in a_origs:
                                     if o[0] == "param":
-                                        s_p2sinks.append({"param_idx": o[1], "sink_kind": ps["sink_kind"], "sink_sig": ps["sink_sig"], "hops": ps["hops"] + 1, "sink_fid": ps["sink_fid"], "sink_line": ps["sink_line"], "crosses_jni": is_j or ps["crosses_jni"], "partial_phi": p_phi, "steps": [step, *ps["steps"]]})
+                                        s_p2sinks.append(
+                                            {
+                                                "param_idx": o[1],
+                                                "sink_kind": ps["sink_kind"],
+                                                "sink_sig": ps["sink_sig"],
+                                                "hops": ps["hops"] + 1,
+                                                "sink_fid": ps["sink_fid"],
+                                                "sink_line": ps["sink_line"],
+                                                "crosses_jni": is_j or ps["crosses_jni"],
+                                                "partial_phi": p_phi,
+                                                "dst_fixed_cap": dcap,
+                                                "alloc_ovf": aovf,
+                                                "steps": [step, *ps["steps"]],
+                                            }
+                                        )
                                     elif o[0] == "offset":
-                                        s_f2sinks.append({"base_param": o[1], "field": o[2], "sink_kind": ps["sink_kind"], "sink_sig": ps["sink_sig"], "hops": ps["hops"] + 1, "sink_fid": ps["sink_fid"], "sink_line": ps["sink_line"], "steps": [step, *ps["steps"]]})
+                                        s_f2sinks.append(
+                                            {
+                                                "base_param": o[1],
+                                                "field": o[2],
+                                                "sink_kind": ps["sink_kind"],
+                                                "sink_sig": ps["sink_sig"],
+                                                "hops": ps["hops"] + 1,
+                                                "sink_fid": ps["sink_fid"],
+                                                "sink_line": ps["sink_line"],
+                                                "steps": [step, *ps["steps"]],
+                                            }
+                                        )
                                     elif o[0] == "src" and sweep == 1:
                                         sfn = funcs[ps["sink_fid"]]
                                         cj = is_j or ps["crosses_jni"]
                                         via_f = o[1].split(" -> ")[1] if " -> " in o[1] else None
-                                        vkind = "ir_ssa_jni_native_taint_to_sink" if cj else ("ir_ssa_ida_unbounded_memcpy" if ps["sink_kind"].startswith("mem_copy") else ("ir_ssa_field_lifecycle_taint_to_sink" if via_f else "ir_ssa_multihop_taint_to_sink"))
-                                        findings.append({
-                                            "violation_kind": vkind, "sink_kind": ps["sink_kind"], "sink_signal": ps["sink_sig"],
-                                            "entry_symbol": f["symbol"], "entry_class": f["class_name"], "entry_method": f["method_name"],
-                                            "entry_rel_path": f["rel_path"], "entry_start_line": f["start_line"], "entry_end_line": f["end_line"], "entry_language": f["lang"],
-                                            "sink_symbol": sfn["symbol"], "sink_class": sfn["class_name"], "sink_method": sfn["method_name"],
-                                            "sink_rel_path": sfn["rel_path"], "sink_start_line": sfn["start_line"], "sink_end_line": sfn["end_line"], "sink_line": ps["sink_line"], "sink_language": sfn["lang"],
-                                            "hop_count": ps["hops"] + 1, "crosses_jni": cj, "via_field_or_offset": via_f,
-                                            "guard_note": "partial_phi_branch_guard_bypass" if p_phi else "unguarded_ssa_taint_path",
-                                            "witness_chain": [{"symbol": f["symbol"], "rel_path": f["rel_path"], "line": o[2], "role": "entry_source", "detail": o[1]}, step, *ps["steps"]],
-                                        })
+                                        vkind = ov_vkind_h or (
+                                            "ir_ssa_jni_native_taint_to_sink"
+                                            if cj
+                                            else (
+                                                "ir_ssa_ida_unbounded_memcpy"
+                                                if ps["sink_kind"].startswith("mem_copy")
+                                                else ("ir_ssa_field_lifecycle_taint_to_sink" if via_f else "ir_ssa_multihop_taint_to_sink")
+                                            )
+                                        )
+                                        findings.append(
+                                            {
+                                                "violation_kind": vkind,
+                                                "sink_kind": ps["sink_kind"],
+                                                "sink_signal": ps["sink_sig"],
+                                                "entry_symbol": f["symbol"],
+                                                "entry_class": f["class_name"],
+                                                "entry_method": f["method_name"],
+                                                "entry_rel_path": f["rel_path"],
+                                                "entry_start_line": f["start_line"],
+                                                "entry_end_line": f["end_line"],
+                                                "entry_language": f["lang"],
+                                                "sink_symbol": sfn["symbol"],
+                                                "sink_class": sfn["class_name"],
+                                                "sink_method": sfn["method_name"],
+                                                "sink_rel_path": sfn["rel_path"],
+                                                "sink_start_line": sfn["start_line"],
+                                                "sink_end_line": sfn["end_line"],
+                                                "sink_line": ps["sink_line"],
+                                                "sink_language": sfn["lang"],
+                                                "hop_count": ps["hops"] + 1,
+                                                "crosses_jni": cj,
+                                                "via_field_or_offset": via_f,
+                                                "guard_note": ov_gnote_h or ("partial_phi_branch_guard_bypass" if p_phi else "unguarded_ssa_taint_path"),
+                                                "witness_chain": [
+                                                    {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": o[2], "role": "entry_source", "detail": o[1]},
+                                                    step,
+                                                    *ps["steps"],
+                                                ],
+                                            }
+                                        )
+
+                    _pop_inline()
 
                 summaries[fid] = {
                     "param_to_ret": s_p2r,
                     "source_to_ret": s_s2r,
+                    "ret_concrete_types": s_ret_types,
                     "param_guards": s_pguards,
                     "param_to_field": s_p2f,
                     "param_to_offset": s_p2off,
+                    "out_param_from_param": s_out_p2p,
+                    "out_param_from_source": s_out_src,
                     "param_to_sinks": s_p2sinks,
                     "field_to_sinks": s_f2sinks,
                 }
-                if sweep == 1 and any_sink and not any_tainted_sink and overwritten_const:
-                    disproofs.append(
-                        {
-                            "rel_path": f["rel_path"],
-                            "symbol": f["symbol"],
-                            "method_name": f["method_name"],
-                            "start_line": f["start_line"],
-                            "overwritten_vars": sorted(overwritten_const),
-                        }
-                    )
+                if sweep == 1 and any_sink and not any_tainted_sink:
+                    if overwritten_const:
+                        disproofs.append(
+                            {
+                                "rel_path": f["rel_path"],
+                                "symbol": f["symbol"],
+                                "method_name": f["method_name"],
+                                "start_line": f["start_line"],
+                                "overwritten_vars": sorted(overwritten_const),
+                                "disproof_kind": "const_overwrite",
+                            }
+                        )
+                    elif saw_infeasible_sink:
+                        disproofs.append(
+                            {
+                                "rel_path": f["rel_path"],
+                                "symbol": f["symbol"],
+                                "method_name": f["method_name"],
+                                "start_line": f["start_line"],
+                                "overwritten_vars": ["<infeasible_branch_predicate>"],
+                                "disproof_kind": "infeasible_path",
+                            }
+                        )
 
     dedup_findings: list[dict[str, Any]] = []
     seen_k: set[tuple[str, str, str]] = set()
@@ -941,7 +2128,7 @@ def run_ir_ssa_multihop_analysis(
 
     Enriches `nodes` in-place (materializing any untagged multi-hop entry or IDA `sub_XXXX`
     sink nodes, tagging K3 `ir_ssa_*` explicit violations, and attaching SSA constant-overwrite
-    disproofs) and returns `(extra_edges, chain_bundles, meta)` in a dict.
+    and path-infeasibility disproofs) and returns `(extra_edges, chain_bundles, meta)` in a dict.
     """
     cand_rels = [
         r for r in rel_files if Path(r).suffix.lower() in {".java", ".kt", ".c", ".cc", ".cpp", ".cxx"}
@@ -972,14 +2159,18 @@ def run_ir_ssa_multihop_analysis(
         by_file_and_line[(n.file_path, n.start_line)] = n
         by_file_and_method.setdefault((n.file_path, n.method_name), n)
 
-    # 1. Apply SSA constant-overwrite disproofs (variable reused and overwritten with literal before sink)
+    # 1. Apply SSA disproofs (constant overwrite OR mutually-exclusive / dead-predicate infeasible path)
     for disp in res.get("ssa_const_disproofs") or ():
         rel = str(disp["rel_path"])
         sline = int(disp["start_line"])
         mname = str(disp["method_name"])
         target = by_file_and_line.get((rel, sline)) or by_file_and_method.get((rel, mname))
         if target is not None:
-            target.context["ir_ssa_const_overwritten"] = list(disp.get("overwritten_vars") or [])
+            dkind = str(disp.get("disproof_kind") or "const_overwrite")
+            if dkind == "infeasible_path":
+                target.context["ir_ssa_infeasible_path"] = True
+            else:
+                target.context["ir_ssa_const_overwritten"] = list(disp.get("overwritten_vars") or [])
 
     # 2. Materialize & enrich multi-hop findings, directed call-graph edges, and witness chain bundles
     extra_edges: list[tuple[str, str]] = []
@@ -1021,9 +2212,10 @@ def run_ir_ssa_multihop_analysis(
             signal=ssig,
         )
 
-        # Clear any constant-overwrite disproof if this node actually has an active unguarded SSA violation
-        entry_node.context.pop("ir_ssa_const_overwritten", None)
-        sink_node.context.pop("ir_ssa_const_overwritten", None)
+        # Clear any constant-overwrite or infeasible-path disproof if an active unguarded SSA violation fires
+        for nd in (entry_node, sink_node):
+            nd.context.pop("ir_ssa_const_overwritten", None)
+            nd.context.pop("ir_ssa_infeasible_path", None)
 
         e_viols = entry_node.context.setdefault("ir_ssa_explicit_violations", [])
         if vkind not in e_viols:

@@ -485,8 +485,6 @@ def rust_analyze_android_flows(
     max_file_bytes: int = 512_000,
 ) -> dict[str, Any] | None:
     """Parallel Rayon single-pass Android cross-component Intent/DeepLink, JSBridge & SharedPreferences scanner."""
-    if not rel_files:
-        return None
     lib = _load_lib()
     if lib is None or getattr(lib, "hnuhound_analyze_android_flows_json", None) is None:
         return None
