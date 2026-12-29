@@ -20,6 +20,7 @@ from hnuhound.smt_z3 import (
     verify_buffer_bounds_z3,
     verify_bv_alloc_overflow_z3,
     verify_path_feasibility_z3,
+    verify_signed_int_accum_overflow_z3,
 )
 
 
@@ -181,6 +182,56 @@ void copy_slice_safe(const char* src, int off, int len) {
             ]
             self.assertTrue(vulns)
             self.assertTrue(vulns[0]["properties"]["hnuhound_ledger"]["smt_z3"])
+
+
+
+    @unittest.skipUnless(is_z3_available(), "z3-solver not installed")
+    def test_z3_signed_int_accum_overflow_expat_cve_2022_23852_and_strlen_filter(self) -> None:
+        expat_pre = """
+void* xml_get_buffer(int len, int keep) {
+    int neededSize = len;
+    if (neededSize < 0) {
+        return NULL;
+    }
+    neededSize += keep;
+    return MALLOC(parser, neededSize);
+}
+"""
+        r_pre = verify_signed_int_accum_overflow_z3(expat_pre)
+        self.assertIsNotNone(r_pre)
+        assert r_pre is not None
+        self.assertEqual(r_pre["result"], "SAT")
+        self.assertEqual(r_pre["verdict"], "VIOLATED")
+
+        expat_post = """
+void* xml_get_buffer(int len, int keep) {
+    int neededSize = len;
+    if (neededSize < 0) {
+        return NULL;
+    }
+    if (keep > INT_MAX - neededSize) {
+        err = 1;
+        return NULL;
+    }
+    neededSize += keep;
+    return MALLOC(parser, neededSize);
+}
+"""
+        r_post = verify_signed_int_accum_overflow_z3(expat_post)
+        self.assertIsNotNone(r_post)
+        assert r_post is not None
+        self.assertEqual(r_post["result"], "UNSAT")
+        self.assertEqual(r_post["verdict"], "SATISFIED")
+
+        # 64-bit `size_t len = strlen(s); malloc(len + 1);` must NOT trigger 32-bit wrap FP
+        strlen_code = """
+char* dup_path(const char* s) {
+    size_t len = strlen(s);
+    if (len == 0) return NULL;
+    return (char*)malloc(len + 1);
+}
+"""
+        self.assertIsNone(verify_bv_alloc_overflow_z3(strlen_code))
 
 
 if __name__ == "__main__":

@@ -63,8 +63,8 @@ _C_MEMCPY_OFF_RE = re.compile(
     r"\b(?:memcpy|memmove|strncpy)\s*\(\s*([A-Za-z_]\w*)(?:\s*\+\s*([A-Za-z_]\w*|\d+))?\s*,\s*[^,]+?,\s*([^;)]+?)\s*\)"
 )
 _C_EARLY_EXIT_IF_RE = re.compile(
-    r"\bif\s*\(\s*([^)\n]{1,180})\s*\)\s*(?:\{\s*)?(?:return\b|goto\b|break\b|throw\b|exit\s*\(|abort\s*\()",
-    re.MULTILINE,
+    r"\bif\s*\(\s*([^)\n]{1,180})\s*\)\s*(?:\{[^{}]{0,220}?|\s*)(?:return\b|goto\b|break\b|throw\b|exit\s*\(|abort\s*\()",
+    re.MULTILINE | re.DOTALL,
 )
 _C_ASSERT_RE = re.compile(r"\b(?:assert|BUG_ON|WARN_ON|CHECK)\s*\(\s*([^)\n]{1,140})\s*\)")
 _C_POSITIVE_IF_RE = re.compile(
@@ -352,6 +352,16 @@ def verify_bv_alloc_overflow_z3(code: str, *, timeout_ms: int = 150) -> dict[str
         return None
 
     prefix = code[: m.start()]
+    # Skip 64-bit `size_t len = strlen(s); malloc(len + small_const)` (practically unreachable on 64-bit)
+    if "*" not in alloc_expr:
+        m_add = re.fullmatch(r"([A-Za-z_]\w*)\s*\+\s*(\d+)", alloc_expr.strip())
+        if m_add:
+            v_add, c_add = m_add.group(1), int(m_add.group(2))
+            if c_add <= 64 and re.search(
+                rf"\bsize_t\s+{re.escape(v_add)}\s*=\s*(?:strn?len|wcslen)\s*\(",
+                prefix,
+            ):
+                return None
     unsigned_vars = set(_C_UNSIGNED_DECL_RE.findall(code))
     signed_vars = set(_C_SIGNED_DECL_RE.findall(code)) - unsigned_vars
 
@@ -554,6 +564,93 @@ def verify_path_feasibility_z3(code: str, *, timeout_ms: int = 100) -> dict[str,
     return None
 
 
+
+# ---------------------------------------------------------------------------
+# Verifier 4: Signed 32-bit Integer Accumulation Overflow (`v += delta` after `if (v < 0)`)
+# ---------------------------------------------------------------------------
+
+_C_SIGNED_INT_ACCUM_RE = re.compile(
+    r"\b([A-Za-z_]\w*)\s*\+=\s*([A-Za-z_]\w*|\d+)\s*;"
+)
+
+
+def verify_signed_int_accum_overflow_z3(code: str, *, timeout_ms: int = 150) -> dict[str, Any] | None:
+    """Detect signed 32-bit `int` accumulation overflow (`v += delta` past INT_MAX, e.g. CVE-2022-23852).
+
+    Only activates on signed `int` size/length variables that were previously
+    non-negativity guarded (`if (v < 0) return ...;`) and flow into a memory/buffer
+    operation (`malloc`/`MALLOC`/`memcpy`/`memmove`).
+    """
+    if not is_z3_available() or _z3 is None:
+        return None
+    if not re.search(r"\b(?:malloc|MALLOC|realloc|REALLOC|memcpy|memmove)\s*\(", code):
+        return None
+
+    signed_ints = set(re.findall(r"\b(?:int|int32_t)\s+([A-Za-z_]\w*)\b", code))
+    if not signed_ints:
+        return None
+
+    for m in _C_SIGNED_INT_ACCUM_RE.finditer(code):
+        var_name = m.group(1)
+        delta_tok = m.group(2)
+        if var_name not in signed_ints:
+            continue
+        prefix = code[: m.start()]
+        # Must have a prior non-negativity guard `if (var_name < 0) ... return`
+        if not re.search(rf"\bif\s*\(\s*{re.escape(var_name)}\s*<\s*0\s*\)", prefix):
+            continue
+
+        vars_bv32: dict[str, Any] = {}
+        v32 = _z3.BitVec(var_name, 32)
+        vars_bv32[var_name] = v32
+
+        delta_lit = _parse_int_lit(delta_tok)
+        if delta_lit is not None:
+            if delta_lit <= 0:
+                continue
+            d32 = _z3.BitVecVal(delta_lit, 32)
+        else:
+            d32 = _z3.BitVec(delta_tok, 32)
+            vars_bv32[delta_tok] = d32
+
+        solver = _z3.Solver()
+        solver.set("timeout", timeout_ms)
+        # Domain: v in [0, INT_MAX], delta in [1, INT_MAX]
+        solver.add(v32 >= 0)
+        if delta_lit is None:
+            solver.add(d32 > 0)
+
+        # Add dominating guard constraints before `var += delta`
+        guards = _extract_dominating_guard_constraints(prefix, vars_bv32, bv_bits=32, unsigned_vars=set())
+        for g in guards:
+            solver.add(g)
+
+        # Signed 32-bit overflow check: SignExt(32, v) + SignExt(32, delta) > INT_MAX (0x7FFFFFFF)
+        sum64 = _z3.SignExt(32, v32) + _z3.SignExt(32, d32)
+        solver.add(sum64 > _z3.BitVecVal(0x7FFFFFFF, 64))
+
+        res = solver.check()
+        if res == _z3.sat:
+            model = solver.model()
+            witness = {k: int(model.eval(v, model_completion=True).as_signed_long()) for k, v in vars_bv32.items()}
+            return {
+                "check": "smt_signed_int_accum_overflow",
+                "result": "SAT",
+                "verdict": "VIOLATED",
+                "expr": f"{var_name} += {delta_tok}",
+                "witness": witness,
+                "guards_modeled": len(guards),
+            }
+        if res == _z3.unsat:
+            return {
+                "check": "smt_signed_int_accum_overflow",
+                "result": "UNSAT",
+                "verdict": "SATISFIED",
+                "expr": f"{var_name} += {delta_tok}",
+                "guards_modeled": len(guards),
+            }
+    return None
+
 # ---------------------------------------------------------------------------
 # Pipeline Entry Point
 # ---------------------------------------------------------------------------
@@ -606,6 +703,9 @@ def refine_nodes_with_z3(
             r_alloc = verify_bv_alloc_overflow_z3(code, timeout_ms=timeout_ms)
             if r_alloc is not None:
                 smt_results.append(r_alloc)
+            r_sacc = verify_signed_int_accum_overflow_z3(code, timeout_ms=timeout_ms)
+            if r_sacc is not None:
+                smt_results.append(r_sacc)
         r_path = verify_path_feasibility_z3(code, timeout_ms=timeout_ms)
         if r_path is not None:
             smt_results.append(r_path)
@@ -639,7 +739,7 @@ def refine_nodes_with_z3(
             lv["smt_proven"] = "SAT_COUNTEREXAMPLE"
             n.logic_verdict = lv
             _cur = float(n.priority_score)
-            n.priority_score = round(_cur + (100.0 - _cur) * 0.20, 2)
+            n.priority_score = round(max(_cur + (100.0 - _cur) * 0.20, 74.0 + _cur * 0.10), 2)
         elif has_unsat_proof and lv.get("status") != "VIOLATED":
             # Only upgrade UNPROVEN -> SATISFIED if no other explicit violations exist
             if not viols:

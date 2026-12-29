@@ -41,7 +41,7 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     (
         "code_eval",
         25.0,
-        re.compile(r"\b(?:eval|exec|compile)\s*\("),
+        re.compile(r"(?<!\.)\b(?:eval|exec|compile)\s*\("),
     ),
     (
         "template_ssti",
