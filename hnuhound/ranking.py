@@ -21,7 +21,12 @@ from .android_flows import (
 )
 from .api_surface import extract_api_surface
 from .ast_backend import get_available_ast_languages
-from .rust_bridge import get_rust_backend_info, rust_batch_metrics, rust_compress_slices
+from .rust_bridge import (
+    get_rust_backend_info,
+    rust_batch_causality,
+    rust_batch_metrics,
+    rust_compress_slices,
+)
 from .symbol_table import build_repo_symbol_table
 from .cegar_refiner import (
     extract_security_metadata,
@@ -67,6 +72,7 @@ from .geometry_tensor import (
     mine_repo_private_guards,
 )
 from .math_theory import (
+    CausalReport,
     SIGNAL_PROBS,
     analyze_intra_procedural_causality,
     analyze_rolecast_consistency,
@@ -571,10 +577,17 @@ def rank_and_enrich_nodes(
     rust_metrics_map = rust_batch_metrics(
         [{"node_id": n.node_id, "method_name": n.method_name, "code": n.snippet} for n in nodes]
     )
+    exposed_map = {n.node_id: _is_exposed_entry(n, plugin_mode=plugin_mode) for n in nodes}
+    rust_causal_map = rust_batch_causality(
+        [
+            {"node_id": n.node_id, "code": n.snippet, "has_external_entry": exposed_map[n.node_id]}
+            for n in nodes
+        ]
+    )
 
     for n in nodes:
         raw_code = n.snippet
-        exposed = _is_exposed_entry(n, plugin_mode=plugin_mode)
+        exposed = exposed_map[n.node_id]
         if exposed:
             entry_node_ids.add(n.node_id)
         if coupled_files_map.get(n.shard_id):
@@ -616,7 +629,18 @@ def rank_and_enrich_nodes(
             "cpg_patterns": cpg_pat,
         }
 
-        causal = analyze_intra_procedural_causality(raw_code, has_external_entry=exposed)
+        rc = rust_causal_map.get(n.node_id) if rust_causal_map is not None else None
+        if rc is not None:
+            causal = CausalReport(
+                source_vars=list(rc.get("source_vars") or []),
+                sink_vars=list(rc.get("sink_vars") or []),
+                causal_path_linked=bool(rc.get("causal_path_linked", False)),
+                mediator_blocked=bool(rc.get("mediator_blocked", False)),
+                constant_sink_only=bool(rc.get("constant_sink_only", False)),
+                ace=float(rc.get("ace", 0.0)),
+            )
+        else:
+            causal = analyze_intra_procedural_causality(raw_code, has_external_entry=exposed)
         n.causal_analysis = causal.to_dict()
 
         logic = evaluate_hoare_k3_logic(

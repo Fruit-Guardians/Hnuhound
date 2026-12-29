@@ -54,7 +54,10 @@ def _candidate_lib_paths() -> list[Path]:
 
 def _load_lib() -> Any | None:
     global _LIB_CACHE, _LIB_LOADED, _INFO_CACHE
-    if os.environ.get("HNUHOUND_DISABLE_RUST", "").strip().lower() in {"1", "true", "yes"}:
+    if (
+        os.environ.get("HNUHOUND_DISABLE_RUST", "").strip().lower() in {"1", "true", "yes"}
+        or os.environ.get("HNUHOUND_NO_RUST", "").strip().lower() in {"1", "true", "yes"}
+    ):
         return None
     if _LIB_LOADED:
         return _LIB_CACHE
@@ -92,6 +95,9 @@ def _load_lib() -> Any | None:
                 "hnuhound_analyze_android_flows_json",
                 "hnuhound_scan_smali_files_json",
                 "hnuhound_analyze_ir_ssa_json",
+                "hnuhound_effective_ranks_batch_json",
+                "hnuhound_cp_als_3d_json",
+                "hnuhound_batch_causality_json",
             ):
                 opt_fn = getattr(lib, opt_name, None)
                 if opt_fn is not None:
@@ -563,6 +569,90 @@ def rust_analyze_ir_ssa(
         return None
     return res
 
+
+
+def rust_effective_ranks_batch(
+    shards: list[dict[str, Any]],
+    *,
+    eps: float = 1e-9,
+) -> dict[str, tuple[float, list[float], list[list[float]]]] | None:
+    """Rayon-parallel Gram + Cyclic Jacobi SVD + Roy-Vetterli effective rank across shards."""
+    if not shards:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_effective_ranks_batch_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_effective_ranks_batch_json",
+        {"shards": shards, "eps": float(eps)},
+    )
+    if not isinstance(res, dict) or "ranks" not in res:
+        return None
+    out: dict[str, tuple[float, list[float], list[list[float]]]] = {}
+    for sid, item in (res.get("ranks") or {}).items():
+        if isinstance(item, dict):
+            out[sid] = (
+                float(item.get("effective_rank", 0.0)),
+                [float(x) for x in (item.get("sigmas") or [])],
+                [[float(v) for v in row] for row in (item.get("left_singular_vectors") or [])],
+            )
+    return out
+
+
+def rust_cp_als_3d(
+    entries: dict[tuple[int, int, int], float],
+    shape: tuple[int, int, int],
+    *,
+    rank: int = 2,
+    n_iter: int = 18,
+    reg: float = 1e-3,
+) -> tuple[list[list[float]], list[list[float]], list[list[float]], float] | None:
+    """Native Rust sparse 3rd-order CP-ALS tensor decomposition."""
+    if not entries:
+        return None
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_cp_als_3d_json", None) is None:
+        return None
+    payload_entries = [
+        {"i": int(i), "j": int(j), "k": int(k), "val": float(v)}
+        for (i, j, k), v in entries.items()
+    ]
+    res = _call_json_ffi(
+        "hnuhound_cp_als_3d_json",
+        {
+            "entries": payload_entries,
+            "shape": [int(shape[0]), int(shape[1]), int(shape[2])],
+            "rank": int(rank),
+            "n_iter": int(n_iter),
+            "reg": float(reg),
+        },
+    )
+    if not isinstance(res, dict) or "a" not in res or "b" not in res or "c" not in res:
+        return None
+    return (
+        res["a"],
+        res["b"],
+        res["c"],
+        float(res.get("rel_err", 0.0)),
+    )
+
+
+def rust_batch_causality(
+    nodes: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]] | None:
+    """Rayon-parallel field-sensitive 2-hop intraprocedural causal SCM attribution."""
+    if not nodes:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_batch_causality_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_batch_causality_json",
+        {"nodes": nodes},
+    )
+    if not isinstance(res, dict) or "reports" not in res:
+        return None
+    return res["reports"]
 
 def build_rust_core(*, release: bool = True) -> Path:
     """Compile `rust_core` with Cargo and install the shared library into `hnuhound/_native/`."""

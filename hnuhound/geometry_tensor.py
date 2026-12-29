@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .models import SurfaceNode
+from .rust_bridge import rust_cp_als_3d, rust_effective_ranks_batch
 
 # ===========================================================================
 # 1. IRIS-INSPIRED PRIVATE GUARD MINER (Li et al., ICLR 2025)
@@ -307,6 +308,10 @@ def cp_als_3d_decompose(
     Returns `(A, B, C, relative_reconstruction_error)`.
     """
     n0, n1, n2 = shape
+    if entries:
+        rust_res = rust_cp_als_3d(entries, shape, rank=rank, n_iter=n_iter, reg=reg)
+        if rust_res is not None:
+            return rust_res
     r = max(1, min(rank, n0, n1, n2, 4))
 
     # Deterministic smooth non-degenerate factor initialization
@@ -876,6 +881,8 @@ def compute_source_sink_restriction_ranks(
     raw_results: dict[str, tuple[int, int, int, float, float, float, list[dict[str, Any]]]] = {}
     pos_ranks: list[float] = []
 
+    # Prebuild all active shard matrices so Rust can solve Jacobi SVD across all shards in parallel
+    prepared_shards: list[tuple[str, list[str], list[str], list[list[float]], int]] = []
     for sid in all_shards:
         em = shard_edges.get(sid, {})
         if not em:
@@ -902,8 +909,19 @@ def compute_source_sink_restriction_ranks(
             if si is not None and tj is not None and w > 0.0:
                 mat[si][tj] = w
                 nnz += 1
+        prepared_shards.append((sid, top_sources, top_sinks, mat, nnz))
 
-        eff_rank, sigmas, u_vecs = compute_matrix_effective_rank(mat)
+    rust_ranks_map = (
+        rust_effective_ranks_batch([{"shard_id": sid, "matrix": mat} for sid, _, _, mat, _ in prepared_shards])
+        if prepared_shards
+        else None
+    )
+
+    for sid, top_sources, top_sinks, mat, nnz in prepared_shards:
+        if rust_ranks_map is not None and sid in rust_ranks_map:
+            eff_rank, sigmas, u_vecs = rust_ranks_map[sid]
+        else:
+            eff_rank, sigmas, u_vecs = compute_matrix_effective_rank(mat)
         min_dim = max(1, min(len(top_sources), len(top_sinks)))
         indep_ratio = eff_rank / float(min_dim) if eff_rank > 0.0 else 0.0
         frob_sq = sum(s * s for s in sigmas)
