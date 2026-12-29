@@ -1,0 +1,2480 @@
+"""Multi-hop interprocedural taint, guard, sanitizer & constant-disproof engine for Python & JS/TS.
+
+Brings Python and JavaScript/TypeScript frontends to interprocedural parity with
+Hnuhound's Java/Kotlin/C/C++ IR/SSA engine while keeping `dependencies = []`:
+
+1. Whole-repo buildless lowering of Python (`ast` + fault-tolerant pre-healer) and
+   JS/TS (ESM/CommonJS imports, classes, arrow functions, Express/Fastify/Next routes,
+   and Electron `ipcMain` handlers) into a unified statement-level Micro-IR.
+2. Tarjan Strongly Connected Component (SCC) bottom-up fixed-point summary solver:
+   - `validator_param_guards`: throwing/raising void validators (`ensure_safe_path(base, p)`)
+   - `bool_pred_param_guards`: boolean predicate helpers (`if not is_allowed_host(u): return`)
+   - `return_sanitized_guards`: sanitizer & numeric-narrowing return helpers (`clean_cmd(x)`)
+   - `param_to_return`: N-hop passthrough data-flow transformers (`normalize(x) -> x.strip()`)
+   - `param_sinks`: N-hop parameter-to-sink summaries with step-by-step witness chains
+3. Two-pass Shannon EIG external sanitizer/validator summary inference verified
+   through `comparator_kernel.py` (`verify_solver_result`).
+4. SSA constant-overwrite & closed-world constant-caller disproofs.
+"""
+
+from __future__ import annotations
+
+import ast
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..java_parser import find_matching_brace_c_style, offset_to_line
+from ..js_parser import is_js_bundle_file
+from ..python_parser import _heal_python_source
+from .comparator_kernel import verify_external_summary_spec
+from .domain import _tarjan_scc_py
+
+# ---------------------------------------------------------------------------
+# Guard Domains, Sink Kinds & Generic Name Filters
+# ---------------------------------------------------------------------------
+
+_ALL_INJECTION_GUARDS: frozenset[str] = frozenset({"escape", "path", "host"})
+
+_GENERIC_METHOD_NAMES: frozenset[str] = frozenset(
+    {
+        "get", "set", "run", "call", "apply", "init", "__init__", "main", "setup",
+        "open", "close", "read", "write", "load", "save", "parse", "format",
+        "process", "handle", "execute", "query", "update", "delete", "create",
+        "render", "send", "to_dict", "from_dict", "toString", "valueOf", "then",
+    }
+)
+
+# Known external third-party sanitizers/validators eligible for Pass-2 Auto-EIG summary verification
+_KNOWN_EXTERNAL_SANITIZER_SPECS: dict[str, dict[str, Any]] = {
+    "secure_filename": {"role": "sanitizer", "guards": ["path"], "clear_chars": ["path_sep"]},
+    "werkzeug.utils.secure_filename": {"role": "sanitizer", "guards": ["path"], "clear_chars": ["path_sep"]},
+    "bleach.clean": {"role": "sanitizer", "guards": ["escape"], "clear_chars": ["html_js"]},
+    "DOMPurify.sanitize": {"role": "sanitizer", "guards": ["escape"], "clear_chars": ["html_js"]},
+    "sanitizeFilename": {"role": "sanitizer", "guards": ["path"], "clear_chars": ["path_sep"]},
+    "sanitizeHtml": {"role": "sanitizer", "guards": ["escape"], "clear_chars": ["html_js"]},
+    "sqlstring.escape": {"role": "sanitizer", "guards": ["escape"], "clear_chars": ["sql_quote"]},
+    "mysql.escape": {"role": "sanitizer", "guards": ["escape"], "clear_chars": ["sql_quote"]},
+    "pgFormat": {"role": "sanitizer", "guards": ["escape"], "clear_chars": ["sql_quote"]},
+    "validator.escape": {"role": "sanitizer", "guards": ["escape"], "clear_chars": ["html_js"]},
+    "validator.isUUID": {"role": "validator", "guards": ["escape", "path"]},
+    "validator.isInt": {"role": "validator", "guards": ["escape", "path"]},
+    "validator.isAlphanumeric": {"role": "validator", "guards": ["escape", "path"]},
+}
+
+
+# ---------------------------------------------------------------------------
+# Unified Micro-IR Data Structures
+# ---------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class _IrCall:
+    raw_callee: str
+    bare_name: str
+    receiver: str  # e.g. "self", "this", module alias, or local var
+    arg_vars: list[set[str]]  # per argument position: set of local variable names referenced
+    arg_is_const: list[bool]  # per argument position: True iff pure constant literal
+    line: int
+
+
+@dataclass(slots=True)
+class _AssignStmt:
+    target: str
+    line: int
+    is_const: bool = False
+    source_taint: bool = False
+    is_dynamic_concat: bool = False
+    expr_vars: set[str] = field(default_factory=set)
+    calls: list[_IrCall] = field(default_factory=list)
+    sanitized_guards: set[str] = field(default_factory=set)
+    alias_origin_vars: set[str] = field(default_factory=set)  # e.g. `real = os.path.realpath(p)` -> {p}
+
+
+@dataclass(slots=True)
+class _GuardStmt:
+    line: int
+    guarded_vars: set[str] = field(default_factory=set)
+    guards: set[str] = field(default_factory=set)
+    # List of `(call, applies_on_truthy)` dominating predicate/validator calls
+    guard_calls: list[tuple[_IrCall, bool]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _CallStmt:
+    line: int
+    call: _IrCall
+
+
+@dataclass(slots=True)
+class _SinkStmt:
+    line: int
+    sink_kind: str  # must be in comparator_kernel VALID_SINK_KINDS
+    sink_signal: str
+    required_guard: str  # "escape" | "path" | "host"
+    arg_vars: set[str] = field(default_factory=set)
+    inline_calls: list[_IrCall] = field(default_factory=list)
+    inline_guards: set[str] = field(default_factory=set)
+    is_const_arg: bool = False
+    requires_concat_for_sql: bool = False
+    detail: str = ""
+
+
+@dataclass(slots=True)
+class _ReturnStmt:
+    line: int
+    ret_vars: set[str] = field(default_factory=set)
+    ret_calls: list[_IrCall] = field(default_factory=list)
+    ret_guards: set[str] = field(default_factory=set)
+    is_const: bool = False
+
+
+@dataclass(slots=True)
+class _RaiseStmt:
+    line: int
+
+
+_Stmt = _AssignStmt | _GuardStmt | _CallStmt | _SinkStmt | _ReturnStmt | _RaiseStmt
+
+
+@dataclass(slots=True)
+class _IrFunc:
+    func_id: str
+    language: str  # "python" | "js" | "ts"
+    rel_path: str
+    module_key: str
+    class_name: str
+    method_name: str
+    symbol: str
+    start_line: int
+    end_line: int
+    params: list[str]  # call-site aligned (excludes leading `self`/`cls` on Python methods)
+    is_method: bool = False
+    is_entry: bool = False
+    is_exported: bool = True
+    tainted_entry_params: set[int] = field(default_factory=set)
+    entry_guards: set[str] = field(default_factory=set)
+    imports_map: dict[str, tuple[str, str]] = field(default_factory=dict)  # local_alias -> (target_module_key, exported_symbol_or_*)
+    local_var_types: dict[str, str] = field(default_factory=dict)
+    stmts: list[_Stmt] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _ParamSinkFlow:
+    param_idx: int
+    sink_kind: str
+    sink_signal: str
+    required_guard: str
+    hop_count: int
+    sink_func_id: str
+    sink_line: int
+    witness_tail: list[dict[str, Any]]
+
+
+@dataclass(slots=True)
+class _FuncSummary:
+    validator_param_guards: dict[int, set[str]] = field(default_factory=dict)
+    bool_pred_param_guards: dict[int, set[str]] = field(default_factory=dict)
+    return_sanitized_guards: set[str] = field(default_factory=set)
+    param_to_return: set[int] = field(default_factory=set)
+    param_sinks: list[_ParamSinkFlow] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 1. Python AST -> Micro-IR Lowerer
+# ---------------------------------------------------------------------------
+
+_PY_WEB_DEC_NAMES: frozenset[str] = frozenset(
+    {"route", "get", "post", "put", "delete", "patch", "api_view", "websocket", "tool", "action"}
+)
+_PY_AUTH_DEC_RE = re.compile(
+    r"(?:login_required|permission_required|user_passes_test|requires_auth|admin_required|jwt_required)",
+    re.IGNORECASE,
+)
+_PY_TAINT_ATTR_CHAINS: frozenset[str] = frozenset(
+    {
+        "request.args", "request.form", "request.json", "request.data", "request.values",
+        "request.cookies", "request.headers", "request.files", "request.GET", "request.POST",
+        "request.query_params", "request.path_params", "req.query", "req.body", "req.params",
+        "sys.argv", "os.environ",
+    }
+)
+
+
+def _py_module_key_from_rel(rel_path: str) -> str:
+    p = rel_path.replace("\\", "/")
+    if p.endswith("/__init__.py"):
+        p = p[: -len("/__init__.py")]
+    elif p.endswith(".py"):
+        p = p[:-3]
+    return p.strip("/").replace("/", ".")
+
+
+def _resolve_py_relative_module(cur_rel: str, level: int, mod: str | None) -> str:
+    parts = cur_rel.replace("\\", "/").split("/")[:-1]
+    up = max(0, level - 1)
+    base = parts[: max(0, len(parts) - up)]
+    if mod:
+        base.extend(mod.split("."))
+    return ".".join(p for p in base if p)
+
+
+def _py_dotted_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        lhs = _py_dotted_name(node.value)
+        return f"{lhs}.{node.attr}" if lhs else node.attr
+    if isinstance(node, ast.Call):
+        return _py_dotted_name(node.func)
+    return ""
+
+
+def _py_is_const_node(node: ast.AST | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_py_is_const_node(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(_py_is_const_node(k) and _py_is_const_node(v) for k, v in zip(node.keys, node.values))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return _py_is_const_node(node.operand)
+    return False
+
+
+def _py_collect_names(node: ast.AST | None) -> set[str]:
+    if node is None:
+        return set()
+    out: set[str] = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+            out.add(sub.id)
+        elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+            out.add(f"self.{sub.attr}")
+    return out
+
+
+def _py_expr_has_taint_source(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute):
+            dn = _py_dotted_name(sub)
+            if any(dn == tc or dn.startswith(tc + ".") for tc in _PY_TAINT_ATTR_CHAINS):
+                return True
+        elif isinstance(sub, ast.Call):
+            fn = _py_dotted_name(sub.func)
+            if fn in {"input", "os.getenv", "os.environ.get", "flask.request.get_json", "request.get_json"}:
+                return True
+            if any(fn.startswith(tc + ".") for tc in _PY_TAINT_ATTR_CHAINS):
+                return True
+    return False
+
+
+def _py_expr_is_dynamic_concat(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.JoinedStr):
+            if any(isinstance(v, ast.FormattedValue) for v in sub.values):
+                return True
+        elif isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Add, ast.Mod)):
+            if not (_py_is_const_node(sub.left) and _py_is_const_node(sub.right)):
+                return True
+        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "format":
+            return True
+    return False
+
+
+def _py_inline_sanitizer_guards(node: ast.AST | None) -> tuple[set[str], set[str]]:
+    """Return `(sanitized_guard_domains, alias_origin_vars)` for built-in Python sanitizers/transforms."""
+    if node is None:
+        return set(), set()
+    guards: set[str] = set()
+    origins: set[str] = set()
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        fn = _py_dotted_name(sub.func)
+        bare = fn.rsplit(".", 1)[-1]
+        arg_names = set()
+        for a in sub.args:
+            arg_names |= _py_collect_names(a)
+        if fn in {"int", "float", "bool", "uuid.UUID", "UUID"}:
+            guards |= {"escape", "path", "host"}
+        elif fn in {"shlex.quote", "pipes.quote", "html.escape", "markupsafe.escape", "cgi.escape"}:
+            guards.add("escape")
+        elif fn in {"os.path.basename", "posixpath.basename", "ntpath.basename", "werkzeug.utils.secure_filename", "secure_filename"}:
+            guards.add("path")
+        elif fn in {"os.path.realpath", "os.path.abspath", "os.path.normpath", "urlparse", "urllib.parse.urlparse"} or bare in {"resolve", "realpath"}:
+            origins |= arg_names
+            if isinstance(sub.func, ast.Attribute):
+                origins |= _py_collect_names(sub.func.value)
+    return guards, origins
+
+
+def _py_extract_calls(node: ast.AST | None) -> list[_IrCall]:
+    if node is None:
+        return []
+    calls: list[_IrCall] = []
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        raw = _py_dotted_name(sub.func)
+        if not raw:
+            continue
+        if "." in raw:
+            recv, bare = raw.rsplit(".", 1)
+        else:
+            recv, bare = "", raw
+        arg_vars = [_py_collect_names(a) for a in sub.args]
+        for kw in sub.keywords:
+            if kw.value is not None:
+                arg_vars.append(_py_collect_names(kw.value))
+        arg_const = [_py_is_const_node(a) for a in sub.args] + [
+            _py_is_const_node(kw.value) for kw in sub.keywords if kw.value is not None
+        ]
+        calls.append(
+            _IrCall(
+                raw_callee=raw,
+                bare_name=bare,
+                receiver=recv,
+                arg_vars=arg_vars,
+                arg_is_const=arg_const,
+                line=getattr(sub, "lineno", 1),
+            )
+        )
+    return calls
+
+
+def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
+    fn = _py_dotted_name(call_node.func)
+    if not fn:
+        return None
+    bare = fn.rsplit(".", 1)[-1]
+    ln = getattr(call_node, "lineno", 1)
+    kw_map = {kw.arg: kw.value for kw in call_node.keywords if kw.arg}
+
+    # 1. OS Command Execution
+    if fn in {
+        "os.system", "os.popen", "os.execl", "os.execle", "os.execlp", "os.execv",
+        "os.execve", "os.execvp", "os.execvpe", "commands.getoutput", "commands.getstatusoutput",
+    }:
+        a0 = call_node.args[0] if call_node.args else None
+        ig, _ = _py_inline_sanitizer_guards(a0)
+        return _SinkStmt(
+            line=ln,
+            sink_kind="command_exec",
+            sink_signal="command_exec",
+            required_guard="escape",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            inline_guards=ig,
+            is_const_arg=_py_is_const_node(a0),
+            detail=f"{fn}(...)",
+        )
+
+    if fn.startswith("subprocess.") and bare in {
+        "Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput"
+    }:
+        a0 = call_node.args[0] if call_node.args else kw_map.get("args")
+        shell_node = kw_map.get("shell")
+        shell_true = isinstance(shell_node, ast.Constant) and shell_node.value is True
+        # Safe if `shell` is not True AND `a0` is a List/Tuple whose element 0 is a constant binary string!
+        if not shell_true and isinstance(a0, (ast.List, ast.Tuple)) and a0.elts and _py_is_const_node(a0.elts[0]):
+            return None
+        ig, _ = _py_inline_sanitizer_guards(a0)
+        return _SinkStmt(
+            line=ln,
+            sink_kind="command_exec",
+            sink_signal="command_exec",
+            required_guard="escape",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            inline_guards=ig,
+            is_const_arg=_py_is_const_node(a0),
+            detail=f"{fn}(..., shell={shell_true})",
+        )
+
+    # 2. Code Eval & SSTI
+    if fn in {"eval", "exec"} or bare in {"render_template_string", "from_string"} or fn in {"jinja2.Template"}:
+        # Must NOT be a method `.eval()` on ML model (only bare `eval`/`exec` or template APIs)
+        if bare in {"eval", "exec"} and isinstance(call_node.func, ast.Attribute):
+            return None
+        a0 = call_node.args[0] if call_node.args else None
+        ig, _ = _py_inline_sanitizer_guards(a0)
+        sig = "template_ssti" if ("template" in fn.lower() or bare == "from_string") else "code_eval"
+        return _SinkStmt(
+            line=ln,
+            sink_kind="command_exec",
+            sink_signal=sig,
+            required_guard="escape",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            inline_guards=ig,
+            is_const_arg=_py_is_const_node(a0),
+            detail=f"{fn}(...)",
+        )
+
+    # 3. Unsafe Deserialization
+    if fn in {
+        "pickle.loads", "pickle.load", "cPickle.loads", "cPickle.load",
+        "dill.loads", "dill.load", "cloudpickle.loads", "cloudpickle.load",
+        "marshal.loads", "marshal.load", "yaml.unsafe_load", "yaml.full_load",
+    }:
+        a0 = call_node.args[0] if call_node.args else None
+        return _SinkStmt(
+            line=ln,
+            sink_kind="deserialization",
+            sink_signal="deserialization_reflect",
+            required_guard="escape",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            is_const_arg=_py_is_const_node(a0),
+            detail=f"{fn}(...)",
+        )
+    if fn == "yaml.load":
+        loader_n = kw_map.get("Loader") or (call_node.args[1] if len(call_node.args) >= 2 else None)
+        if loader_n is not None and "SafeLoader" in _py_dotted_name(loader_n):
+            return None
+        a0 = call_node.args[0] if call_node.args else None
+        return _SinkStmt(
+            line=ln,
+            sink_kind="deserialization",
+            sink_signal="deserialization_reflect",
+            required_guard="escape",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            is_const_arg=_py_is_const_node(a0),
+            detail="yaml.load(..., unsafe Loader)",
+        )
+    if fn == "torch.load":
+        wo = kw_map.get("weights_only")
+        if isinstance(wo, ast.Constant) and wo.value is True:
+            return None
+        a0 = call_node.args[0] if call_node.args else None
+        return _SinkStmt(
+            line=ln,
+            sink_kind="deserialization",
+            sink_signal="deserialization_reflect",
+            required_guard="escape",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            is_const_arg=_py_is_const_node(a0),
+            detail="torch.load(..., weights_only!=True)",
+        )
+
+    # 4. SQL / ORM Raw Query
+    if bare in {"execute", "executemany", "raw", "RawSQL", "text"} and (
+        isinstance(call_node.func, ast.Attribute) or bare in {"RawSQL", "text"}
+    ):
+        a0 = call_node.args[0] if call_node.args else None
+        if a0 is None or _py_is_const_node(a0):
+            return None  # Parameterized query with constant SQL string is safe!
+        ig, _ = _py_inline_sanitizer_guards(a0)
+        is_inline_concat = _py_expr_is_dynamic_concat(a0)
+        return _SinkStmt(
+            line=ln,
+            sink_kind="sql_raw",
+            sink_signal="sql_query",
+            required_guard="escape",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            inline_guards=ig,
+            is_const_arg=False,
+            requires_concat_for_sql=not is_inline_concat and bare in {"execute", "executemany"},
+            detail=f"{fn}(dynamic_sql)",
+        )
+
+    # 5. File / Path / Archive Sink
+    if fn in {
+        "open", "os.remove", "os.unlink", "shutil.rmtree", "shutil.copy", "shutil.move",
+        "shutil.unpack_archive", "send_file", "flask.send_file", "FileResponse",
+    } or (isinstance(call_node.func, ast.Attribute) and bare in {"read_text", "read_bytes", "write_text", "write_bytes"}):
+        a0 = call_node.args[0] if call_node.args else (call_node.func.value if isinstance(call_node.func, ast.Attribute) else None)
+        if a0 is None:
+            return None
+        ig, _ = _py_inline_sanitizer_guards(a0)
+        return _SinkStmt(
+            line=ln,
+            sink_kind="path_file_io",
+            sink_signal="path_file_zip",
+            required_guard="path",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            inline_guards=ig,
+            is_const_arg=_py_is_const_node(a0),
+            detail=f"{fn}(...)",
+        )
+
+    # 6. SSRF / Network Request Sink
+    if fn in {
+        "requests.get", "requests.post", "requests.put", "requests.delete", "requests.request",
+        "urllib.request.urlopen", "urlopen", "httpx.get", "httpx.post", "httpx.request",
+    }:
+        a0 = call_node.args[1] if (fn.endswith(".request") and len(call_node.args) >= 2) else (call_node.args[0] if call_node.args else kw_map.get("url"))
+        if a0 is None:
+            return None
+        ig, _ = _py_inline_sanitizer_guards(a0)
+        return _SinkStmt(
+            line=ln,
+            sink_kind="web_view_load",
+            sink_signal="ssrf_xxe_network",
+            required_guard="host",
+            arg_vars=_py_collect_names(a0),
+            inline_calls=_py_extract_calls(a0),
+            inline_guards=ig,
+            is_const_arg=_py_is_const_node(a0),
+            detail=f"{fn}(...)",
+        )
+
+    return None
+
+
+def _py_body_Always_Exits(stmts: list[ast.stmt]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
+
+
+def _py_extract_cond_guards(
+    test: ast.AST,
+    *,
+    negated: bool,
+    alias_origins: dict[str, set[str]],
+) -> tuple[set[str], set[str], list[tuple[_IrCall, bool]]]:
+    """Analyze a Python condition `test` (or its negation on early-exit `if test: raise/return`).
+
+    Returns `(guarded_vars, guard_domains, predicate_calls)`.
+    """
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _py_extract_cond_guards(test.operand, negated=not negated, alias_origins=alias_origins)
+
+    guarded_vars: set[str] = set()
+    domains: set[str] = set()
+    pred_calls: list[tuple[_IrCall, bool]] = []
+
+    def _expand_origins(vs: set[str]) -> set[str]:
+        res = set(vs)
+        for v in list(vs):
+            res |= alias_origins.get(v, set())
+        return res
+
+    # Conjunction / Disjunction handling via De Morgan
+    if isinstance(test, ast.BoolOp):
+        # Truth holds for all sub-clauses when `(And and not negated)` or `(Or and negated)`
+        if (isinstance(test.op, ast.And) and not negated) or (isinstance(test.op, ast.Or) and negated):
+            for val in test.values:
+                gv, dm, pc = _py_extract_cond_guards(val, negated=negated, alias_origins=alias_origins)
+                guarded_vars |= gv
+                domains |= dm
+                pred_calls.extend(pc)
+            return guarded_vars, domains, pred_calls
+
+    if not negated:
+        # Positive condition that holds on the fallthrough/enclosed path:
+        if isinstance(test, ast.Call):
+            fn = _py_dotted_name(test.func)
+            bare = fn.rsplit(".", 1)[-1]
+            # `isinstance(x, (int, float, bool, UUID))`
+            if fn == "isinstance" and len(test.args) >= 2:
+                type_src = ast.unparse(test.args[1]) if hasattr(ast, "unparse") else ""
+                if any(t in type_src for t in ("int", "float", "bool", "UUID")):
+                    guarded_vars |= _expand_origins(_py_collect_names(test.args[0]))
+                    domains |= {"escape", "path", "host"}
+                    return guarded_vars, domains, pred_calls
+            # `real.startswith(base)` / `p.is_relative_to(base)`
+            if bare in {"startswith", "is_relative_to"} and isinstance(test.func, ast.Attribute):
+                guarded_vars |= _expand_origins(_py_collect_names(test.func.value))
+                domains.add("path")
+                return guarded_vars, domains, pred_calls
+            # `SAFE_RE.fullmatch(x)` / `re.fullmatch(pat, x)`
+            if bare in {"fullmatch", "match"}:
+                target_arg = test.args[-1] if test.args else None
+                guarded_vars |= _expand_origins(_py_collect_names(target_arg))
+                domains |= {"escape", "path"}
+                return guarded_vars, domains, pred_calls
+            # Interprocedural boolean predicate helper `is_safe_path(p)`
+            calls = _py_extract_calls(test)
+            if calls:
+                pred_calls.append((calls[0], True))
+
+        elif isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+            op = test.ops[0]
+            lhs, rhs = test.left, test.comparators[0]
+            # `x in ALLOWLIST` or `urlparse(u).hostname in ALLOWED_HOSTS`
+            if isinstance(op, (ast.In, ast.Eq)):
+                lhs_dn = _py_dotted_name(lhs)
+                if any(h in lhs_dn for h in ("hostname", "netloc", "scheme", "origin")):
+                    guarded_vars |= _expand_origins(_py_collect_names(lhs))
+                    domains.add("host")
+                elif "commonpath" in lhs_dn:
+                    guarded_vars |= _expand_origins(_py_collect_names(lhs))
+                    domains.add("path")
+                elif isinstance(op, ast.In):
+                    guarded_vars |= _expand_origins(_py_collect_names(lhs))
+                    domains |= {"escape", "path", "host"}
+
+    return guarded_vars, domains, pred_calls
+
+
+def _lower_python_file(
+    file_path: Path,
+    rel_path: str,
+    class_bases: dict[str, list[str]],
+) -> list[_IrFunc]:
+    try:
+        raw_text = file_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    if "def " not in raw_text:
+        return []
+
+    tree, _ = _heal_python_source(raw_text)
+    if tree is None:
+        return []
+
+    mod_key = _py_module_key_from_rel(rel_path)
+    mod_stem = Path(rel_path).stem
+
+    # 1. Collect module-level imports
+    imports_map: dict[str, tuple[str, str]] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                asname = alias.asname or alias.name
+                imports_map[asname] = (alias.name, "*")
+        elif isinstance(stmt, ast.ImportFrom):
+            target_mod = _resolve_py_relative_module(rel_path, stmt.level, stmt.module) if stmt.level > 0 else (stmt.module or "")
+            for alias in stmt.names:
+                if alias.name == "*":
+                    continue
+                asname = alias.asname or alias.name
+                imports_map[asname] = (target_mod, alias.name)
+
+    funcs: list[_IrFunc] = []
+
+    def _lower_fn(fn_node: ast.FunctionDef | ast.AsyncFunctionDef, cls_name: str) -> None:
+        start_ln = fn_node.lineno
+        if fn_node.decorator_list:
+            start_ln = min(start_ln, min(d.lineno for d in fn_node.decorator_list))
+        end_ln = getattr(fn_node, "end_lineno", None) or start_ln
+
+        raw_args = [a.arg for a in fn_node.args.posonlyargs + fn_node.args.args]
+        is_method = bool(cls_name and raw_args and raw_args[0] in {"self", "cls"})
+        params = raw_args[1:] if is_method else raw_args
+
+        is_web_entry = False
+        entry_guards: set[str] = set()
+        for dec in fn_node.decorator_list:
+            dn = _py_dotted_name(dec)
+            bare_d = dn.rsplit(".", 1)[-1]
+            if bare_d in _PY_WEB_DEC_NAMES:
+                is_web_entry = True
+            if _PY_AUTH_DEC_RE.search(dn):
+                entry_guards.add("auth")
+
+        # Django/DRF conventional `def view(request, ...)`
+        if not is_web_entry and params and params[0] in {"request", "req"} and not fn_node.name.startswith("_"):
+            is_web_entry = True
+
+        # FastAPI `Depends(...)` inspection on parameter defaults
+        dep_guarded_params: set[str] = set()
+        defaults = fn_node.args.defaults or []
+        aligned_args = (fn_node.args.posonlyargs + fn_node.args.args)[-len(defaults) :] if defaults else []
+        for arg_obj, def_val in zip(aligned_args, defaults):
+            if isinstance(def_val, ast.Call) and _py_dotted_name(def_val.func).endswith("Depends") and def_val.args:
+                dep_target = _py_dotted_name(def_val.args[0])
+                if re.search(r"(?:auth|token|perm|admin|user|verify)", dep_target, re.IGNORECASE):
+                    entry_guards.add("auth")
+                    dep_guarded_params.add(arg_obj.arg)
+
+        tainted_params: set[int] = set()
+        if is_web_entry:
+            for idx, p in enumerate(params):
+                if p not in dep_guarded_params:
+                    tainted_params.add(idx)
+
+        cls_label = cls_name or mod_stem
+        sym = f"{cls_label}.{fn_node.name}"
+        fid = f"python:{rel_path}:{cls_label}:{fn_node.name}:{start_ln}"
+
+        ir_stmts: list[_Stmt] = []
+        local_types: dict[str, str] = {}
+        alias_origins: dict[str, set[str]] = {}
+
+        def _walk_block(block: list[ast.stmt]) -> None:
+            for st in block:
+                ln = getattr(st, "lineno", start_ln)
+                if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                    val = st.value
+                    targets = st.targets if isinstance(st, ast.Assign) else ([st.target] if st.target else [])
+                    tgt_names: list[str] = []
+                    for t in targets:
+                        if isinstance(t, ast.Name):
+                            tgt_names.append(t.id)
+                        elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                            tgt_names.append(f"self.{t.attr}")
+                        elif isinstance(t, (ast.Tuple, ast.List)):
+                            for elt in t.elts:
+                                if isinstance(elt, ast.Name):
+                                    tgt_names.append(elt.id)
+
+                    if val is not None:
+                        # Check if RHS itself is a sink call (e.g. `out = subprocess.check_output(cmd, shell=True)`)
+                        for sub_c in [n for n in ast.walk(val) if isinstance(n, ast.Call)]:
+                            sk = _py_classify_sink_call(sub_c)
+                            if sk is not None:
+                                ir_stmts.append(sk)
+
+                        # Track constructor instantiation `svc = ReportService()`
+                        if isinstance(val, ast.Call):
+                            cname = _py_dotted_name(val.func).rsplit(".", 1)[-1]
+                            if cname and cname[0].isupper():
+                                for tn in tgt_names:
+                                    local_types[tn] = cname
+
+                        is_c = _py_is_const_node(val)
+                        src_t = _py_expr_has_taint_source(val)
+                        dyn_cat = _py_expr_is_dynamic_concat(val)
+                        evars = _py_collect_names(val)
+                        calls = _py_extract_calls(val)
+                        s_guards, origs = _py_inline_sanitizer_guards(val)
+                        for tn in tgt_names:
+                            if origs:
+                                alias_origins[tn] = set(origs)
+                            elif len(evars) == 1 and not is_c:
+                                alias_origins[tn] = set(evars)
+                            ir_stmts.append(
+                                _AssignStmt(
+                                    target=tn,
+                                    line=ln,
+                                    is_const=is_c,
+                                    source_taint=src_t,
+                                    is_dynamic_concat=dyn_cat,
+                                    expr_vars=evars,
+                                    calls=calls,
+                                    sanitized_guards=set(s_guards),
+                                    alias_origin_vars=set(origs),
+                                )
+                            )
+
+                elif isinstance(st, ast.AugAssign):
+                    if isinstance(st.target, ast.Name):
+                        tn = st.target.id
+                        ir_stmts.append(
+                            _AssignStmt(
+                                target=tn,
+                                line=ln,
+                                is_const=False,
+                                source_taint=_py_expr_has_taint_source(st.value),
+                                is_dynamic_concat=True,
+                                expr_vars={tn} | _py_collect_names(st.value),
+                                calls=_py_extract_calls(st.value),
+                            )
+                        )
+
+                elif isinstance(st, ast.Expr):
+                    if isinstance(st.value, ast.Call):
+                        sk = _py_classify_sink_call(st.value)
+                        if sk is not None:
+                            ir_stmts.append(sk)
+                        else:
+                            calls = _py_extract_calls(st.value)
+                            for c in calls:
+                                ir_stmts.append(_CallStmt(line=c.line, call=c))
+
+                elif isinstance(st, ast.If):
+                    if _py_body_Always_Exits(st.body) and not st.orelse:
+                        # Dominating early-exit guard! First inspect body for Raise, then emit negated guard
+                        _walk_block(st.body)
+                        gv, dm, pc = _py_extract_cond_guards(st.test, negated=True, alias_origins=alias_origins)
+                        if gv or dm or pc:
+                            ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+                    else:
+                        # Positive branch: guards from `st.test` hold inside `st.body`
+                        gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
+                        if gv or dm or pc:
+                            ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+                        _walk_block(st.body)
+                        if st.orelse:
+                            _walk_block(st.orelse)
+
+                elif isinstance(st, ast.Assert):
+                    gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
+                    if gv or dm or pc:
+                        ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+
+                elif isinstance(st, ast.Return):
+                    if st.value is not None:
+                        for sub_c in [n for n in ast.walk(st.value) if isinstance(n, ast.Call)]:
+                            sk = _py_classify_sink_call(sub_c)
+                            if sk is not None:
+                                ir_stmts.append(sk)
+                    rg, _ = _py_inline_sanitizer_guards(st.value)
+                    # Also detect boolean predicate return `return urlparse(u).hostname in ALLOWED`
+                    gv_ret, dm_ret, _ = _py_extract_cond_guards(st.value, negated=False, alias_origins=alias_origins) if st.value is not None else (set(), set(), [])
+                    if gv_ret and dm_ret:
+                        ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv_ret, guards=dm_ret))
+                        rg |= dm_ret
+                    ir_stmts.append(
+                        _ReturnStmt(
+                            line=ln,
+                            ret_vars=_py_collect_names(st.value) | gv_ret,
+                            ret_calls=_py_extract_calls(st.value),
+                            ret_guards=rg,
+                            is_const=_py_is_const_node(st.value),
+                        )
+                    )
+
+                elif isinstance(st, ast.Raise):
+                    ir_stmts.append(_RaiseStmt(line=ln))
+
+                elif isinstance(st, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                    _walk_block(st.body)
+                elif isinstance(st, ast.Try):
+                    _walk_block(st.body)
+                    for h in st.handlers:
+                        _walk_block(h.body)
+                    _walk_block(st.finalbody)
+
+        _walk_block(fn_node.body)
+
+        funcs.append(
+            _IrFunc(
+                func_id=fid,
+                language="python",
+                rel_path=rel_path,
+                module_key=mod_key,
+                class_name=cls_label,
+                method_name=fn_node.name,
+                symbol=sym,
+                start_line=start_ln,
+                end_line=end_ln,
+                params=params,
+                is_method=is_method,
+                is_entry=is_web_entry,
+                is_exported=is_web_entry or not fn_node.name.startswith("_"),
+                tainted_entry_params=tainted_params,
+                entry_guards=entry_guards,
+                imports_map=dict(imports_map),
+                local_var_types=local_types,
+                stmts=ir_stmts,
+            )
+        )
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _lower_fn(stmt, "")
+        elif isinstance(stmt, ast.ClassDef):
+            bases = [_py_dotted_name(b).rsplit(".", 1)[-1] for b in stmt.bases if _py_dotted_name(b)]
+            if bases:
+                class_bases[stmt.name] = bases
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    _lower_fn(item, stmt.name)
+
+    return funcs
+
+
+# ---------------------------------------------------------------------------
+# 2. JS / TS -> Micro-IR Lowerer (ESM + CommonJS + Express/Electron Routes)
+# ---------------------------------------------------------------------------
+
+_JS_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+_JS_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+
+_JS_ESM_IMPORT_RE = re.compile(
+    r"""^\s*import\s+(?:\{\s*([^}]+)\s*\}|([A-Za-z_$][\w$]*)|\*\s+as\s+([A-Za-z_$][\w$]*))\s+from\s+['"]([^'"]+)['"]""",
+    re.MULTILINE,
+)
+_JS_CJS_REQUIRE_RE = re.compile(
+    r"""\b(?:const|let|var)\s+(?:\{\s*([^}]+)\s*\}|([A-Za-z_$][\w$]*))\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)"""
+)
+_JS_FN_HEADER_RE = re.compile(
+    r"""^[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*[^{=\n]+)?\s*\{"""
+    r"""|^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*(?::\s*[^=]+)?=>\s*\{"""
+    r"""|^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\s*\(([^)]*)\)\s*\{"""
+    r"""|^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{""",
+    re.MULTILINE,
+)
+_JS_ONE_LINE_ARROW_RE = re.compile(
+    r"""^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*([^\n{;]+);?""",
+    re.MULTILINE,
+)
+_JS_ROUTE_INLINE_RE = re.compile(
+    r"""\b(?:app|router|server|fastify)\.(get|post|put|delete|patch|all|use)\s*\(\s*['"]([^'"]+)['"]\s*,\s*(?:async\s+)?\(([^)]*)\)\s*(?:=>)?\s*\{"""
+    r"""|\bipcMain\.(handle|on)\s*\(\s*['"]([^'"]+)['"]\s*,\s*(?:async\s+)?\(([^)]*)\)\s*(?:=>)?\s*\{"""
+)
+_JS_ROUTE_REF_RE = re.compile(
+    r"""\b(?:app|router|server|fastify)\.(?:get|post|put|delete|patch|all)\s*\(\s*['"][^'"]+['"]\s*,\s*([A-Za-z_$][\w$]*)\s*\)"""
+    r"""|\bipcMain\.(?:handle|on)\s*\(\s*['"][^'"]+['"]\s*,\s*([A-Za-z_$][\w$]*)\s*\)"""
+)
+_JS_CLASS_HDR_RE = re.compile(
+    r"""^[ \t]*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)(?:\s+extends\s+([A-Za-z_$][\w$]*))?\s*\{""",
+    re.MULTILINE,
+)
+_JS_CLASS_METH_RE = re.compile(
+    r"""^[ \t]*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*\(([^;{}()]*)\)\s*(?::\s*[^{=\n]+)?\s*\{""",
+    re.MULTILINE,
+)
+_JS_KEYWORDS_SKIP: frozenset[str] = frozenset(
+    {"if", "for", "while", "switch", "catch", "function", "return", "else", "try", "constructor"}
+)
+_JS_IDENT_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\b")
+_JS_CALL_RE = re.compile(r"\b((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*\(")
+_JS_CONST_LIT_RE = re.compile(
+    r"""^\s*(?:'[^']*'|"[^"]*"|`[^`${}]*`|-?\d+(?:\.\d+)?|true|false|null|undefined)\s*$"""
+)
+
+
+def _js_module_key_from_rel(rel_path: str) -> str:
+    p = rel_path.replace("\\", "/")
+    for ext in (".tsx", ".ts", ".jsx", ".mjs", ".cjs", ".js"):
+        if p.endswith(ext):
+            p = p[: -len(ext)]
+            break
+    if p.endswith("/index"):
+        p = p[: -len("/index")]
+    return p.strip("/")
+
+
+def _resolve_js_import_key(cur_rel: str, spec: str) -> str:
+    if not spec.startswith("."):
+        return spec
+    parts = cur_rel.replace("\\", "/").split("/")[:-1]
+    for seg in spec.split("/"):
+        if seg in {"", "."}:
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(seg)
+    joined = "/".join(parts)
+    return _js_module_key_from_rel(joined)
+
+
+def _js_split_top_args(arg_s: str) -> list[str]:
+    out: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    q: str | None = None
+    esc = False
+    for ch in arg_s:
+        if q is not None:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            continue
+        if ch in {'"', "'", "`"}:
+            q = ch
+            cur.append(ch)
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _js_extract_paren(text: str, open_idx: int) -> tuple[str, int] | None:
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 0
+    q: str | None = None
+    esc = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if q is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            continue
+        if ch in {'"', "'", "`"}:
+            q = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i
+    return None
+
+
+def _js_clean_param_names(param_str: str) -> list[str]:
+    params: list[str] = []
+    for raw in _js_split_top_args(param_str):
+        p = raw.split("=", 1)[0].split(":", 1)[0].strip().lstrip(".")
+        if p and re.fullmatch(r"[A-Za-z_$][\w$]*", p):
+            params.append(p)
+    return params
+
+
+def _js_collect_vars(expr: str) -> set[str]:
+    # Strip string literals (except `${...}` interpolations inside template strings!)
+    interp_vars: set[str] = set()
+    for tm in re.finditer(r"`(?:\\.|[^`\\])*`", expr):
+        for im in re.finditer(r"\$\{([^}]+)\}", tm.group(0)):
+            interp_vars |= set(_JS_IDENT_RE.findall(im.group(1)))
+    stripped = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", " ", expr)
+    ids = {
+        tok
+        for tok in _JS_IDENT_RE.findall(stripped)
+        if tok not in {"true", "false", "null", "undefined", "new", "await", "return", "typeof", "const", "let", "var"}
+    }
+    return ids | interp_vars
+
+
+def _js_inline_guards(expr: str) -> tuple[set[str], set[str]]:
+    guards: set[str] = set()
+    origins: set[str] = set()
+    if re.search(r"\b(?:parseInt|parseFloat|Number|BigInt)\s*\(", expr):
+        guards |= {"escape", "path", "host"}
+    if re.search(r"\b(?:shellEscape|escapeshellarg|sanitizeShellString|DOMPurify\.sanitize|escapeHtml|sqlstring\.escape)\s*\(", expr):
+        guards.add("escape")
+    if re.search(r"\bpath\.basename\s*\(", expr):
+        guards.add("path")
+    m_res = re.search(r"\b(?:path\.(?:resolve|normalize|join)|new\s+URL)\s*\(([^)]+)\)", expr)
+    if m_res:
+        origins |= _js_collect_vars(m_res.group(1))
+    return guards, origins
+
+
+def _js_extract_calls(expr: str, line_no: int) -> list[_IrCall]:
+    out: list[_IrCall] = []
+    for m in _JS_CALL_RE.finditer(expr):
+        raw = m.group(1)
+        if raw in {"if", "for", "while", "switch", "catch", "function", "return", "typeof"}:
+            continue
+        pc = _js_extract_paren(expr, m.end() - 1)
+        if pc is None:
+            continue
+        args = _js_split_top_args(pc[0])
+        if "." in raw:
+            recv, bare = raw.rsplit(".", 1)
+        else:
+            recv, bare = "", raw
+        out.append(
+            _IrCall(
+                raw_callee=raw,
+                bare_name=bare,
+                receiver=recv,
+                arg_vars=[_js_collect_vars(a) for a in args],
+                arg_is_const=[bool(_JS_CONST_LIT_RE.match(a)) for a in args],
+                line=line_no,
+            )
+        )
+    return out
+
+
+def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stmt], dict[str, str]]:
+    stmts: list[_Stmt] = []
+    local_types: dict[str, str] = {}
+    alias_origins: dict[str, set[str]] = {}
+
+    for rel_idx, raw_line in enumerate(body_text.splitlines()):
+        ln = base_line + rel_idx
+        line = raw_line.strip()
+        if not line or line in {"{", "}"}:
+            continue
+
+        # 1. Early-exit or positive `if (...)` guard
+        if line.startswith("if ") or line.startswith("if("):
+            open_p = line.find("(")
+            pc = _js_extract_paren(line, open_p)
+            if pc is not None:
+                cond, close_p = pc
+                tail = line[close_p + 1 :].strip()
+                is_early_exit = bool(re.search(r"\b(?:return|throw)\b", tail))
+                # Also look ahead 1-2 lines in body_text if `{` opens an early-exit block
+                if not is_early_exit and tail.startswith("{"):
+                    lines_slice = body_text.splitlines()[rel_idx : rel_idx + 4]
+                    joined_blk = " ".join(s.strip() for s in lines_slice)
+                    if re.search(r"\{\s*(?:res\.status\([^)]*\)\.[^;]+;\s*)?(?:return|throw)\b", joined_blk):
+                        is_early_exit = True
+
+                gv: set[str] = set()
+                dm: set[str] = set()
+                gcalls: list[tuple[_IrCall, bool]] = []
+
+                def _exp_orig(vs: set[str]) -> set[str]:
+                    r = set(vs)
+                    for v in list(vs):
+                        r |= alias_origins.get(v, set())
+                    return r
+
+                if is_early_exit:
+                    # `if (!resolved.startsWith(base)) throw/return;`
+                    m_sw = re.search(r"!\s*([A-Za-z_$][\w$]*)\.startsWith\s*\(", cond)
+                    if m_sw:
+                        gv |= _exp_orig({m_sw.group(1)})
+                        dm.add("path")
+                    # `if (!ALLOWED.includes(x))` / `if (!ALLOWED.has(x))` / `if (!/.../.test(x))`
+                    m_inc = re.search(r"!\s*[^()]+\.(?:includes|has|test)\s*\(\s*([A-Za-z_$][\w$]*)", cond)
+                    if m_inc:
+                        gv |= _exp_orig({m_inc.group(1)})
+                        dm |= {"escape", "path", "host"}
+                    # `if (typeof x !== 'number')`
+                    m_ty = re.search(r"typeof\s+([A-Za-z_$][\w$]*)\s*!==?\s*['\"]number['\"]", cond)
+                    if m_ty:
+                        gv |= _exp_orig({m_ty.group(1)})
+                        dm |= {"escape", "path", "host"}
+                    # `if (urlObj.hostname !== '...')`
+                    m_host = re.search(r"([A-Za-z_$][\w$]*)\.(?:hostname|host|origin)\s*!==?\s*['\"]", cond)
+                    if m_host:
+                        gv |= _exp_orig({m_host.group(1)})
+                        dm.add("host")
+                    # `if (!helperPred(x)) return/throw;`
+                    if cond.strip().startswith("!"):
+                        cs = _js_extract_calls(cond.strip()[1:], ln)
+                        if cs:
+                            gcalls.append((cs[0], True))
+                else:
+                    # Positive enclosing guard `if (helperPred(x)) {` or `if (resolved.startsWith(base)) {`
+                    m_sw_p = re.search(r"\b([A-Za-z_$][\w$]*)\.startsWith\s*\(", cond)
+                    if m_sw_p and not cond.strip().startswith("!"):
+                        gv |= _exp_orig({m_sw_p.group(1)})
+                        dm.add("path")
+                    if not cond.strip().startswith("!"):
+                        cs = _js_extract_calls(cond, ln)
+                        if cs:
+                            gcalls.append((cs[0], True))
+
+                if gv or dm or gcalls:
+                    stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=gcalls))
+                if re.search(r"\bthrow\b", tail):
+                    stmts.append(_RaiseStmt(line=ln))
+                continue
+
+        if line.startswith("throw ") or line.startswith("throw new "):
+            stmts.append(_RaiseStmt(line=ln))
+            continue
+
+        # 2. Sinks check on line (Command, SQL, FS Path, Electron loadURL)
+        for call in _js_extract_calls(line, ln):
+            bare = call.bare_name
+            raw_c = call.raw_callee
+            # Extract first raw argument string for constant / template inspection
+            m_pos = line.find(raw_c)
+            open_idx = line.find("(", m_pos + len(raw_c)) if m_pos != -1 else -1
+            pc_arg = _js_extract_paren(line, open_idx) if open_idx != -1 else None
+            raw_args = _js_split_top_args(pc_arg[0]) if pc_arg else []
+            a0_str = raw_args[0] if raw_args else ""
+
+            if bare in {"exec", "execSync"} and raw_c not in {"RegExp.exec"} and not (call.receiver and "regex" in call.receiver.lower()):
+                # Exclude RegExp `.exec(str)`: regex objects or `/.../ .exec`
+                if not re.search(r"/[^/]+/[gimsuy]*\.exec\s*\(", line):
+                    ig, _ = _js_inline_guards(a0_str)
+                    stmts.append(
+                        _SinkStmt(
+                            line=ln,
+                            sink_kind="command_exec",
+                            sink_signal="command_exec",
+                            required_guard="escape",
+                            arg_vars=call.arg_vars[0] if call.arg_vars else set(),
+                            inline_calls=_js_extract_calls(a0_str, ln),
+                            inline_guards=ig,
+                            is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
+                            detail=f"{raw_c}(...)",
+                        )
+                    )
+            elif bare in {"spawn", "spawnSync"} and "shell" in line and "true" in line:
+                ig, _ = _js_inline_guards(a0_str)
+                stmts.append(
+                    _SinkStmt(
+                        line=ln,
+                        sink_kind="command_exec",
+                        sink_signal="command_exec",
+                        required_guard="escape",
+                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
+                        inline_calls=_js_extract_calls(a0_str, ln),
+                        inline_guards=ig,
+                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
+                        detail=f"{raw_c}(..., shell:true)",
+                    )
+                )
+            elif raw_c in {"eval", "Function", "vm.runInNewContext", "vm.runInThisContext"}:
+                ig, _ = _js_inline_guards(a0_str)
+                stmts.append(
+                    _SinkStmt(
+                        line=ln,
+                        sink_kind="command_exec",
+                        sink_signal="command_exec",
+                        required_guard="escape",
+                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
+                        inline_calls=_js_extract_calls(a0_str, ln),
+                        inline_guards=ig,
+                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
+                        detail=f"{raw_c}(...)",
+                    )
+                )
+            elif bare in {"readFile", "readFileSync", "writeFile", "writeFileSync", "unlink", "unlinkSync", "sendFile", "createReadStream"}:
+                ig, _ = _js_inline_guards(a0_str)
+                stmts.append(
+                    _SinkStmt(
+                        line=ln,
+                        sink_kind="path_file_io",
+                        sink_signal="path_file_zip",
+                        required_guard="path",
+                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
+                        inline_calls=_js_extract_calls(a0_str, ln),
+                        inline_guards=ig,
+                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
+                        detail=f"{raw_c}(...)",
+                    )
+                )
+            elif bare == "query" and call.receiver and not _JS_CONST_LIT_RE.match(a0_str):
+                ig, _ = _js_inline_guards(a0_str)
+                is_inline_cat = ("+" in a0_str) or ("${" in a0_str)
+                stmts.append(
+                    _SinkStmt(
+                        line=ln,
+                        sink_kind="sql_raw",
+                        sink_signal="sql_query",
+                        required_guard="escape",
+                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
+                        inline_calls=_js_extract_calls(a0_str, ln),
+                        inline_guards=ig,
+                        is_const_arg=False,
+                        requires_concat_for_sql=not is_inline_cat,
+                        detail=f"{raw_c}(dynamic_sql)",
+                    )
+                )
+            elif bare in {"loadURL", "executeJavaScript"}:
+                ig, _ = _js_inline_guards(a0_str)
+                stmts.append(
+                    _SinkStmt(
+                        line=ln,
+                        sink_kind="web_view_load",
+                        sink_signal="electron_ipc",
+                        required_guard="host" if bare == "loadURL" else "escape",
+                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
+                        inline_calls=_js_extract_calls(a0_str, ln),
+                        inline_guards=ig,
+                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
+                        detail=f"{raw_c}(...)",
+                    )
+                )
+
+        # 3. Return statement
+        if line.startswith("return ") or line == "return;":
+            rhs = line[len("return") :].rstrip(";").strip()
+            ig, _ = _js_inline_guards(rhs)
+            # Detect boolean predicate return `return ALLOWED.has(x)` / `return x.startsWith(base)`
+            if re.search(r"\.startsWith\s*\(", rhs):
+                ig.add("path")
+            elif re.search(r"\.(?:includes|has|test)\s*\(", rhs):
+                ig |= {"escape", "path", "host"}
+            elif re.search(r"\.(?:hostname|origin)\s*===", rhs):
+                ig.add("host")
+            stmts.append(
+                _ReturnStmt(
+                    line=ln,
+                    ret_vars=_js_collect_vars(rhs),
+                    ret_calls=_js_extract_calls(rhs, ln),
+                    ret_guards=ig,
+                    is_const=bool(not rhs or _JS_CONST_LIT_RE.match(rhs)),
+                )
+            )
+            continue
+
+        # 4. Destructuring assignment `const { a, b } = rhs;`
+        m_destr = re.match(r"^(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(.+?);?$", line)
+        if m_destr:
+            raw_fields, rhs = m_destr.group(1), m_destr.group(2).strip()
+            src_t = bool(re.search(r"\b(?:req|request)\.(?:query|body|params|headers)|process\.argv|location\.search", rhs))
+            evars = _js_collect_vars(rhs)
+            for fpart in raw_fields.split(","):
+                f_clean = fpart.split("=", 1)[0].strip()
+                tgt = f_clean.split(":", 1)[-1].strip()
+                if re.fullmatch(r"[A-Za-z_$][\w$]*", tgt):
+                    stmts.append(
+                        _AssignStmt(
+                            target=tgt,
+                            line=ln,
+                            is_const=False,
+                            source_taint=src_t,
+                            expr_vars=evars,
+                            calls=_js_extract_calls(rhs, ln),
+                        )
+                    )
+            continue
+
+        # 5. Standard assignment `(const|let|var)? target = rhs;`
+        m_asgn = re.match(r"^(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?!=)(.+?);?$", line)
+        if m_asgn:
+            tgt, rhs = m_asgn.group(1), m_asgn.group(2).strip()
+            m_new = re.match(r"^new\s+([A-Z][\w$]*)\s*\(", rhs)
+            if m_new:
+                local_types[tgt] = m_new.group(1)
+            is_c = bool(_JS_CONST_LIT_RE.match(rhs))
+            src_t = bool(
+                re.search(
+                    r"\b(?:req|request)\.(?:query|body|params|headers|cookies)|"
+                    r"\b(?:event|ev)\.data\b|\bprocess\.argv\b|\bURLSearchParams\b",
+                    rhs,
+                )
+            )
+            dyn_cat = ("+" in rhs and not is_c) or ("${" in rhs)
+            ig, origs = _js_inline_guards(rhs)
+            evars = _js_collect_vars(rhs)
+            if origs:
+                alias_origins[tgt] = set(origs)
+            elif len(evars) == 1 and not is_c:
+                alias_origins[tgt] = set(evars)
+            stmts.append(
+                _AssignStmt(
+                    target=tgt,
+                    line=ln,
+                    is_const=is_c,
+                    source_taint=src_t,
+                    is_dynamic_concat=dyn_cat,
+                    expr_vars=evars,
+                    calls=_js_extract_calls(rhs, ln),
+                    sanitized_guards=ig,
+                    alias_origin_vars=origs,
+                )
+            )
+            continue
+
+        # 6. Standalone call statement (`assertSafePath(base, p);`)
+        cs_line = _js_extract_calls(line, ln)
+        for c in cs_line:
+            stmts.append(_CallStmt(line=ln, call=c))
+
+    return stmts, local_types
+
+
+def _lower_js_ts_file(
+    file_path: Path,
+    rel_path: str,
+    class_bases: dict[str, list[str]],
+) -> list[_IrFunc]:
+    if is_js_bundle_file(file_path):
+        return []
+    try:
+        if file_path.stat().st_size > 400_000:
+            return []
+        raw_text = file_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    if not raw_text.strip():
+        return []
+
+    cleaned = _JS_BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw_text)
+    cleaned = _JS_LINE_COMMENT_RE.sub("", cleaned)
+
+    lang = "ts" if file_path.suffix.lower() in {".ts", ".tsx"} else "js"
+    mod_key = _js_module_key_from_rel(rel_path)
+    mod_stem = Path(rel_path).stem
+
+    # 1. Imports (ESM + CommonJS)
+    imports_map: dict[str, tuple[str, str]] = {}
+    for m in _JS_ESM_IMPORT_RE.finditer(cleaned):
+        named_s, def_s, ns_s, spec = m.group(1), m.group(2), m.group(3), m.group(4)
+        tmod = _resolve_js_import_key(rel_path, spec)
+        if named_s:
+            for part in named_s.split(","):
+                p = part.strip()
+                if not p:
+                    continue
+                if " as " in p:
+                    orig, alias = [x.strip() for x in p.split(" as ", 1)]
+                else:
+                    orig = alias = p
+                imports_map[alias] = (tmod, orig)
+        elif def_s:
+            imports_map[def_s] = (tmod, "*")
+        elif ns_s:
+            imports_map[ns_s] = (tmod, "*")
+
+    for m in _JS_CJS_REQUIRE_RE.finditer(cleaned):
+        named_s, mod_var, spec = m.group(1), m.group(2), m.group(3)
+        tmod = _resolve_js_import_key(rel_path, spec)
+        if named_s:
+            for part in named_s.split(","):
+                p = part.strip()
+                if not p:
+                    continue
+                if ":" in p:
+                    orig, alias = [x.strip() for x in p.split(":", 1)]
+                else:
+                    orig = alias = p
+                imports_map[alias] = (tmod, orig)
+        elif mod_var:
+            imports_map[mod_var] = (tmod, "*")
+
+    route_ref_handlers: set[str] = {
+        (m.group(1) or m.group(2)) for m in _JS_ROUTE_REF_RE.finditer(cleaned) if (m.group(1) or m.group(2))
+    }
+
+    funcs: list[_IrFunc] = []
+    seen_spans: set[tuple[int, int]] = set()
+
+    # 2. Class methods
+    class_spans: list[tuple[int, int]] = []
+    for cm in _JS_CLASS_HDR_RE.finditer(cleaned):
+        cname, parent = cm.group(1), cm.group(2)
+        if parent:
+            class_bases[cname] = [parent]
+        open_c = cm.end() - 1
+        close_c = find_matching_brace_c_style(cleaned, open_c)
+        if close_c == -1:
+            continue
+        class_spans.append((open_c, close_c))
+        c_body = cleaned[open_c + 1 : close_c]
+        c_base_offset = open_c + 1
+        for mm in _JS_CLASS_METH_RE.finditer(c_body):
+            mname = mm.group(1)
+            if mname in _JS_KEYWORDS_SKIP:
+                continue
+            abs_open = c_base_offset + mm.end() - 1
+            abs_close = find_matching_brace_c_style(cleaned, abs_open)
+            if abs_close == -1:
+                continue
+            s_ln = offset_to_line(cleaned, c_base_offset + mm.start())
+            e_ln = offset_to_line(cleaned, abs_close)
+            if (s_ln, e_ln) in seen_spans:
+                continue
+            seen_spans.add((s_ln, e_ln))
+            params = _js_clean_param_names(mm.group(2))
+            stmts, ltypes = _js_lower_body_statements(cleaned[abs_open + 1 : abs_close], offset_to_line(cleaned, abs_open))
+            funcs.append(
+                _IrFunc(
+                    func_id=f"{lang}:{rel_path}:{cname}:{mname}:{s_ln}",
+                    language=lang,
+                    rel_path=rel_path,
+                    module_key=mod_key,
+                    class_name=cname,
+                    method_name=mname,
+                    symbol=f"{cname}.{mname}",
+                    start_line=s_ln,
+                    end_line=e_ln,
+                    params=params,
+                    is_method=True,
+                    is_entry=False,
+                    is_exported=not mname.startswith("_"),
+                    imports_map=dict(imports_map),
+                    local_var_types=ltypes,
+                    stmts=stmts,
+                )
+            )
+
+    # 3. Top-level named functions & block arrow functions
+    for fm in _JS_FN_HEADER_RE.finditer(cleaned):
+        if any(cs <= fm.start() <= ce for cs, ce in class_spans):
+            continue
+        fname = fm.group(1) or fm.group(3) or fm.group(6) or fm.group(8) or ""
+        pstr = fm.group(2) or fm.group(4) or fm.group(5) or fm.group(7) or fm.group(9) or ""
+        if not fname or fname in _JS_KEYWORDS_SKIP:
+            continue
+        open_b = fm.end() - 1
+        close_b = find_matching_brace_c_style(cleaned, open_b)
+        if close_b == -1:
+            continue
+        s_ln = offset_to_line(cleaned, fm.start())
+        e_ln = offset_to_line(cleaned, close_b)
+        if (s_ln, e_ln) in seen_spans:
+            continue
+        seen_spans.add((s_ln, e_ln))
+        params = _js_clean_param_names(pstr)
+        is_route = fname in route_ref_handlers or (len(params) >= 2 and params[0] in {"req", "request"} and params[1] in {"res", "reply"})
+        tainted_p = {0} if (is_route and params) else set()
+        stmts, ltypes = _js_lower_body_statements(cleaned[open_b + 1 : close_b], offset_to_line(cleaned, open_b))
+        hdr_line = cleaned[fm.start() : open_b]
+        is_exp = is_route or ("export " in hdr_line) or ("exports." in hdr_line) or (fname in cleaned[close_b:])
+        funcs.append(
+            _IrFunc(
+                func_id=f"{lang}:{rel_path}:{mod_stem}:{fname}:{s_ln}",
+                language=lang,
+                rel_path=rel_path,
+                module_key=mod_key,
+                class_name=mod_stem,
+                method_name=fname,
+                symbol=f"{mod_stem}.{fname}",
+                start_line=s_ln,
+                end_line=e_ln,
+                params=params,
+                is_entry=is_route,
+                is_exported=is_exp and not fname.startswith("_"),
+                tainted_entry_params=tainted_p,
+                imports_map=dict(imports_map),
+                local_var_types=ltypes,
+                stmts=stmts,
+            )
+        )
+
+    # 4. Single-expression arrow helpers: `const clean = (x) => shellEscape(x);`
+    for am in _JS_ONE_LINE_ARROW_RE.finditer(cleaned):
+        fname = am.group(1)
+        pstr = am.group(2) or am.group(3) or ""
+        expr = am.group(4).strip()
+        s_ln = offset_to_line(cleaned, am.start())
+        if any(s <= s_ln <= e for s, e in seen_spans):
+            continue
+        seen_spans.add((s_ln, s_ln))
+        params = _js_clean_param_names(pstr)
+        stmts, ltypes = _js_lower_body_statements(f"return {expr};", s_ln)
+        funcs.append(
+            _IrFunc(
+                func_id=f"{lang}:{rel_path}:{mod_stem}:{fname}:{s_ln}",
+                language=lang,
+                rel_path=rel_path,
+                module_key=mod_key,
+                class_name=mod_stem,
+                method_name=fname,
+                symbol=f"{mod_stem}.{fname}",
+                start_line=s_ln,
+                end_line=s_ln,
+                params=params,
+                is_entry=False,
+                is_exported=not fname.startswith("_"),
+                imports_map=dict(imports_map),
+                local_var_types=ltypes,
+                stmts=stmts,
+            )
+        )
+
+    # 5. Inline anonymous route & Electron IPC handlers: `app.post('/run', (req, res) => { ... })`
+    for rm in _JS_ROUTE_INLINE_RE.finditer(cleaned):
+        open_b = rm.end() - 1
+        close_b = find_matching_brace_c_style(cleaned, open_b)
+        if close_b == -1:
+            continue
+        s_ln = offset_to_line(cleaned, rm.start())
+        e_ln = offset_to_line(cleaned, close_b)
+        if (s_ln, e_ln) in seen_spans:
+            continue
+        seen_spans.add((s_ln, e_ln))
+        if rm.group(1):
+            verb, route_path, pstr = rm.group(1).upper(), rm.group(2), rm.group(3)
+            clean_r = re.sub(r"[^A-Za-z0-9_]+", "_", route_path).strip("_") or "root"
+            mname = f"{verb}_{clean_r}"
+            params = _js_clean_param_names(pstr)
+            tainted_p = {0} if params else set()
+        else:
+            ipc_kind, chan, pstr = rm.group(4), rm.group(5), rm.group(6)
+            clean_c = re.sub(r"[^A-Za-z0-9_]+", "_", chan).strip("_") or "channel"
+            mname = f"ipc_{ipc_kind}_{clean_c}"
+            params = _js_clean_param_names(pstr)
+            # In Electron `ipcMain.handle(chan, (event, payload, ...))` param 1+ carry renderer payload
+            tainted_p = set(range(1, len(params))) if len(params) >= 2 else ({0} if params else set())
+
+        stmts, ltypes = _js_lower_body_statements(cleaned[open_b + 1 : close_b], offset_to_line(cleaned, open_b))
+        funcs.append(
+            _IrFunc(
+                func_id=f"{lang}:{rel_path}:{mod_stem}:{mname}:{s_ln}",
+                language=lang,
+                rel_path=rel_path,
+                module_key=mod_key,
+                class_name=mod_stem,
+                method_name=mname,
+                symbol=f"{mod_stem}.{mname}",
+                start_line=s_ln,
+                end_line=e_ln,
+                params=params,
+                is_entry=True,
+                is_exported=True,
+                tainted_entry_params=tainted_p,
+                imports_map=dict(imports_map),
+                local_var_types=ltypes,
+                stmts=stmts,
+            )
+        )
+
+    return funcs
+
+
+# ---------------------------------------------------------------------------
+# 3. Call-Graph Linking & Tarjan SCC Multi-Hop Fixed-Point Summary Solver
+# ---------------------------------------------------------------------------
+
+class _CallResolver:
+    def __init__(self, funcs: list[_IrFunc], class_bases: dict[str, list[str]]) -> None:
+        self.by_id: dict[str, _IrFunc] = {f.func_id: f for f in funcs}
+        self.by_mod_and_name: dict[tuple[str, str], list[_IrFunc]] = {}
+        self.by_file_and_name: dict[tuple[str, str], list[_IrFunc]] = {}
+        self.by_class_and_name: dict[tuple[str, str], list[_IrFunc]] = {}
+        self.by_bare_name: dict[str, list[_IrFunc]] = {}
+        self.class_bases = class_bases
+
+        # Build CHA subclasses map for polymorphic method resolution
+        self.subclasses: dict[str, set[str]] = {}
+        for sub_c, bases in class_bases.items():
+            for b in bases:
+                self.subclasses.setdefault(b, set()).add(sub_c)
+
+        for f in funcs:
+            self.by_mod_and_name.setdefault((f.module_key, f.method_name), []).append(f)
+            self.by_file_and_name.setdefault((f.rel_path, f.method_name), []).append(f)
+            self.by_class_and_name.setdefault((f.class_name, f.method_name), []).append(f)
+            self.by_bare_name.setdefault(f.method_name, []).append(f)
+
+    def resolve(self, caller: _IrFunc, call: _IrCall) -> list[_IrFunc]:
+        bare = call.bare_name
+        recv = call.receiver
+
+        # 1. Direct imported function alias (`from pkg.sec import clean_cmd`)
+        if not recv and bare in caller.imports_map:
+            tmod, tsym = caller.imports_map[bare]
+            target_name = bare if tsym == "*" else tsym
+            hits = self.by_mod_and_name.get((tmod, target_name))
+            if hits:
+                return [h for h in hits if h.language == caller.language]
+
+        # 2. Imported module alias (`import pkg.sec as sec; sec.clean_cmd(...)` or `const u = require('./u'); u.fn()`)
+        if recv and recv in caller.imports_map:
+            tmod, tsym = caller.imports_map[recv]
+            if tsym == "*":
+                hits = self.by_mod_and_name.get((tmod, bare))
+                if hits:
+                    return [h for h in hits if h.language == caller.language]
+            else:
+                # Imported class instance/static call `MyService.run(...)`
+                hits = self.by_class_and_name.get((tsym, bare))
+                if hits:
+                    return [h for h in hits if h.language == caller.language]
+
+        # 3. `self.m(...)` / `this.m(...)` or typed local receiver `svc.m(...)` (with CHA hierarchy!)
+        if recv in {"self", "cls", "this"} or recv in caller.local_var_types or recv in self.by_class_and_name:
+            base_cls = caller.class_name if recv in {"self", "cls", "this"} else caller.local_var_types.get(recv, recv)
+            cand_classes = {base_cls}
+            for anc in self.class_bases.get(base_cls, ()):
+                cand_classes.add(anc)
+            for sub in self.subclasses.get(base_cls, ()):
+                cand_classes.add(sub)
+            hits: list[_IrFunc] = []
+            for cn in cand_classes:
+                for h in self.by_class_and_name.get((cn, bare), ()):
+                    if h.language == caller.language and h not in hits:
+                        hits.append(h)
+            if hits:
+                return hits
+
+        # 4. Same-file function
+        same_file = [
+            h for h in self.by_file_and_name.get((caller.rel_path, bare), ())
+            if not h.is_method
+        ]
+        if same_file:
+            return same_file
+
+        # 5. Unique repo-wide non-generic function in the same language ecosystem
+        if bare not in _GENERIC_METHOD_NAMES:
+            same_eco = {"js", "ts"} if caller.language in {"js", "ts"} else {"python"}
+            all_hits = [h for h in self.by_bare_name.get(bare, ()) if h.language in same_eco]
+            if len(all_hits) == 1:
+                return all_hits
+
+        return []
+
+
+def _solve_single_func_summary(
+    fn: _IrFunc,
+    resolver: _CallResolver,
+    summaries: dict[str, _FuncSummary],
+    ext_summaries: dict[str, dict[str, Any]],
+    *,
+    max_hops: int,
+) -> _FuncSummary:
+    """Compute intraprocedural symbolic taint & guard state transfer for `fn` using current callee summaries."""
+    # Track for each local variable:
+    #   param_origins[var] -> set of formal param indices flowing into `var`
+    #   var_guards[var] -> set of guard domains established on `var`
+    #   var_concat[var] -> True if built via string concat / f-string / template interpolation
+    param_origins: dict[str, set[int]] = {p: {idx} for idx, p in enumerate(fn.params)}
+    var_guards: dict[str, set[str]] = {p: set(fn.entry_guards) for p in fn.params}
+    var_concat: dict[str, bool] = {}
+
+    has_raise = any(isinstance(s, _RaiseStmt) for s in fn.stmts)
+    dom_param_guards: dict[int, set[str]] = {}
+    ret_guards_acc: list[set[str]] = []
+    param_to_ret: set[int] = set()
+    param_sinks: list[_ParamSinkFlow] = []
+    seen_psink_keys: set[tuple[int, str, str]] = set()
+
+    def _lookup_ext(call: _IrCall) -> dict[str, Any] | None:
+        return ext_summaries.get(call.raw_callee) or ext_summaries.get(call.bare_name)
+
+    def _call_return_effect(call: _IrCall) -> tuple[set[int], set[str]]:
+        """Return `(propagated_param_indices, sanitized_guards_on_return)` for `call`."""
+        ext = _lookup_ext(call)
+        if ext is not None:
+            role = ext.get("role")
+            if role == "sanitizer":
+                return set(), set(ext.get("guards") or ())
+            if role == "numeric_coercion":
+                return set(), {"escape", "path", "host"}
+
+        callees = resolver.resolve(fn, call)
+        if not callees:
+            # Unknown external function: conservatively propagate argument origins without clearing taint
+            p_orig: set[int] = set()
+            g_inter: set[str] | None = None
+            for avs in call.arg_vars:
+                for v in avs:
+                    if v in param_origins:
+                        p_orig |= param_origins[v]
+                        vg = var_guards.get(v, set())
+                        g_inter = set(vg) if g_inter is None else (g_inter & vg)
+            return p_orig, (g_inter or set())
+
+        # Union origins across polymorphic targets; intersect sanitizer guarantees (sound CHA/RTA join!)
+        union_orig: set[int] = set()
+        inter_san: set[str] | None = None
+        for cal in callees:
+            csum = summaries.get(cal.func_id)
+            if csum is None:
+                inter_san = set()
+                continue
+            cal_san = set(csum.return_sanitized_guards)
+            for p_idx in csum.param_to_return:
+                if p_idx < len(call.arg_vars):
+                    for av in call.arg_vars[p_idx]:
+                        union_orig |= param_origins.get(av, set())
+            inter_san = cal_san if inter_san is None else (inter_san & cal_san)
+
+        eff_san = inter_san or set()
+        return union_orig, eff_san
+
+    def _apply_validator_call(call: _IrCall, *, is_bool_pred: bool) -> None:
+        ext = _lookup_ext(call)
+        if ext is not None and ext.get("role") in {"validator", "sanitizer"}:
+            eg = set(ext.get("guards") or ())
+            for avs in call.arg_vars:
+                for av in avs:
+                    var_guards.setdefault(av, set()).update(eg)
+                    for pidx in param_origins.get(av, ()):
+                        dom_param_guards.setdefault(pidx, set()).update(eg)
+            return
+
+        callees = resolver.resolve(fn, call)
+        if not callees:
+            return
+        # Sound intersection of guard guarantees across target implementations
+        for arg_i, avs in enumerate(call.arg_vars):
+            inter_g: set[str] | None = None
+            for cal in callees:
+                csum = summaries.get(cal.func_id)
+                if csum is None:
+                    inter_g = set()
+                    break
+                gmap = csum.bool_pred_param_guards if is_bool_pred else csum.validator_param_guards
+                cg = gmap.get(arg_i, set())
+                inter_g = set(cg) if inter_g is None else (inter_g & cg)
+            if inter_g:
+                for av in avs:
+                    var_guards.setdefault(av, set()).update(inter_g)
+                    for pidx in param_origins.get(av, ()):
+                        dom_param_guards.setdefault(pidx, set()).update(inter_g)
+
+    def _check_callee_param_sinks(call: _IrCall) -> None:
+        ext = _lookup_ext(call)
+        if ext is not None and ext.get("role") == "sink":
+            sk = str(ext.get("sink_kind") or "command_exec")
+            s_arg = int(ext.get("sink_arg", 0))
+            req_g = "path" if sk == "path_file_io" else ("host" if sk == "web_view_load" else "escape")
+            if s_arg < len(call.arg_vars):
+                for av in call.arg_vars[s_arg]:
+                    if req_g in var_guards.get(av, set()):
+                        continue
+                    for pidx in param_origins.get(av, ()):
+                        key = (pidx, sk, fn.func_id)
+                        if key not in seen_psink_keys:
+                            seen_psink_keys.add(key)
+                            param_sinks.append(
+                                _ParamSinkFlow(
+                                    param_idx=pidx,
+                                    sink_kind=sk,
+                                    sink_signal=sk if sk != "sql_raw" else "sql_query",
+                                    required_guard=req_g,
+                                    hop_count=1,
+                                    sink_func_id=fn.func_id,
+                                    sink_line=call.line,
+                                    witness_tail=[
+                                        {
+                                            "symbol": fn.symbol,
+                                            "role": "sink",
+                                            "rel_path": fn.rel_path,
+                                            "line": call.line,
+                                            "detail": f"external_sink:{call.raw_callee}",
+                                        }
+                                    ],
+                                )
+                            )
+            return
+
+        for cal in resolver.resolve(fn, call):
+            csum = summaries.get(cal.func_id)
+            if csum is None:
+                continue
+            for ps in csum.param_sinks:
+                if ps.hop_count + 1 > max_hops or ps.param_idx >= len(call.arg_vars):
+                    continue
+                if ps.param_idx < len(call.arg_is_const) and call.arg_is_const[ps.param_idx]:
+                    continue
+                for av in call.arg_vars[ps.param_idx]:
+                    if ps.required_guard in var_guards.get(av, set()):
+                        continue
+                    for pidx in param_origins.get(av, ()):
+                        key = (pidx, ps.sink_kind, ps.sink_func_id)
+                        if key not in seen_psink_keys:
+                            seen_psink_keys.add(key)
+                            step = {
+                                "symbol": fn.symbol,
+                                "role": "propagate_call",
+                                "rel_path": fn.rel_path,
+                                "line": call.line,
+                                "detail": f"calls {cal.symbol} (param {pidx} -> arg {ps.param_idx})",
+                            }
+                            param_sinks.append(
+                                _ParamSinkFlow(
+                                    param_idx=pidx,
+                                    sink_kind=ps.sink_kind,
+                                    sink_signal=ps.sink_signal,
+                                    required_guard=ps.required_guard,
+                                    hop_count=ps.hop_count + 1,
+                                    sink_func_id=ps.sink_func_id,
+                                    sink_line=ps.sink_line,
+                                    witness_tail=[step, *ps.witness_tail],
+                                )
+                            )
+
+    for st in fn.stmts:
+        if isinstance(st, _AssignStmt):
+            for c in st.calls:
+                _check_callee_param_sinks(c)
+            if st.is_const:
+                param_origins[st.target] = set()
+                var_guards[st.target] = {"escape", "path", "host", "auth"}
+                var_concat[st.target] = False
+                continue
+
+            new_orig: set[int] = set()
+            carried_guards: set[str] | None = None
+            for ev in st.expr_vars:
+                if ev in param_origins and param_origins[ev]:
+                    new_orig |= param_origins[ev]
+                    eg = var_guards.get(ev, set())
+                    carried_guards = set(eg) if carried_guards is None else (carried_guards & eg)
+
+            call_guards: set[str] = set()
+            for c in st.calls:
+                c_orig, c_san = _call_return_effect(c)
+                new_orig |= c_orig
+                call_guards |= c_san
+
+            eff_g = (carried_guards or set()) | set(st.sanitized_guards) | call_guards
+            param_origins[st.target] = new_orig
+            var_guards[st.target] = eff_g
+            var_concat[st.target] = st.is_dynamic_concat or any(var_concat.get(ev, False) for ev in st.expr_vars)
+
+        elif isinstance(st, _GuardStmt):
+            for gv in st.guarded_vars:
+                var_guards.setdefault(gv, set()).update(st.guards)
+                for pidx in param_origins.get(gv, ()):
+                    dom_param_guards.setdefault(pidx, set()).update(st.guards)
+            for gc, truthy in st.guard_calls:
+                if truthy:
+                    _apply_validator_call(gc, is_bool_pred=True)
+
+        elif isinstance(st, _CallStmt):
+            _apply_validator_call(st.call, is_bool_pred=False)
+            _check_callee_param_sinks(st.call)
+
+        elif isinstance(st, _SinkStmt):
+            for ic in st.inline_calls:
+                _check_callee_param_sinks(ic)
+            if st.is_const_arg:
+                continue
+            inline_san = set(st.inline_guards)
+            for ic in st.inline_calls:
+                _, c_san = _call_return_effect(ic)
+                inline_san |= c_san
+            if st.required_guard in inline_san:
+                continue
+
+            for av in st.arg_vars:
+                if st.required_guard in var_guards.get(av, set()):
+                    continue
+                if st.requires_concat_for_sql and not var_concat.get(av, False) and av not in fn.params:
+                    continue
+                for pidx in param_origins.get(av, ()):
+                    key = (pidx, st.sink_kind, fn.func_id)
+                    if key not in seen_psink_keys:
+                        seen_psink_keys.add(key)
+                        param_sinks.append(
+                            _ParamSinkFlow(
+                                param_idx=pidx,
+                                sink_kind=st.sink_kind,
+                                sink_signal=st.sink_signal,
+                                required_guard=st.required_guard,
+                                hop_count=0,
+                                sink_func_id=fn.func_id,
+                                sink_line=st.line,
+                                witness_tail=[
+                                    {
+                                        "symbol": fn.symbol,
+                                        "role": "sink",
+                                        "rel_path": fn.rel_path,
+                                        "line": st.line,
+                                        "detail": st.detail,
+                                    }
+                                ],
+                            )
+                        )
+
+        elif isinstance(st, _ReturnStmt):
+            for rc in st.ret_calls:
+                _check_callee_param_sinks(rc)
+            if st.is_const:
+                continue
+            r_san = set(st.ret_guards)
+            for rc in st.ret_calls:
+                c_orig, c_san = _call_return_effect(rc)
+                r_san |= c_san
+                param_to_ret |= c_orig
+            for rv in st.ret_vars:
+                param_to_ret |= param_origins.get(rv, set())
+                r_san |= var_guards.get(rv, set())
+            if r_san:
+                ret_guards_acc.append(r_san)
+
+    # Compute return sanitizer intersection across non-const return statements
+    ret_san_final: set[str] = set()
+    if ret_guards_acc:
+        inter = set(ret_guards_acc[0])
+        for s in ret_guards_acc[1:]:
+            inter &= s
+        ret_san_final = inter
+
+    # Void / raising validator summary: if `fn` raises/throws on bad inputs and dominates exit with `dom_param_guards`
+    validator_guards = {k: set(v) for k, v in dom_param_guards.items() if v} if has_raise else {}
+    # Boolean predicate summary: `def is_safe(x): return ...` establishing `dom_param_guards` or `ret_san_final`
+    bool_pred_guards: dict[int, set[str]] = {}
+    if not has_raise and ret_san_final and fn.params:
+        for pidx in param_to_ret or {0}:
+            if pidx < len(fn.params):
+                bool_pred_guards[pidx] = set(ret_san_final)
+
+    return _FuncSummary(
+        validator_param_guards=validator_guards,
+        bool_pred_param_guards=bool_pred_guards,
+        return_sanitized_guards=ret_san_final,
+        param_to_return=param_to_ret,
+        param_sinks=param_sinks,
+    )
+
+
+def _evaluate_entry_and_disproofs(
+    funcs: list[_IrFunc],
+    resolver: _CallResolver,
+    summaries: dict[str, _FuncSummary],
+    ext_summaries: dict[str, dict[str, Any]],
+    *,
+    max_hops: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
+    """Evaluate active entry/source -> multi-hop sink findings, verified guards, and SSA constant disproofs."""
+    findings: list[dict[str, Any]] = []
+    verified_guards_out: list[dict[str, Any]] = []
+    const_disproofs_out: list[dict[str, Any]] = []
+    unresolved_ext_hits: Counter[str] = Counter()
+    seen_finding_keys: set[tuple[str, str, str, int]] = set()
+
+    # Track incoming intra-repo call-site argument guard & constant status for every callee
+    incoming_calls_count: Counter[str] = Counter()
+    incoming_all_const: dict[str, bool] = {}
+    incoming_common_guards: dict[str, set[str] | None] = {}
+
+    for fn in funcs:
+        # Track active taint state inside `fn` (seeded from `tainted_entry_params` AND explicit source APIs)
+        tainted_vars: set[str] = {
+            fn.params[idx] for idx in fn.tainted_entry_params if idx < len(fn.params)
+        }
+        var_guards: dict[str, set[str]] = {p: set(fn.entry_guards) for p in fn.params}
+        var_const_overwritten: set[str] = set()
+        var_ever_tainted: set[str] = set(tainted_vars)
+        var_concat: dict[str, bool] = {}
+        fn_verified_guards: set[str] = set(fn.entry_guards)
+        had_sink_stmt = False
+        all_sinks_const_overwritten = True
+
+        def _lookup_ext(call: _IrCall) -> dict[str, Any] | None:
+            return ext_summaries.get(call.raw_callee) or ext_summaries.get(call.bare_name)
+
+        def _record_call_to_callees(call: _IrCall) -> tuple[bool, set[str]]:
+            ext = _lookup_ext(call)
+            if ext is not None:
+                role = ext.get("role")
+                if role == "sanitizer":
+                    eg = set(ext.get("guards") or ())
+                    fn_verified_guards.update(eg)
+                    return False, eg
+                if role == "numeric_coercion":
+                    eg = {"escape", "path", "host"}
+                    fn_verified_guards.update(eg)
+                    return False, eg
+
+            callees = resolver.resolve(fn, call)
+            if not callees:
+                if any(av & tainted_vars for av in call.arg_vars):
+                    unresolved_ext_hits[call.raw_callee] += 1
+                any_t = any(av & tainted_vars for av in call.arg_vars)
+                g_int: set[str] | None = None
+                for av in call.arg_vars:
+                    for v in av & tainted_vars:
+                        vg = var_guards.get(v, set())
+                        g_int = set(vg) if g_int is None else (g_int & vg)
+                return any_t, (g_int or set())
+
+            ret_tainted = False
+            inter_san: set[str] | None = None
+
+            for cal in callees:
+                incoming_calls_count[cal.func_id] += 1
+                all_args_c = bool(call.arg_is_const) and all(call.arg_is_const)
+                incoming_all_const[cal.func_id] = incoming_all_const.get(cal.func_id, True) and all_args_c
+
+                # Compute guard intersection across arguments passed to `cal`
+                call_arg_guards: set[str] = set()
+                for idx_a, avs in enumerate(call.arg_vars):
+                    if idx_a < len(call.arg_is_const) and call.arg_is_const[idx_a]:
+                        call_arg_guards |= {"escape", "path", "host"}
+                    else:
+                        for av in avs:
+                            call_arg_guards |= var_guards.get(av, set())
+                prev_cg = incoming_common_guards.get(cal.func_id, None)
+                incoming_common_guards[cal.func_id] = (
+                    set(call_arg_guards) if (cal.func_id not in incoming_common_guards or prev_cg is None) else (prev_cg & call_arg_guards)
+                )
+
+                csum = summaries.get(cal.func_id)
+                if csum is None:
+                    inter_san = set()
+                    continue
+                if csum.return_sanitized_guards:
+                    fn_verified_guards.update(csum.return_sanitized_guards)
+                inter_san = (
+                    set(csum.return_sanitized_guards)
+                    if inter_san is None
+                    else (inter_san & csum.return_sanitized_guards)
+                )
+                for p_idx in csum.param_to_return:
+                    if p_idx < len(call.arg_vars) and (call.arg_vars[p_idx] & tainted_vars):
+                        ret_tainted = True
+
+                # Check if tainted argument enters a multi-hop `ParamSinkFlow` of `cal`!
+                for ps in csum.param_sinks:
+                    if ps.hop_count + 1 > max_hops or ps.param_idx >= len(call.arg_vars):
+                        continue
+                    if ps.param_idx < len(call.arg_is_const) and call.arg_is_const[ps.param_idx]:
+                        continue
+                    tainted_args_here = call.arg_vars[ps.param_idx] & tainted_vars
+                    for tav in tainted_args_here:
+                        if ps.required_guard in var_guards.get(tav, set()):
+                            fn_verified_guards.add(ps.required_guard)
+                            continue
+                        sink_fn = resolver.by_id.get(ps.sink_func_id, cal)
+                        total_hops = ps.hop_count + 1
+                        fkey = (fn.func_id, sink_fn.func_id, ps.sink_kind, ps.sink_line)
+                        if fkey in seen_finding_keys:
+                            continue
+                        seen_finding_keys.add(fkey)
+                        entry_step = {
+                            "symbol": fn.symbol,
+                            "role": "entry_source",
+                            "rel_path": fn.rel_path,
+                            "line": call.line,
+                            "detail": f"tainted '{tav}' passed to {cal.symbol} (arg {ps.param_idx})",
+                        }
+                        findings.append(
+                            {
+                                "violation_kind": "ir_ssa_multihop_taint_to_sink",
+                                "sink_kind": ps.sink_kind,
+                                "sink_signal": ps.sink_signal,
+                                "hop_count": total_hops,
+                                "crosses_jni": False,
+                                "entry_rel_path": fn.rel_path,
+                                "entry_symbol": fn.symbol,
+                                "entry_class": fn.class_name,
+                                "entry_method": fn.method_name,
+                                "entry_start_line": fn.start_line,
+                                "entry_end_line": fn.end_line,
+                                "entry_language": fn.language,
+                                "sink_rel_path": sink_fn.rel_path,
+                                "sink_symbol": sink_fn.symbol,
+                                "sink_class": sink_fn.class_name,
+                                "sink_method": sink_fn.method_name,
+                                "sink_start_line": sink_fn.start_line,
+                                "sink_end_line": sink_fn.end_line,
+                                "sink_line": ps.sink_line,
+                                "sink_language": sink_fn.language,
+                                "guard_note": f"unguarded_{ps.required_guard}_{total_hops}hop",
+                                "witness_chain": [entry_step, *ps.witness_tail],
+                            }
+                        )
+
+            return ret_tainted, (inter_san or set())
+
+        def _apply_guard_call(call: _IrCall, *, is_bool_pred: bool) -> None:
+            ext = _lookup_ext(call)
+            if ext is not None and ext.get("role") in {"validator", "sanitizer"}:
+                eg = set(ext.get("guards") or ())
+                for avs in call.arg_vars:
+                    for av in avs:
+                        var_guards.setdefault(av, set()).update(eg)
+                fn_verified_guards.update(eg)
+                return
+
+            callees = resolver.resolve(fn, call)
+            if not callees:
+                if any(av & tainted_vars for av in call.arg_vars):
+                    unresolved_ext_hits[call.raw_callee] += 1
+                return
+            for arg_i, avs in enumerate(call.arg_vars):
+                inter_g: set[str] | None = None
+                for cal in callees:
+                    csum = summaries.get(cal.func_id)
+                    if csum is None:
+                        inter_g = set()
+                        break
+                    gmap = csum.bool_pred_param_guards if is_bool_pred else csum.validator_param_guards
+                    cg = gmap.get(arg_i, set())
+                    inter_g = set(cg) if inter_g is None else (inter_g & cg)
+                if inter_g:
+                    for av in avs:
+                        var_guards.setdefault(av, set()).update(inter_g)
+                    fn_verified_guards.update(inter_g)
+
+        for st in fn.stmts:
+            if isinstance(st, _AssignStmt):
+                call_tainted = False
+                call_san: set[str] = set()
+                for c in st.calls:
+                    ct, cs = _record_call_to_callees(c)
+                    call_tainted = call_tainted or ct
+                    call_san |= cs
+
+                if st.is_const:
+                    if st.target in var_ever_tainted:
+                        var_const_overwritten.add(st.target)
+                    tainted_vars.discard(st.target)
+                    var_guards[st.target] = {"escape", "path", "host", "auth"}
+                    var_concat[st.target] = False
+                    continue
+
+                is_t = st.source_taint or call_tainted or bool(st.expr_vars & tainted_vars)
+                if is_t:
+                    tainted_vars.add(st.target)
+                    var_ever_tainted.add(st.target)
+                    var_const_overwritten.discard(st.target)
+                else:
+                    tainted_vars.discard(st.target)
+
+                carried: set[str] | None = None
+                for ev in st.expr_vars & tainted_vars:
+                    eg = var_guards.get(ev, set())
+                    carried = set(eg) if carried is None else (carried & eg)
+                eff_g = (carried or set()) | set(st.sanitized_guards) | call_san
+                var_guards[st.target] = eff_g
+                if st.sanitized_guards:
+                    fn_verified_guards.update(st.sanitized_guards)
+                var_concat[st.target] = st.is_dynamic_concat or any(var_concat.get(ev, False) for ev in st.expr_vars)
+
+            elif isinstance(st, _GuardStmt):
+                for gv in st.guarded_vars:
+                    var_guards.setdefault(gv, set()).update(st.guards)
+                if st.guards:
+                    fn_verified_guards.update(st.guards)
+                for gc, truthy in st.guard_calls:
+                    if truthy:
+                        _apply_guard_call(gc, is_bool_pred=True)
+
+            elif isinstance(st, _CallStmt):
+                _apply_guard_call(st.call, is_bool_pred=False)
+                _record_call_to_callees(st.call)
+
+            elif isinstance(st, _SinkStmt):
+                had_sink_stmt = True
+                inline_san = set(st.inline_guards)
+                for ic in st.inline_calls:
+                    _, cs = _record_call_to_callees(ic)
+                    inline_san |= cs
+                if inline_san:
+                    fn_verified_guards.update(inline_san)
+
+                if st.is_const_arg:
+                    continue
+                if st.arg_vars and st.arg_vars.issubset(var_const_overwritten) and not (st.arg_vars & tainted_vars):
+                    continue
+                all_sinks_const_overwritten = False
+
+            elif isinstance(st, _ReturnStmt):
+                for rc in st.ret_calls:
+                    _record_call_to_callees(rc)
+
+        if fn_verified_guards:
+            verified_guards_out.append(
+                {
+                    "rel_path": fn.rel_path,
+                    "start_line": fn.start_line,
+                    "method_name": fn.method_name,
+                    "guards": sorted(fn_verified_guards),
+                }
+            )
+
+        if had_sink_stmt and all_sinks_const_overwritten and var_const_overwritten:
+            const_disproofs_out.append(
+                {
+                    "rel_path": fn.rel_path,
+                    "start_line": fn.start_line,
+                    "method_name": fn.method_name,
+                    "disproof_kind": "const_overwrite",
+                    "overwritten_vars": sorted(var_const_overwritten),
+                }
+            )
+
+    # Propagate universal caller guards / constant-only callers down to non-entry internal sink helpers!
+    vg_by_key: dict[tuple[str, int, str], set[str]] = {
+        (v["rel_path"], v["start_line"], v["method_name"]): set(v["guards"])
+        for v in verified_guards_out
+    }
+    for fn in funcs:
+        if fn.is_entry or incoming_calls_count[fn.func_id] < 1:
+            continue
+        has_local_sink = any(isinstance(s, _SinkStmt) for s in fn.stmts)
+        if not has_local_sink:
+            continue
+        # Closed-world internal helper check (`_`-prefixed, non-exported, or non-entry internal helper with callers)
+        if not fn.is_exported or not fn.is_entry:
+            if incoming_all_const.get(fn.func_id, False) and not fn.is_exported:
+                const_disproofs_out.append(
+                    {
+                        "rel_path": fn.rel_path,
+                        "start_line": fn.start_line,
+                        "method_name": fn.method_name,
+                        "disproof_kind": "const_overwrite",
+                        "overwritten_vars": list(fn.params[:4]),
+                    }
+                )
+            cg = incoming_common_guards.get(fn.func_id)
+            if cg:
+                k = (fn.rel_path, fn.start_line, fn.method_name)
+                vg_by_key.setdefault(k, set()).update(cg)
+
+    merged_vg = [
+        {"rel_path": rel, "start_line": sln, "method_name": mn, "guards": sorted(gs), "py_js": True}
+        for (rel, sln, mn), gs in vg_by_key.items()
+        if gs
+    ]
+    return findings, merged_vg, const_disproofs_out, unresolved_ext_hits
+
+
+_PY_IMPORT_EXTRACT_RE = re.compile(
+    r"^[ \t]*(?:from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+([^#\n]+)|import[ \t]+([A-Za-z0-9_., \t]+))",
+    re.MULTILINE,
+)
+_PY_ACTIVE_PARTICIPANT_RE = re.compile(
+    r"(?:@\s*[A-Za-z_]|\b(?:request|req|Depends|input|argv|environ|subprocess|popen|system|"
+    r"pickle|cPickle|dill|cloudpickle|marshal|yaml|torch|eval|exec|render_template_string|"
+    r"from_string|Template|execute|RawSQL|open|send_file|FileResponse|rmtree|unlink|remove|"
+    r"requests|urlopen|httpx|setattr|__dict__|realpath|commonpath|shlex|escape|secure_filename|"
+    r"SafeLoader|urlparse)\b)"
+)
+
+
+def _select_active_py_files(source_root: Path, py_rels: list[str]) -> list[str]:
+    """Sound closed-world filter: keep `.py` files that are imported anywhere OR contain sources/entries/sinks/guards."""
+    if len(py_rels) <= 40:
+        return py_rels
+
+    raw_by_rel: dict[str, str] = {}
+    imported_tokens: set[str] = set()
+    for rel in py_rels:
+        fp = source_root / rel
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "def " not in txt:
+            continue
+        raw_by_rel[rel] = txt
+        for m in _PY_IMPORT_EXTRACT_RE.finditer(txt):
+            if m.group(1):
+                mod = m.group(1).lstrip(".")
+                if mod:
+                    imported_tokens.add(mod)
+                    imported_tokens.add(mod.rsplit(".", 1)[-1])
+                for item in m.group(2).split(","):
+                    tok = item.strip().split(" as ", 1)[0].strip()
+                    if tok and tok != "*":
+                        imported_tokens.add(tok)
+            elif m.group(3):
+                for item in m.group(3).split(","):
+                    mod = item.strip().split(" as ", 1)[0].strip()
+                    if mod:
+                        imported_tokens.add(mod)
+                        imported_tokens.add(mod.rsplit(".", 1)[-1])
+
+    kept: list[str] = []
+    for rel, txt in raw_by_rel.items():
+        mod_key = _py_module_key_from_rel(rel)
+        stem = Path(rel).stem
+        if (
+            mod_key in imported_tokens
+            or stem in imported_tokens
+            or _PY_ACTIVE_PARTICIPANT_RE.search(txt)
+        ):
+            kept.append(rel)
+    return kept
+
+
+def analyze_py_js_ir_ssa(
+    source_root: Path,
+    py_js_rel_files: list[str],
+    *,
+    max_hops: int = 12,
+    external_summaries: dict[str, dict[str, Any]] | None = None,
+    auto_eig_second_pass: bool = True,
+) -> dict[str, Any]:
+    """Run multi-hop Tarjan SCC IR/SSA taint, guard & constant-disproof analysis across Python and JS/TS."""
+    funcs: list[_IrFunc] = []
+    class_bases: dict[str, list[str]] = {}
+
+    py_only = [r for r in py_js_rel_files if Path(r).suffix.lower() == ".py"]
+    js_only = [r for r in py_js_rel_files if Path(r).suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}]
+    active_py = set(_select_active_py_files(source_root, py_only))
+
+    for rel in py_only:
+        if rel not in active_py:
+            continue
+        fp = source_root / rel
+        if fp.is_file():
+            funcs.extend(_lower_python_file(fp, rel, class_bases))
+    for rel in js_only:
+        fp = source_root / rel
+        if fp.is_file():
+            funcs.extend(_lower_js_ts_file(fp, rel, class_bases))
+
+    if not funcs:
+        return {
+            "findings": [],
+            "verified_guards": [],
+            "ssa_const_disproofs": [],
+            "auto_verified_summaries": {},
+            "external_eig_summaries": [],
+            "stats": {"py_js_functions_lowered": 0, "py_js_sccs": 0},
+        }
+
+    resolver = _CallResolver(funcs, class_bases)
+    idx_of = {f.func_id: i for i, f in enumerate(funcs)}
+
+    # Build call adjacency for Tarjan SCC topological bottom-up ordering
+    adj: list[list[int]] = [[] for _ in range(len(funcs))]
+    for i, fn in enumerate(funcs):
+        seen_c: set[int] = set()
+        for st in fn.stmts:
+            calls_in_st: list[_IrCall] = []
+            if isinstance(st, _AssignStmt):
+                calls_in_st.extend(st.calls)
+            elif isinstance(st, _GuardStmt):
+                calls_in_st.extend(c for c, _ in st.guard_calls)
+            elif isinstance(st, _CallStmt):
+                calls_in_st.append(st.call)
+            elif isinstance(st, _SinkStmt):
+                calls_in_st.extend(st.inline_calls)
+            elif isinstance(st, _ReturnStmt):
+                calls_in_st.extend(st.ret_calls)
+            for c in calls_in_st:
+                for cal in resolver.resolve(fn, c):
+                    j = idx_of.get(cal.func_id)
+                    if j is not None and j != i and j not in seen_c:
+                        seen_c.add(j)
+                        adj[i].append(j)
+
+    # `_tarjan_scc_py` returns SCCs in reverse topological order (callees before callers!)
+    sccs = _tarjan_scc_py(len(funcs), adj)
+
+    def _run_scc_pass(active_ext: dict[str, dict[str, Any]]) -> dict[str, _FuncSummary]:
+        sums: dict[str, _FuncSummary] = {f.func_id: _FuncSummary() for f in funcs}
+        for comp in sccs:
+            max_iter = 1 if len(comp) == 1 else min(6, len(comp) + 2)
+            for _ in range(max_iter):
+                changed = False
+                for f_idx in comp:
+                    fn = funcs[f_idx]
+                    old_s = sums[fn.func_id]
+                    new_s = _solve_single_func_summary(fn, resolver, sums, active_ext, max_hops=max_hops)
+                    if (
+                        new_s.validator_param_guards != old_s.validator_param_guards
+                        or new_s.bool_pred_param_guards != old_s.bool_pred_param_guards
+                        or new_s.return_sanitized_guards != old_s.return_sanitized_guards
+                        or new_s.param_to_return != old_s.param_to_return
+                        or len(new_s.param_sinks) != len(old_s.param_sinks)
+                    ):
+                        sums[fn.func_id] = new_s
+                        changed = True
+                if not changed:
+                    break
+        return sums
+
+    active_ext: dict[str, dict[str, Any]] = dict(external_summaries or {})
+    summaries = _run_scc_pass(active_ext)
+    findings, verified_guards, const_disproofs, unresolved_hits = _evaluate_entry_and_disproofs(
+        funcs, resolver, summaries, active_ext, max_hops=max_hops
+    )
+
+    # Pass 2: Shannon EIG Auto-Verification of External Sanitizer/Validator Calls
+    auto_verified: dict[str, dict[str, Any]] = {}
+    eig_candidates: list[dict[str, Any]] = []
+    for ext_sym, hit_cnt in unresolved_hits.most_common(25):
+        eig_score = round(math.log2(1.0 + hit_cnt) * 0.85, 4)
+        eig_candidates.append({"symbol": ext_sym, "call_sites": hit_cnt, "eig_bits": eig_score})
+        if auto_eig_second_pass and ext_sym not in active_ext:
+            bare_ext = ext_sym.rsplit(".", 1)[-1]
+            cand_spec = _KNOWN_EXTERNAL_SANITIZER_SPECS.get(ext_sym) or _KNOWN_EXTERNAL_SANITIZER_SPECS.get(bare_ext)
+            if cand_spec is not None:
+                ok, _ = verify_external_summary_spec(ext_sym, cand_spec, trust_tier="auto_eig")
+                if ok:
+                    auto_verified[ext_sym] = dict(cand_spec)
+
+    if auto_verified:
+        merged_ext = {**active_ext, **auto_verified}
+        summaries = _run_scc_pass(merged_ext)
+        findings, verified_guards, const_disproofs, _ = _evaluate_entry_and_disproofs(
+            funcs, resolver, summaries, merged_ext, max_hops=max_hops
+        )
+
+    return {
+        "findings": findings,
+        "verified_guards": verified_guards,
+        "ssa_const_disproofs": const_disproofs,
+        "auto_verified_summaries": auto_verified,
+        "external_eig_summaries": eig_candidates,
+        "stats": {
+            "py_js_functions_lowered": len(funcs),
+            "py_js_sccs": len(sccs),
+            "py_js_multihop_findings": len(findings),
+            "py_js_verified_guards": len(verified_guards),
+            "py_js_const_disproofs": len(const_disproofs),
+        },
+    }

@@ -200,10 +200,17 @@ def pair_poiv_gadgets(nodes: list[SurfaceNode]) -> dict[str, Any]:
 # 2. Python High-SNR K3 Violation Checks (Nameless Dominance Guard Aware)
 # ---------------------------------------------------------------------------
 
-def detect_python_k3_violations(code: str, signals: list[str]) -> list[str]:
-    """Deterministic Python K3 explicit violation checks honoring nameless dominance guards."""
+def detect_python_k3_violations(
+    code: str,
+    signals: list[str],
+    *,
+    verified_guards: set[str] | None = None,
+) -> list[str]:
+    """Deterministic Python K3 explicit violation checks honoring nameless & interprocedural dominance guards."""
     viols: list[str] = []
-    has_numeric_narrowing = bool(
+    vg = verified_guards or set()
+    has_escape_guard = "escape" in vg
+    has_numeric_narrowing = has_escape_guard or bool(
         re.search(
             r"\bisinstance\s*\([^)]*(?:int|float|bool|UUID)\b|"
             r"\b(?:int|float|uuid\.UUID)\s*\([^;\n)]+\)",
@@ -229,7 +236,7 @@ def detect_python_k3_violations(code: str, signals: list[str]) -> list[str]:
             viols.append("python_ssti_template_injection")
 
     # 3. CWE-78 Command Injection (`shell=True` or `os.system`/`os.popen` with non-literal)
-    if "command_exec" in signals and not re.search(r"\bshlex\.quote\s*\(", code):
+    if "command_exec" in signals and not has_escape_guard and not re.search(r"\bshlex\.quote\s*\(", code):
         if re.search(r"\bos\.(?:system|popen)\s*\(\s*(?!['\"][^'\"]*['\"]\s*\))", code):
             viols.append("python_shell_command_exec")
         elif re.search(r"\bsubprocess\.\w+\s*\([^)]*\bshell\s*=\s*True\b", code, re.DOTALL):
@@ -244,7 +251,7 @@ def detect_python_k3_violations(code: str, signals: list[str]) -> list[str]:
             viols.append("python_sql_orm_injection")
 
     # 5. CWE-915 Dynamic Attribute / Class-Meta Pollution (`setattr(obj, dyn_k, val)` / `__dict__[dyn_k] = val`)
-    if "dynamic_attr_pollution" in signals:
+    if "dynamic_attr_pollution" in signals and not has_escape_guard:
         has_meta_guard = bool(
             re.search(r"startswith\s*\(\s*['\"]_['\"]\s*\)|__class__|__globals__|__builtins__|ALLOWED_ATTRS|allowlist", code, re.IGNORECASE)
         )

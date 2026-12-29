@@ -1264,7 +1264,7 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append("nio_resolve_missing_is_absolute_guard")
 
     # JS template-literal OS command interpolation without shell sanitization
-    if "command_exec" in signals:
+    if "command_exec" in signals and "escape" not in ssa_verified_guards:
         for jm in _JS_TEMPLATE_EXEC_RE.finditer(code):
             interp_var = jm.group(1)
             prefix = code[: jm.start()]
@@ -1561,7 +1561,7 @@ def evaluate_hoare_k3_logic(
     if any(s in signals for s in ("deserialization_reflect", "template_ssti", "command_exec", "sql_query", "dynamic_attr_pollution", "code_eval")):
         # Only run Python K3 checks when code looks like Python (`def ` / `import ` / `pickle.` / `subprocess.` / `render_template_string` / `setattr(`)
         if re.search(r"\b(?:def\s+|async\s+def\s+|pickle\.|yaml\.|torch\.load|subprocess\.|os\.system|render_template_string|jinja2\.|setattr\s*\(|__dict__)", code):
-            for pv in detect_python_k3_violations(code, signals):
+            for pv in detect_python_k3_violations(code, signals, verified_guards=ssa_verified_guards):
                 if pv not in explicit_violations:
                     explicit_violations.append(pv)
 
@@ -1610,6 +1610,13 @@ def evaluate_hoare_k3_logic(
         elif sig == "mutable_pending_intent" and "pending_intent_immutable" in ssa_verified_guards:
             val = "SATISFIED"
         elif sig == "intent_redirection" and ("uri_grant_cleared" in ssa_verified_guards or "intent_grant_benign_picker" in ssa_verified_guards):
+            val = "SATISFIED"
+        elif ctx.get("py_js_ssa_verified") and (
+            (sig in {"path_file_zip", "path_fs_io", "path_file_upload"} and "path" in ssa_verified_guards)
+            or (sig in {"command_exec", "command_process", "sql_query", "sql_nosql_query", "template_ssti", "code_eval", "xss_dom_html", "dynamic_attr_pollution"} and "escape" in ssa_verified_guards)
+            or (sig in {"ssrf_xxe_network", "postmessage_webview", "electron_ipc"} and "host" in ssa_verified_guards)
+            or (sig == "access_control_gate" and "auth" in ssa_verified_guards)
+        ):
             val = "SATISFIED"
         else:
             m_pred = pred_re.search(code)

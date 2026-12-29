@@ -9,6 +9,7 @@ from typing import Any
 from ..models import SurfaceNode
 from ..rust_bridge import rust_analyze_ir_ssa
 from .comparator_kernel import verify_solver_result
+from .py_js_multihop import analyze_py_js_ir_ssa
 from .solver import _python_analyze_ir_ssa
 
 def _read_lines_slice(root: Path, rel_path: str, start_line: int, end_line: int) -> str:
@@ -90,7 +91,10 @@ def run_ir_ssa_multihop_analysis(
     cand_rels = [
         r for r in rel_files if Path(r).suffix.lower() in {".java", ".kt", ".c", ".cc", ".cpp", ".cxx"}
     ]
-    if not cand_rels:
+    py_js_rels = [
+        r for r in rel_files if Path(r).suffix.lower() in {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+    ]
+    if not cand_rels and not py_js_rels:
         return {
             "edges": [],
             "bundles": [],
@@ -107,28 +111,62 @@ def run_ir_ssa_multihop_analysis(
     exp_list = sorted(exported_classes or ())
     unexp_list = sorted(unexported_classes or ())
 
-    res = rust_analyze_ir_ssa(
-        root,
-        cand_rels,
-        app_package=app_package,
-        exported_classes=exp_list,
-        unexported_classes=unexp_list,
-        max_hops=max_hops,
-        external_summaries=external_summaries,
-        auto_eig_second_pass=auto_eig_second_pass,
-    )
-    backend = "rust_ir_ssa"
-    if res is None:
-        res = _python_analyze_ir_ssa(
+    if cand_rels:
+        res = rust_analyze_ir_ssa(
             root,
             cand_rels,
-            exp_list,
-            unexp_list,
+            app_package=app_package,
+            exported_classes=exp_list,
+            unexported_classes=unexp_list,
             max_hops=max_hops,
             external_summaries=external_summaries,
             auto_eig_second_pass=auto_eig_second_pass,
         )
-        backend = "python_ir_ssa_fallback"
+        backend = "rust_ir_ssa"
+        if res is None:
+            res = _python_analyze_ir_ssa(
+                root,
+                cand_rels,
+                exp_list,
+                unexp_list,
+                max_hops=max_hops,
+                external_summaries=external_summaries,
+                auto_eig_second_pass=auto_eig_second_pass,
+            )
+            backend = "python_ir_ssa_fallback"
+    else:
+        res = {
+            "findings": [],
+            "verified_guards": [],
+            "ssa_const_disproofs": [],
+            "jni_links": [],
+            "boundary_contracts": [],
+            "external_eig_summaries": [],
+            "auto_verified_summaries": {},
+            "stats": {"functions_lowered": 0},
+        }
+        backend = "py_js_ir_ssa"
+
+    if py_js_rels:
+        pj_res = analyze_py_js_ir_ssa(
+            root,
+            py_js_rels,
+            max_hops=max_hops,
+            external_summaries=external_summaries,
+            auto_eig_second_pass=auto_eig_second_pass,
+        )
+        res["findings"] = list(res.get("findings") or []) + list(pj_res.get("findings") or [])
+        res["verified_guards"] = list(res.get("verified_guards") or []) + list(pj_res.get("verified_guards") or [])
+        res["ssa_const_disproofs"] = list(res.get("ssa_const_disproofs") or []) + list(pj_res.get("ssa_const_disproofs") or [])
+        res["external_eig_summaries"] = list(res.get("external_eig_summaries") or []) + list(pj_res.get("external_eig_summaries") or [])
+        merged_auto = dict(res.get("auto_verified_summaries") or {})
+        merged_auto.update(pj_res.get("auto_verified_summaries") or {})
+        res["auto_verified_summaries"] = merged_auto
+        st_merged = dict(res.get("stats") or {})
+        pj_stats = pj_res.get("stats") or {}
+        st_merged.update(pj_stats)
+        st_merged["functions_lowered"] = int(st_merged.get("functions_lowered", 0)) + int(pj_stats.get("py_js_functions_lowered", 0))
+        res["stats"] = st_merged
 
     # Trusted Comparator Kernel boundary: independently verify solver findings & auto summaries
     user_ext_syms = set((external_summaries or {}).keys())
@@ -154,6 +192,8 @@ def run_ir_ssa_multihop_analysis(
                     if g not in cur_vg:
                         cur_vg.append(g)
                 target_vg.has_guard_check = True
+                if vg.get("py_js"):
+                    target_vg.context["py_js_ssa_verified"] = True
 
     # 1. Apply SSA disproofs (constant overwrite OR mutually-exclusive / dead-predicate infeasible path)
     for disp in res.get("ssa_const_disproofs") or ():
@@ -225,6 +265,9 @@ def run_ir_ssa_multihop_analysis(
         if vkind not in s_viols:
             s_viols.append(vkind)
 
+        if entry_node.language in {"python", "js", "ts"} and entry_node.context.get("materialized_by_ir_ssa"):
+            entry_node.context["exported"] = True
+            entry_node.context["is_web_entry"] = True
         if crosses_jni:
             if "jni_bridge" not in entry_node.signals:
                 entry_node.signals.append("jni_bridge")
