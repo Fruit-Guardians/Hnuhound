@@ -221,5 +221,75 @@ public class XmlService {
             self.assertEqual(pv["new_violations"], [])
 
 
+    def test_v2161_blind_bench_fp_fixes_php_const_callback_c_null_and_segmented_memcpy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. PHP constant literal call_user_func_array([$this, 'catchWarning'], ...) vs dynamic call_user_func($cb, ...)
+            (root / "Mail.php").write_text(
+                """<?php
+class Mail {
+    public function safeDispatch($host) {
+        set_error_handler(function () {
+            call_user_func_array([$this, 'catchWarning'], func_get_args());
+        });
+        return $host;
+    }
+    public function dynamicDispatch($html, $cb) {
+        if (is_callable($cb)) {
+            return call_user_func($cb, $html);
+        }
+        return $html;
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            # 2. C safe local-malloc NULL check + assert(line) & bounded two-pass segmented memcpy
+            (root / "proxy.c").write_text(
+                """#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#define MAX_BUF 4096
+char *copy_arg(const char *line, int *match) {
+    char *p;
+    assert(line);
+    p = (char *)safemalloc(16);
+    if (!p) return NULL;
+    memcpy(p, line, 15);
+    p[15] = '\0';
+    return p;
+}
+int read_seg(int fd, char **out) {
+    size_t whole_len = 0;
+    size_t seg_len = 32;
+    for (int i = 0; i < 4; i++) {
+        whole_len += seg_len;
+        if (whole_len > MAX_BUF) {
+            return -1;
+        }
+    }
+    *out = (char *)safemalloc(whole_len + 1);
+    if (!*out) return -1;
+    whole_len = 0;
+    for (int i = 0; i < 4; i++) {
+        memcpy(*out + whole_len, "abc", seg_len);
+        whole_len += seg_len;
+    }
+    return (int)whole_len;
+}
+""",
+                encoding="utf-8",
+            )
+            out = run_preprocess(root, languages="all", use_git_churn=False)
+            by_name = {n.method_name: n for n in out["nodes"]}
+            if "safeDispatch" in by_name:
+                self.assertNotIn("code_eval", by_name["safeDispatch"].signals)
+            self.assertIn("dynamicDispatch", by_name)
+            self.assertIn("code_eval", by_name["dynamicDispatch"].signals)
+            if "copy_arg" in by_name:
+                self.assertNotIn("partial_null_guard_deref", by_name["copy_arg"].logic_verdict.get("explicit_violations", []))
+            if "read_seg" in by_name:
+                self.assertNotIn("ir_ssa_ida_unbounded_memcpy", by_name["read_seg"].logic_verdict.get("explicit_violations", []))
+
 if __name__ == "__main__":
     unittest.main()

@@ -1130,8 +1130,25 @@ _C_PTR_PARAM_RE = re.compile(r"\b(?:const\s+)?(?:unsigned\s+)?(?:char|uint8_t|vo
 _GRADLE_TEMPLATE_EXPORT_RE = re.compile(r"fromResources?\s*\([^;\n)]{1,120}\.gradle\.tmpl['\"]")
 
 
+def _is_c_param_null_checked(param: str, text: str) -> bool:
+    ep = re.escape(param)
+    return bool(
+        re.search(
+            rf"(?:(?<![>.])\b{ep}\s*(?:==|!=)\s*(?:NULL|nullptr|0)\b|"
+            rf"(?:NULL|nullptr|0)\s*(?:==|!=)\s*(?<![>.])\b{ep}\b|"
+            rf"!\s*(?<![>.])\b{ep}\b|"
+            rf"if\s*\(\s*(?<![>.])\b{ep}\s*\)|"
+            rf"\bassert\s*\(\s*(?<![>.])\b{ep}\b)",
+            text,
+        )
+    )
+
+
+_C_ANY_PTR_PARAM_RE = re.compile(r"\b(?:struct\s+)?[A-Za-z_]\w*\s*\*+\s*([A-Za-z_]\w*)\b")
+
+
 def _has_c_partial_null_guard_deref(code: str) -> bool:
-    """Detect C functions that NULL-check some pointer precondition yet dereference an unchecked pointer param."""
+    """Detect C functions that NULL-check some pointer param precondition yet dereference an unchecked pointer param."""
     brace = code.find("{")
     if brace == -1:
         return False
@@ -1141,20 +1158,38 @@ def _has_c_partial_null_guard_deref(code: str) -> bool:
         return False
     if not re.search(r"\b(?:NULL|nullptr)\b", body):
         return False
+    # True partial-guard asymmetry requires at least one pointer param (struct or char*) to be explicitly NULL-checked.
+    paren_start = header.rfind("(")
+    param_list = header[paren_start + 1 :] if paren_start != -1 else header
+    all_ptr_params = _C_ANY_PTR_PARAM_RE.findall(param_list)
+    checked_params = {p for p in all_ptr_params if _is_c_param_null_checked(p, body)}
+    if not checked_params:
+        return False
     for p in ptr_params:
         sink_m = re.search(rf"\b(?:strlen|strcpy|strncpy|strcat|strdup|cJSON_strdup|memcpy|strcmp)\s*\([^;\n]*(?<![>.])\b{re.escape(p)}\b", body)
         if sink_m is None:
             continue
         prefix = body[: sink_m.start()]
-        guarded = bool(
-            re.search(
-                rf"(?:(?<![>.])\b{re.escape(p)}\s*(?:==|!=)\s*(?:NULL|nullptr|0)\b|(?:NULL|nullptr|0)\s*(?:==|!=)\s*(?<![>.])\b{re.escape(p)}\b|!\s*(?<![>.])\b{re.escape(p)}\b|if\s*\(\s*(?<![>.])\b{re.escape(p)}\s*\))",
-                prefix,
-            )
-        )
-        if not guarded:
+        if not _is_c_param_null_checked(p, prefix):
             return True
     return False
+
+
+def _is_bounded_total_alloc_segmented_memcpy(code: str) -> bool:
+    """Detect safe C two-pass segmented copy: cap total <= MAX, alloc(total [+ 1]), reset total = 0, memcpy segments."""
+    cap_m = re.search(
+        r"if\s*\(\s*([A-Za-z_]\w*)\s*(?:>|>=)\s*([A-Z][A-Z0-9_]{2,}|\d+)\s*\)\s*(?:\{[^\}]{0,220}|[^;\n]{0,120})\b(?:goto|return|break)\b",
+        code,
+        re.DOTALL,
+    )
+    if not cap_m:
+        return False
+    total_var = cap_m.group(1)
+    et = re.escape(total_var)
+    has_alloc = bool(re.search(rf"\b(?:safe|x)?(?:m|c|re)alloc\s*\([^;\n]*\b{et}\b", code))
+    has_reset = bool(re.search(rf"\b{et}\s*=\s*0\s*;", code))
+    has_seg_copy = bool(re.search(rf"\bmemcpy\s*\([^;\n]*\+\s*{et}\b", code))
+    return has_alloc and has_reset and has_seg_copy
 
 
 def _has_php_mvc_idor_param_mismatch(code: str) -> bool:
@@ -1504,6 +1539,8 @@ def evaluate_hoare_k3_logic(
             causal.causal_path_linked = False
             causal.ace = -0.30
     for sv in ssa_viols:
+        if sv == "ir_ssa_ida_unbounded_memcpy" and "cold_path_loop_overflow" not in explicit_violations and _is_bounded_total_alloc_segmented_memcpy(code):
+            continue
         if sv not in explicit_violations:
             explicit_violations.append(sv)
 

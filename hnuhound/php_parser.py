@@ -36,7 +36,10 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "code_eval",
         25.0,
         re.compile(
-            r"\b(?:eval|assert|create_function|call_user_func|call_user_func_array)\s*\(|"
+            r"\b(?:eval|assert|create_function)\s*\(|"
+            r"\bcall_user_func(?:_array)?\s*\(\s*(?!"
+            r"['\"][A-Za-z0-9_\\:]+['\"]\s*(?:,|\))|"
+            r"(?:\[|array\s*\()\s*(?:\$this|self::class|static::class|['\"][A-Za-z0-9_\\]+['\"])\s*,\s*['\"][A-Za-z0-9_]+['\"]\s*(?:\]|\)))|"
             r"\bpreg_replace\s*\([^;\n]{1,120}/[a-z]*e[a-z]*['\"]"
         ),
     ),
