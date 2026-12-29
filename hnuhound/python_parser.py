@@ -130,7 +130,7 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "argument_injection",
         24.0,
         re.compile(
-            r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe))\s*\(\s*\[\s*['\"](?:[^'\"]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]|"
+            r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe)|(?:asyncio\.)?create_subprocess_exec)\s*\(\s*(?:\*\s*[\(\[]\s*|\[\s*)?(?:['\"](?:[^'\"]*[/\\])?(?:git|g?tar|bsdtar|rsync|scp|ssh|sftp|curl|wget|zip|7z[ar]?|g?find)(?:\.exe)?['\"]|(?:GIT|TAR|RSYNC|SCP|SSH|SFTP|CURL|WGET|FIND)_(?:BIN|CMD|EXE|PATH)\b|(?:git|tar|rsync|scp|ssh|sftp|curl|wget|find)_(?:bin|cmd|exe|path)\b)|"
             r"\bgit\.(?:clone|fetch|pull|push|ls_remote|archive|remote)\s*\("
         ),
     ),
@@ -231,14 +231,22 @@ def _filter_python_signals(code: str, *, active_signal_mask: int | None = None) 
             ):
                 continue
         elif name == "argument_injection":
-            # Exclude read-only / non-URL `git.remote("get-url"|"show"|"prune"|"rm"|"rename"|"update", ...)`
-            has_non_remote_sink = bool(
-                re.search(
-                    r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe))\s*\(\s*\[\s*['\"](?:[^'\"]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]|"
-                    r"\bgit\.(?:clone|fetch|pull|push|ls_remote|archive)\s*\(",
+            # Exclude read-only `git.remote(...)` non-URL subcommands and OpenSSH `-G` dry-run config dumps
+            non_remote_matches = list(
+                re.finditer(
+                    r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe)|(?:asyncio\.)?create_subprocess_exec)\s*\(\s*(?:\*\s*[\(\[]\s*|\[\s*)?(?:['\"](?:[^'\"]*[/\\])?(?:git|g?tar|bsdtar|rsync|scp|ssh|sftp|curl|wget|zip|7z[ar]?|g?find)(?:\.exe)?['\"]|(?:GIT|TAR|RSYNC|SCP|SSH|SFTP|CURL|WGET|FIND)_(?:BIN|CMD|EXE|PATH)\b|(?:git|tar|rsync|scp|ssh|sftp|curl|wget|find)_(?:bin|cmd|exe|path)\b)",
                     code,
                 )
             )
+            has_active_cli_sink = False
+            for m_cli in non_remote_matches:
+                window = code[m_cli.start() : m_cli.end() + 180]
+                if re.search(r"['\"](?:[^'\"]*[/\\])?ssh(?:\.exe)?['\"]|\bSSH_(?:BIN|CMD|EXE|PATH)\b|\bssh_(?:bin|cmd|exe|path)\b", m_cli.group(0)):
+                    if re.search(r"['\"]-G['\"]", window):
+                        continue
+                has_active_cli_sink = True
+                break
+            has_git_wrapper = bool(re.search(r"\bgit\.(?:clone|fetch|pull|push|ls_remote|archive)\s*\(", code))
             has_url_remote = bool(
                 re.search(r"\bgit\.remote\s*\(", code)
                 and (
@@ -246,7 +254,7 @@ def _filter_python_signals(code: str, *, active_signal_mask: int | None = None) 
                     or re.search(r"\bscmd\s*=\s*['\"](?:add|set-url)['\"]", code)
                 )
             )
-            if not (has_non_remote_sink or has_url_remote):
+            if not (has_active_cli_sink or has_git_wrapper or has_url_remote):
                 continue
         signals.append(name)
     return signals

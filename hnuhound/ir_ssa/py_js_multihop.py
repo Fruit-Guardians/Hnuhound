@@ -165,6 +165,132 @@ _CWE88_SENSITIVE_BINS: frozenset[str] = frozenset(
     {"git", "tar", "rsync", "scp", "ssh", "curl", "wget", "zip", "7z", "find"}
 )
 
+_CWE88_BIN_ALIASES: dict[str, str] = {
+    "git": "git",
+    "tar": "tar",
+    "gtar": "tar",
+    "bsdtar": "tar",
+    "rsync": "rsync",
+    "scp": "scp",
+    "ssh": "ssh",
+    "sftp": "ssh",
+    "curl": "curl",
+    "wget": "wget",
+    "zip": "zip",
+    "7z": "7z",
+    "7za": "7z",
+    "7zr": "7z",
+    "find": "find",
+    "gfind": "find",
+}
+
+_CWE88_BIN_VAR_RE = re.compile(
+    r"^(?:(GIT|TAR|RSYNC|SCP|SSH|SFTP|CURL|WGET|FIND)_(?:BIN|CMD|EXE|PATH)|"
+    r"(git|tar|rsync|scp|ssh|sftp|curl|wget|find)(?:Bin|Cmd|Exe|Path|_(?:bin|cmd|exe|path)))$"
+)
+
+# Literal flags whose immediately following single scalar argument is consumed as passive data
+_CWE88_SAFE_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "git": frozenset({"-C", "--git-dir", "--work-tree", "-b", "--branch", "--depth", "-m", "--message", "--author", "--format"}),
+    "tar": frozenset({"-f", "--file", "-C", "--directory", "--exclude", "--owner", "--group", "--mode", "--mtime"}),
+    "rsync": frozenset({"--exclude", "--include", "--exclude-from", "--include-from", "--port", "--timeout", "--contimeout", "--bwlimit", "--chmod", "--chown", "--max-size", "--min-size", "--log-file"}),
+    "curl": frozenset({"-X", "--request", "-H", "--header", "-A", "--user-agent", "-e", "--referer", "-b", "--cookie", "-m", "--max-time", "--connect-timeout", "--retry", "-u", "--user", "--data-raw", "--data-urlencode", "-w", "--write-out", "--proto"}),
+    "wget": frozenset({"-U", "--user-agent", "--header", "-T", "--timeout", "-t", "--tries", "--referer"}),
+    "ssh": frozenset({"-p", "-l", "-i", "-b", "-c", "-m", "-D", "-L", "-R", "-W", "-E"}),
+    "scp": frozenset({"-P", "-i", "-c", "-l"}),
+    "find": frozenset({"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-type", "-maxdepth", "-mindepth", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-newer", "-size", "-perm", "-user", "-group", "-uid", "-gid", "-links", "-inum", "-printf"}),
+}
+
+# Literal flags whose immediately following dynamic value IS an executable/config/file-write sink
+_CWE88_DANGEROUS_SINK_FLAGS: dict[str, frozenset[str]] = {
+    "git": frozenset({"-c", "--upload-pack", "--receive-pack", "--exec", "-u"}),
+    "tar": frozenset({"-I", "--use-compress-program", "--to-command", "--checkpoint-action", "--rsh-command"}),
+    "rsync": frozenset({"-e", "--rsh", "--rsync-path", "--config"}),
+    "ssh": frozenset({"-o", "-F", "-S"}),
+    "scp": frozenset({"-o", "-F", "-S"}),
+    "curl": frozenset({"-K", "--config", "-o", "--output", "-T", "--upload-file"}),
+    "wget": frozenset({"--config", "-O", "--output-document", "--post-file", "-i", "--input-file"}),
+    "find": frozenset({"-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fls"}),
+    "zip": frozenset({"-TT", "--unzip-command"}),
+}
+
+_CWE88_DANGEROUS_INLINE_FLAG_RE: dict[str, re.Pattern[str]] = {
+    "git": re.compile(r"(?:--(?:upload-pack|receive-pack|exec|config)|-c|-u)"),
+    "tar": re.compile(r"(?:--(?:checkpoint-action|to-command|use-compress-program|rsh-command)|-I)"),
+    "rsync": re.compile(r"(?:--(?:rsh|rsync-path|config)|-e)"),
+    "ssh": re.compile(r"(?:ProxyCommand|LocalCommand|-[oFS])"),
+    "scp": re.compile(r"(?:ProxyCommand|LocalCommand|-[oFS])"),
+    "curl": re.compile(r"(?:--(?:config|output|upload-file)|-[KoT])"),
+    "find": re.compile(r"(?:-(?:exec|execdir|ok|okdir|delete|fprint))"),
+}
+
+
+def _normalize_cwe88_binary_name(raw_name: str, str_consts: dict[str, str] | None = None) -> str:
+    s = raw_name.strip()
+    if not s:
+        return ""
+    if (s[0] in {"'", '"'} and s[-1] == s[0]) and len(s) >= 2:
+        lit = s[1:-1]
+    elif str_consts and s in str_consts:
+        lit = str_consts[s]
+    else:
+        m_var = _CWE88_BIN_VAR_RE.match(s)
+        if not m_var:
+            return ""
+        lit = (m_var.group(1) or m_var.group(2) or "").lower()
+    base = lit.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return _CWE88_BIN_ALIASES.get(base, "")
+
+
+def _is_cwe88_safe_value_flag(bin_base: str, flag_lit: str) -> bool:
+    if flag_lit in _CWE88_SAFE_VALUE_FLAGS.get(bin_base, ()):
+        return True
+    if bin_base == "tar" and re.fullmatch(r"-[A-Za-z0-9]*[fC]", flag_lit):
+        return True
+    return False
+
+
+def _infer_nameless_cwe88_option_validator_guards(body_src: str) -> set[str]:
+    """Namelessly infer complete binary-specific `opt_flags:<bin>` or universal `opt_flags` from a validator body."""
+    guards: set[str] = set()
+    # 1. Universal leading-dash rejection on options (`opt.startswith("-")` / `opt.startsWith('-')`)
+    if re.search(r"\.(?:startswith|startsWith)\s*\(\s*['\"]-['\"]\s*\)", body_src) and not re.search(
+        r"lstrip\s*\(\s*['\"]-['\"]", body_src
+    ):
+        # Make sure it's rejecting `-`, not stripping it
+        if not re.search(r"--(?:checkpoint|upload-pack|rsh|config|exec)", body_src):
+            guards.add("opt_nodash")
+    # 2. git: `--upload-pack` / `unsafe_options`
+    if re.search(r"upload-pack|unsafe_option", body_src):
+        if re.search(r"['\"]-c['\"]|protocol[^;\n]{0,40}allow|lstrip\s*\(\s*['\"]-['\"]|unsafe_option", body_src):
+            guards.add("opt_flags:git")
+    # 3. tar: requires BOTH `--checkpoint` / `--checkpoint-action` AND `--to-command` + (`--use-compress-program` or `-I`)
+    if re.search(r"checkpoint", body_src) and re.search(r"to-command", body_src) and re.search(
+        r"use-compress-program|['\"]-I['\"]", body_src
+    ):
+        guards.add("opt_flags:tar")
+    # 4. rsync: requires BOTH (`--rsh` or `-e`) AND `--rsync-path`
+    if re.search(r"(?:--rsh|['\"]-e['\"])", body_src) and re.search(r"rsync-path", body_src):
+        guards.add("opt_flags:rsync")
+    # 5. ssh / scp: requires BOTH (`ProxyCommand` or `-o`) AND `-F`
+    if re.search(r"(?:ProxyCommand|['\"]-o['\"])", body_src, re.IGNORECASE) and re.search(r"['\"]-F['\"]", body_src):
+        guards.add("opt_flags:ssh")
+        if re.search(r"['\"]-S['\"]", body_src):
+            guards.add("opt_flags:scp")
+    # 6. curl: requires BOTH (`--config` or `-K`) AND (`--output` or `-o` or `--upload-file` or `-T`)
+    if re.search(r"(?:--config|['\"]-K['\"])", body_src) and re.search(
+        r"(?:--output|['\"]-o['\"]|--upload-file|['\"]-T['\"])", body_src
+    ):
+        guards.add("opt_flags:curl")
+    # 7. find: requires BOTH `-exec` (covering `-execdir` or prefix `-exec`) AND (`-delete` or `-ok`)
+    if re.search(r"-exec", body_src) and (
+        re.search(r"-execdir|(?:startswith|startsWith)\s*\(\s*['\"]-exec['\"]|/\^-exec", body_src)
+    ) and re.search(r"-(?:delete|ok)\b", body_src):
+        guards.add("opt_flags:find")
+    return guards
+
 
 @dataclass(slots=True)
 class _Cwe88Sink:
@@ -336,12 +462,29 @@ def _py_expr_is_dynamic_concat(node: ast.AST | None) -> bool:
     return False
 
 
+def _py_expr_is_anchored_path_prefix(node: ast.AST | None) -> bool:
+    """True when `node` syntactically guarantees a leading `/` or `./` prefix (cannot start with `-` or `host:`)."""
+    if node is None:
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+            if node.left.value.startswith(("/", "./", ".\\")):
+                return True
+    if isinstance(node, ast.JoinedStr) and node.values:
+        v0 = node.values[0]
+        if isinstance(v0, ast.Constant) and isinstance(v0.value, str) and v0.value.startswith(("/", "./", ".\\")):
+            return True
+    return False
+
+
 def _py_inline_sanitizer_guards(node: ast.AST | None) -> tuple[set[str], set[str]]:
     """Return `(sanitized_guard_domains, alias_origin_vars)` for built-in Python sanitizers/transforms."""
     if node is None:
         return set(), set()
     guards: set[str] = set()
     origins: set[str] = set()
+    if _py_expr_is_anchored_path_prefix(node):
+        guards |= {"opt_nodash", "opt_path_anchored"}
     for sub in ast.walk(node):
         if not isinstance(sub, ast.Call):
             continue
@@ -351,14 +494,23 @@ def _py_inline_sanitizer_guards(node: ast.AST | None) -> tuple[set[str], set[str
         for a in sub.args:
             arg_names |= _py_collect_names(a)
         if fn in {"int", "float", "bool", "uuid.UUID", "UUID"}:
-            guards |= {"escape", "path", "host"}
+            guards |= {"escape", "path", "host", "opt_nodash"}
         elif bare in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
             guards |= {"escape", "ssti_sandbox"}
         elif fn in {"shlex.quote", "pipes.quote", "html.escape", "markupsafe.escape", "cgi.escape"}:
             guards.add("escape")
         elif fn in {"os.path.basename", "posixpath.basename", "ntpath.basename", "werkzeug.utils.secure_filename", "secure_filename"}:
             guards.add("path")
-        elif fn in {"os.path.realpath", "os.path.abspath", "os.path.normpath", "urlparse", "urllib.parse.urlparse"} or bare in {"resolve", "realpath"}:
+        elif fn in {"os.path.realpath", "os.path.abspath"} or bare in {"resolve", "realpath"}:
+            guards |= {"opt_nodash", "opt_path_anchored"}
+            origins |= arg_names
+            if isinstance(sub.func, ast.Attribute):
+                origins |= _py_collect_names(sub.func.value)
+        elif fn in {"os.path.join", "posixpath.join"} and sub.args:
+            a0 = sub.args[0]
+            if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and a0.value.startswith(("/", "./")):
+                guards |= {"opt_nodash", "opt_path_anchored"}
+        elif fn in {"os.path.normpath", "urlparse", "urllib.parse.urlparse"}:
             origins |= arg_names
             if isinstance(sub.func, ast.Attribute):
                 origins |= _py_collect_names(sub.func.value)
@@ -623,51 +775,102 @@ def _py_classify_sink_call(
     return None
 
 
+def _py_expr_has_host_colon_template(node: ast.AST | None) -> bool:
+    """True when `node` formats `<host>:<remote>` (e.g. `f"{host}:{path}"` or `host + ":" + path`)."""
+    if isinstance(node, ast.JoinedStr):
+        return any(isinstance(v, ast.Constant) and isinstance(v.value, str) and ":" in v.value for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        src = ast.unparse(node) if hasattr(ast, "unparse") else ""
+        return '":"' in src or "':'" in src
+    return False
+
+
 def _py_extract_cwe88_sink(
     call_node: ast.Call,
     *,
     local_str_consts: dict[str, str],
     local_const_names: set[str],
     fn_kwarg_name: str,
+    local_built_flag_lists: set[str] | None = None,
 ) -> _Cwe88Sink | None:
-    """Extract structured CWE-88 obligations for non-shell CLI invocations and `.git.<subcmd>` wrappers."""
+    """Extract binary-specific CWE-88 obligations for non-shell CLI invocations and `.git.<subcmd>` wrappers."""
     fn = _py_dotted_name(call_node.func)
     if not fn:
         return None
     bare = fn.rsplit(".", 1)[-1]
     ln = getattr(call_node, "lineno", 1)
     kw_map = {kw.arg: kw.value for kw in call_node.keywords if kw.arg}
+    built_lists = local_built_flag_lists or set()
 
     def _is_const_expr(n: ast.AST | None) -> bool:
         if _py_is_const_node(n):
             return True
         return isinstance(n, ast.Name) and (n.id in local_const_names or n.id in local_str_consts)
 
-    # Form A: Non-shell `subprocess.run(["git"|"tar"|..., ...])` / `os.execv*` / `os.spawnv*`
-    if (
+    def _lit_str(n: ast.AST | None) -> str | None:
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            return n.value
+        if isinstance(n, ast.Name) and n.id in local_str_consts:
+            return local_str_consts[n.id]
+        return None
+
+    is_subproc_vec = (
         fn.startswith("subprocess.") and bare in {"Popen", "run", "call", "check_call", "check_output"}
     ) or (
         fn.startswith("os.") and bare in {"execv", "execve", "execvp", "execvpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"}
-    ):
+    )
+    is_asyncio_exec = bare == "create_subprocess_exec" and fn in {"asyncio.create_subprocess_exec", "create_subprocess_exec"}
+
+    # Form A: Non-shell `subprocess.run([...])`, `["tar", ...] + extra`, `os.execv*`, & `asyncio.create_subprocess_exec(...)`
+    if is_subproc_vec or is_asyncio_exec:
         sh = kw_map.get("shell")
         if isinstance(sh, ast.Constant) and sh.value is True:
             return None
-        a0 = call_node.args[0] if call_node.args else kw_map.get("args")
-        if not isinstance(a0, (ast.List, ast.Tuple)) or not a0.elts:
+
+        raw_elts: list[ast.AST] = []
+        appended_bags: list[set[str]] = []
+
+        if is_asyncio_exec:
+            for a_node in call_node.args:
+                if isinstance(a_node, ast.Starred) and isinstance(a_node.value, (ast.Tuple, ast.List)):
+                    raw_elts.extend(a_node.value.elts)
+                else:
+                    raw_elts.append(a_node)
+        else:
+            a0 = call_node.args[0] if call_node.args else kw_map.get("args")
+            # Unwrap `["tar", "-cf", out] + dynamic_files`
+            while isinstance(a0, ast.BinOp) and isinstance(a0.op, ast.Add):
+                if isinstance(a0.right, (ast.List, ast.Tuple)):
+                    raw_elts = list(a0.right.elts) + raw_elts
+                else:
+                    rvs = _py_collect_names(a0.right)
+                    if rvs:
+                        appended_bags.append(rvs)
+                a0 = a0.left
+            if not isinstance(a0, (ast.List, ast.Tuple)) or not a0.elts:
+                return None
+            raw_elts = list(a0.elts) + raw_elts
+
+        if not raw_elts:
             return None
-        e0 = a0.elts[0]
-        if not (isinstance(e0, ast.Constant) and isinstance(e0.value, str)):
-            return None
-        bin_base = e0.value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+        e0 = raw_elts[0]
+        e0_lit = _lit_str(e0)
+        if e0_lit is not None:
+            bin_base = _normalize_cwe88_binary_name(f'"{e0_lit}"', local_str_consts)
+        elif isinstance(e0, ast.Name):
+            bin_base = _normalize_cwe88_binary_name(e0.id, local_str_consts)
+        else:
+            bin_base = ""
         if bin_base not in _CWE88_SENSITIVE_BINS:
             return None
-        elts = a0.elts[1:]
-        subcmd = ""
-        if elts:
-            if isinstance(elts[0], ast.Constant) and isinstance(elts[0].value, str):
-                subcmd = elts[0].value
-            elif isinstance(elts[0], ast.Name) and elts[0].id in local_str_consts:
-                subcmd = local_str_consts[elts[0].id]
+
+        elts = raw_elts[1:]
+        lit_tokens = [_lit_str(x) for x in elts]
+        # OpenSSH `ssh -G` is a read-only config dump that never connects or executes ProxyCommand/LocalCommand
+        if bin_base == "ssh" and "-G" in lit_tokens:
+            return None
+
+        subcmd = lit_tokens[0] if (lit_tokens and lit_tokens[0] is not None and not lit_tokens[0].startswith("-")) else ""
         if bin_base == "git" and subcmd and subcmd not in {"clone", "fetch", "pull", "push", "ls-remote", "archive", "remote"}:
             return None
 
@@ -675,39 +878,132 @@ def _py_extract_cwe88_sink(
         opt_bags: list[set[str]] = []
         post_delim_pos: list[set[str]] = []
         all_dyn_pos: list[set[str]] = []
+        all_dyn_nodes: list[tuple[ast.AST, set[str]]] = []
         seen_delim = False
+        consume_next_safe_val = False
+        consume_next_danger_val = False
+        has_curl_proto_lock = False
+
         for idx_e, elt in enumerate(elts):
-            if isinstance(elt, ast.Constant) and elt.value == "--":
+            lit_v = lit_tokens[idx_e]
+            if lit_v == "--":
                 seen_delim = True
+                consume_next_safe_val = False
+                consume_next_danger_val = False
                 continue
             if idx_e == 0 and subcmd:
                 continue
+
+            if not seen_delim and lit_v is not None:
+                if bin_base == "curl" and (lit_v == "--proto" or lit_v.startswith("--proto=")):
+                    has_curl_proto_lock = True
+                if consume_next_safe_val or consume_next_danger_val:
+                    consume_next_safe_val = False
+                    consume_next_danger_val = False
+                    continue
+                if lit_v in _CWE88_DANGEROUS_SINK_FLAGS.get(bin_base, ()):
+                    consume_next_danger_val = True
+                    continue
+                if _is_cwe88_safe_value_flag(bin_base, lit_v):
+                    consume_next_safe_val = True
+                    continue
+                continue
+
+            # In `find`, value-consuming predicates like `-name <pat>` can appear anywhere
+            if bin_base == "find" and lit_v is not None:
+                if consume_next_safe_val or consume_next_danger_val:
+                    consume_next_safe_val = False
+                    consume_next_danger_val = False
+                    continue
+                if lit_v in _CWE88_DANGEROUS_SINK_FLAGS["find"]:
+                    consume_next_danger_val = True
+                    continue
+                if _is_cwe88_safe_value_flag("find", lit_v):
+                    consume_next_safe_val = True
+                    continue
+                continue
+
             if isinstance(elt, ast.Starred):
+                consume_next_safe_val = False
+                consume_next_danger_val = False
+                if isinstance(elt.value, ast.Name) and (elt.value.id in local_const_names or elt.value.id in built_lists):
+                    continue
                 vs = _py_collect_names(elt.value)
                 if vs:
-                    if not seen_delim:
+                    if not seen_delim or bin_base == "find":
                         unsep.append(vs)
                         opt_bags.append(vs)
                     else:
                         post_delim_pos.append(vs)
                     all_dyn_pos.append(vs)
+                    all_dyn_nodes.append((elt.value, vs))
             elif not _is_const_expr(elt):
+                ig_elt, _ = _py_inline_sanitizer_guards(elt)
                 vs = _py_collect_names(elt)
+                if consume_next_danger_val:
+                    consume_next_danger_val = False
+                    if vs:
+                        opt_bags.append(vs)
+                    continue
+                if consume_next_safe_val:
+                    prev_lit = lit_tokens[idx_e - 1] if idx_e >= 1 else ""
+                    consume_next_safe_val = False
+                    if (
+                        bin_base == "tar"
+                        and prev_lit
+                        and (prev_lit in {"-f", "--file"} or re.fullmatch(r"-[A-Za-z0-9]*f", prev_lit))
+                        and "--force-local" not in lit_tokens
+                        and "--" not in lit_tokens
+                        and "opt_nodash" not in ig_elt
+                        and vs
+                    ):
+                        unsep.append(vs)
+                    continue
+                # Check interpolated dangerous option flag like `f"--checkpoint-action={act}"` or `f"-o{opt}"`
+                elt_src = ast.unparse(elt) if hasattr(ast, "unparse") else ""
+                d_pat = _CWE88_DANGEROUS_INLINE_FLAG_RE.get(bin_base)
+                if not seen_delim and d_pat is not None and d_pat.search(elt_src) and _py_expr_is_dynamic_concat(elt):
+                    if vs:
+                        opt_bags.append(vs)
+                    continue
+                if "opt_nodash" in ig_elt:
+                    # Inline `os.path.abspath(x)` or `f"./{x}"` already disarms leading `-` (and `:` for local paths)
+                    continue
                 if vs:
-                    if not seen_delim:
+                    # GNU `find` continues parsing `-exec`/`-delete` predicates even AFTER `"--"`!
+                    if not seen_delim or bin_base == "find":
                         unsep.append(vs)
                     else:
                         post_delim_pos.append(vs)
                     all_dyn_pos.append(vs)
+                    all_dyn_nodes.append((elt, vs))
+
+        for ab in appended_bags:
+            if not seen_delim or bin_base == "find":
+                unsep.append(ab)
+                opt_bags.append(ab)
+            else:
+                post_delim_pos.append(ab)
+            all_dyn_pos.append(ab)
 
         proto_vars: list[set[str]] = []
         if bin_base == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"}:
             cand_pos = post_delim_pos if seen_delim else all_dyn_pos
             if cand_pos:
                 proto_vars.append(cand_pos[0])
+        elif bin_base == "curl" and not has_curl_proto_lock:
+            cand_pos = post_delim_pos if seen_delim else all_dyn_pos
+            if cand_pos:
+                proto_vars.append(cand_pos[-1])
+        elif bin_base == "scp" and len(all_dyn_nodes) >= 2:
+            has_explicit_remote = any(_py_expr_has_host_colon_template(n_ast) for n_ast, _ in all_dyn_nodes)
+            if has_explicit_remote:
+                for n_ast, n_vs in all_dyn_nodes:
+                    if not _py_expr_has_host_colon_template(n_ast):
+                        ig_n, _ = _py_inline_sanitizer_guards(n_ast)
+                        if "opt_path_anchored" not in ig_n:
+                            proto_vars.append(n_vs)
 
-        if not (unsep or proto_vars or opt_bags):
-            return None
         return _Cwe88Sink(
             line=ln,
             binary=bin_base,
@@ -774,7 +1070,6 @@ def _py_extract_cwe88_sink(
         proto_b: list[set[str]] = []
         cand_b = post_delim_b if seen_delim_b else all_dyn_b
         if bare == "clone":
-            # In `git.clone([multi,] ["--",] url, clone_path)`: first post-delim arg (or non-multi url arg) is the remote URL
             if post_delim_b:
                 proto_b.append(post_delim_b[0])
             elif len(all_dyn_b) >= 2:
@@ -782,7 +1077,6 @@ def _py_extract_cwe88_sink(
             elif all_dyn_b:
                 proto_b.append(all_dyn_b[0])
         elif bare == "remote" and remote_sub in {"add", "set-url"}:
-            # In `git.remote("add"|"set-url", ["--",] remote_name, new_url, [old_url])`: 2nd arg after subcmd/delim is URL
             if len(cand_b) >= 2:
                 proto_b.append(cand_b[1])
             elif cand_b:
@@ -791,9 +1085,6 @@ def _py_extract_cwe88_sink(
             if cand_b:
                 proto_b.append(cand_b[0])
 
-        # Note: if `"--"` was omitted completely when dynamic positional args exist, `unsep_b` is non-empty!
-        if not (unsep_b or proto_b or opt_bags_b):
-            return None
         return _Cwe88Sink(
             line=ln,
             binary="git",
@@ -846,7 +1137,28 @@ def _py_extract_cond_guards(
             a0 = test.args[0]
             if isinstance(a0, ast.Constant) and a0.value == "-":
                 guarded_vars |= _expand_origins(_py_collect_names(test.func.value))
-                domains.add("opt_flags")
+                domains |= {"opt_nodash", "opt_flags"}
+                return guarded_vars, domains, pred_calls
+    if negated and isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        op_n = test.ops[0]
+        lhs_n, rhs_n = test.left, test.comparators[0]
+        # `if ":" in local_path: raise/return` -> disarms `scp` / `tar` `host:path` remote-spec smuggling
+        if isinstance(op_n, ast.In) and isinstance(lhs_n, ast.Constant) and lhs_n.value == ":":
+            guarded_vars |= _expand_origins(_py_collect_names(rhs_n))
+            domains.add("opt_proto")
+            return guarded_vars, domains, pred_calls
+        # `if opt not in ALLOWED_OPTS: raise/return` -> negated `NotIn` means `opt in ALLOWED_OPTS`!
+        if isinstance(op_n, ast.NotIn) and not _py_is_const_node(lhs_n):
+            guarded_vars |= _expand_origins(_py_collect_names(lhs_n))
+            domains |= {"escape", "path", "host", "opt_nodash", "opt_flags"}
+            return guarded_vars, domains, pred_calls
+        # `if parsed.scheme not in ("http", "https"): raise/return`
+        if isinstance(op_n, (ast.NotIn, ast.NotEq)):
+            lhs_dn_n = _py_dotted_name(lhs_n)
+            rhs_src_n = ast.unparse(rhs_n) if hasattr(ast, "unparse") else ""
+            if "scheme" in lhs_dn_n and ("http" in rhs_src_n or "https" in rhs_src_n):
+                guarded_vars |= _expand_origins(_py_collect_names(lhs_n))
+                domains |= {"host", "opt_proto", "opt_nodash"}
                 return guarded_vars, domains, pred_calls
 
     if not negated:
@@ -857,20 +1169,30 @@ def _py_extract_cond_guards(
                 type_src = ast.unparse(test.args[1]) if hasattr(ast, "unparse") else ""
                 if any(t in type_src for t in ("int", "float", "bool", "UUID")):
                     guarded_vars |= _expand_origins(_py_collect_names(test.args[0]))
-                    domains |= {"escape", "path", "host"}
+                    domains |= {"escape", "path", "host", "opt_nodash"}
                     return guarded_vars, domains, pred_calls
             if bare in {"startswith", "is_relative_to"} and isinstance(test.func, ast.Attribute):
                 guarded_vars |= _expand_origins(_py_collect_names(test.func.value))
                 arg0_src = (ast.unparse(test.args[0]) if (test.args and hasattr(ast, "unparse")) else "")
-                if any(sc in arg0_src for sc in ("https://", "http://", "ssh://", "git://")):
-                    domains |= {"host", "opt_proto", "opt_flags"}
+                if any(sc in arg0_src for sc in ("https://", "http://")):
+                    domains |= {"host", "opt_proto", "opt_nodash"}
+                elif any(sc in arg0_src for sc in ("ssh://", "git://")):
+                    domains |= {"host", "opt_proto", "opt_nodash"}
+                elif any(sc in arg0_src for sc in ("/", "./")):
+                    domains |= {"path", "opt_nodash", "opt_path_anchored"}
                 else:
                     domains.add("path")
                 return guarded_vars, domains, pred_calls
             if bare in {"fullmatch", "match"}:
                 target_arg = test.args[-1] if test.args else None
+                pat_src = (ast.unparse(test.args[0]) if (len(test.args) >= 2 and hasattr(ast, "unparse")) else "")
                 guarded_vars |= _expand_origins(_py_collect_names(target_arg))
                 domains |= {"escape", "path"}
+                # If regex starts with `^[A-Za-z0-9...]` (cannot match leading `-`), it also proves `opt_nodash`
+                if re.search(r"\^\[[A-Za-z0-9_.@:/]+", pat_src):
+                    domains.add("opt_nodash")
+                if "https?" in pat_src:
+                    domains |= {"host", "opt_proto", "opt_nodash"}
                 return guarded_vars, domains, pred_calls
             calls = _py_extract_calls(test)
             if calls:
@@ -878,20 +1200,26 @@ def _py_extract_cond_guards(
 
         elif isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
             op = test.ops[0]
-            lhs, _rhs = test.left, test.comparators[0]
-            if isinstance(op, (ast.In, ast.Eq)):
+            lhs, rhs = test.left, test.comparators[0]
+            if isinstance(op, ast.NotIn) and isinstance(lhs, ast.Constant) and lhs.value == ":":
+                guarded_vars |= _expand_origins(_py_collect_names(rhs))
+                domains.add("opt_proto")
+            elif isinstance(op, (ast.In, ast.Eq)):
                 lhs_dn = _py_dotted_name(lhs)
+                rhs_src = ast.unparse(rhs) if hasattr(ast, "unparse") else ""
                 if any(h in lhs_dn for h in ("hostname", "netloc", "scheme", "origin")):
                     guarded_vars |= _expand_origins(_py_collect_names(lhs))
                     domains.add("host")
+                    if "scheme" in lhs_dn and ("http" in rhs_src or "https" in rhs_src):
+                        domains |= {"opt_proto", "opt_nodash"}
                 elif "commonpath" in lhs_dn:
                     guarded_vars |= _expand_origins(_py_collect_names(lhs))
-                    domains.add("path")
+                    domains |= {"path", "opt_nodash", "opt_path_anchored"}
                 elif isinstance(op, ast.In) and not _py_is_const_node(lhs):
                     gvs = _expand_origins(_py_collect_names(lhs))
                     if gvs:
                         guarded_vars |= gvs
-                        domains |= {"escape", "path", "host"}
+                        domains |= {"escape", "path", "host", "opt_nodash", "opt_flags"}
 
     return guarded_vars, domains, pred_calls
 
@@ -992,6 +1320,7 @@ def _lower_python_file(
         cwe88_sinks: list[_Cwe88Sink] = []
         local_str_consts: dict[str, str] = {}
         local_const_names: set[str] = set()
+        local_built_flag_lists: set[str] = set()
 
         def _walk_block(block: list[ast.stmt]) -> None:
             for st in block:
@@ -1023,6 +1352,12 @@ def _lower_python_file(
                         if isinstance(val, ast.Constant) and isinstance(val.value, str):
                             for tn in tgt_names:
                                 local_str_consts[tn] = val.value
+                        if isinstance(val, ast.List) and val.elts and any(
+                            isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value.startswith("-")
+                            for e in val.elts
+                        ):
+                            for tn in tgt_names:
+                                local_built_flag_lists.add(tn)
                         if _py_is_const_node(val):
                             for tn in tgt_names:
                                 local_const_names.add(tn)
@@ -1030,6 +1365,8 @@ def _lower_python_file(
                             for tn in tgt_names:
                                 local_const_names.discard(tn)
                                 local_str_consts.pop(tn, None)
+                                if not isinstance(val, ast.List):
+                                    local_built_flag_lists.discard(tn)
 
                         for sub_c in [n for n in ast.walk(val) if isinstance(n, ast.Call)]:
                             if isinstance(sub_c, ast.Call):
@@ -1043,6 +1380,7 @@ def _lower_python_file(
                                 local_str_consts=local_str_consts,
                                 local_const_names=local_const_names,
                                 fn_kwarg_name=kwarg_name,
+                                local_built_flag_lists=local_built_flag_lists,
                             )
                             if c88 is not None:
                                 cwe88_sinks.append(c88)
@@ -1103,6 +1441,7 @@ def _lower_python_file(
                             local_str_consts=local_str_consts,
                             local_const_names=local_const_names,
                             fn_kwarg_name=kwarg_name,
+                            local_built_flag_lists=local_built_flag_lists,
                         )
                         if c88 is not None:
                             cwe88_sinks.append(c88)
@@ -1141,6 +1480,7 @@ def _lower_python_file(
                                 local_str_consts=local_str_consts,
                                 local_const_names=local_const_names,
                                 fn_kwarg_name=kwarg_name,
+                                local_built_flag_lists=local_built_flag_lists,
                             )
                             if c88 is not None:
                                 cwe88_sinks.append(c88)
@@ -1197,17 +1537,27 @@ def _lower_python_file(
 
         _walk_block(fn_node.body)
 
-        # Nameless CWE-88 throwing validator discovery (`opt_proto` & `opt_flags`)
-        if any(isinstance(s, _RaiseStmt) for s in ir_stmts) and params:
-            fn_unparsed = ast.unparse(fn_node) if hasattr(ast, "unparse") else ""
-            # 1. Protocol validator: matches a `::` / `protocol` regex or scheme check against param and raises
-            if re.search(r"protocol|::|scheme", fn_unparsed, re.IGNORECASE) and re.search(r"\.(?:match|search|startswith)\s*\(", fn_unparsed):
+        # Nameless CWE-88 throwing validator & boolean predicate discovery (`opt_proto`, `opt_nodash`, `opt_flags:<bin>`)
+        has_raise_here = any(isinstance(s, _RaiseStmt) for s in ir_stmts)
+        fn_unparsed = (ast.unparse(fn_node) if hasattr(ast, "unparse") else "") if params else ""
+        has_bool_reject = (not has_raise_here) and bool(re.search(r"\breturn\s+False\b", fn_unparsed))
+        if (has_raise_here or has_bool_reject) and params:
+            # 1. Protocol / remote-spec validator (`ext::` / `::`, `https?://` scheme, or local-path `:` before `/`)
+            if re.search(r"protocol|::|scheme|https?://", fn_unparsed, re.IGNORECASE) and re.search(
+                r"\.(?:match|search|startswith)\s*\(|\.scheme\b", fn_unparsed
+            ):
+                p_guards = {"opt_proto", "opt_nodash"} if re.search(r"https?://|\.scheme\b", fn_unparsed) else {"opt_proto"}
                 for p in params:
-                    if re.search(rf"\b(?:match|search|startswith)\s*\([^)]*\b{re.escape(p)}\b", fn_unparsed):
-                        ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={p}, guards={"opt_proto"}))
-            # 2. Option-flag validator: iterates parameter options checking `.startswith(...)` / `.lstrip("-")` / `--upload-pack` and raises
-            if re.search(r"\.startswith\s*\(", fn_unparsed) and re.search(r"lstrip\s*\(\s*['\"]-['\"]|--upload-pack|unsafe_option", fn_unparsed):
-                ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={params[0]}, guards={"opt_flags"}))
+                    if re.search(rf"\b{re.escape(p)}\b", fn_unparsed):
+                        ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={p}, guards=p_guards))
+            if re.search(r"find\s*\(\s*['\"]:['\"]\s*\)|index\s*\(\s*['\"]:['\"]\s*\)|['\"]:['\"]\s+in\b", fn_unparsed):
+                ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={params[0]}, guards={"opt_proto"}))
+            # 2. Binary-specific complete option-bag validator (`opt_flags:<bin>` or universal `opt_nodash`/`opt_flags`)
+            inferred_opt_g = _infer_nameless_cwe88_option_validator_guards(fn_unparsed)
+            if inferred_opt_g:
+                if "opt_nodash" in inferred_opt_g and elem_to_collection.get(next(iter(elem_to_collection), "")) == params[0]:
+                    inferred_opt_g = set(inferred_opt_g) | {"opt_flags"}
+                ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={params[0]}, guards=inferred_opt_g))
 
         funcs.append(
             _IrFunc(
@@ -1292,7 +1642,7 @@ _JS_CLASS_HDR_RE = re.compile(
     re.MULTILINE,
 )
 _JS_CLASS_METH_RE = re.compile(
-    r"""^[ \t]*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*\(([^;{}()]*)\)\s*(?::\s*[^{=\n]+)?\s*\{""",
+    r"""^[ \t]*(?:(?:public|private|protected|static|readonly|override|async)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^<>;{}\r\n]{1,120}>)?\s*\(((?:[^;{}()]|\{[^{};]{0,120}\}){0,450})\)\s*(?::\s*(?:[^{=;]|<[^{};]*>){1,160})?\s*\{""",
     re.MULTILINE,
 )
 _JS_KEYWORDS_SKIP: frozenset[str] = frozenset(
@@ -1418,22 +1768,62 @@ def _js_collect_vars(expr: str) -> set[str]:
     return ids | interp_vars
 
 
+def _js_extract_bracket(text: str, open_idx: int) -> tuple[str, int] | None:
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "[":
+        return None
+    depth = 0
+    q: str | None = None
+    esc = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if q is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            continue
+        if ch in {'"', "'", "`"}:
+            q = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i], i
+    return None
+
+
+def _js_expr_is_anchored_path(expr: str) -> bool:
+    s = expr.strip()
+    if re.match(r"^(?:['\"]\.?/|`\.?/)", s):
+        return True
+    if re.search(r"\b(?:path\.resolve|(?:fs\.)?realpathSync)\s*\(", s):
+        return True
+    if re.search(r"\b(?:resolve|join)\s*\(\s*['\"]\.?/", s):
+        return True
+    return False
+
+
 def _js_inline_guards(expr: str, *, file_has_proto_keys: bool = False) -> tuple[set[str], set[str]]:
     guards: set[str] = set()
     origins: set[str] = set()
     if re.search(r"\b(?:parseInt|parseFloat|Number|BigInt)\s*\(", expr):
-        guards |= {"escape", "path", "host"}
+        guards |= {"escape", "path", "host", "opt_nodash"}
     if re.search(r"\b(?:shellEscape|escapeshellarg|sanitizeShellString|DOMPurify\.sanitize|escapeHtml|sqlstring\.escape)\s*\(", expr):
         guards.add("escape")
     if re.search(r"\bpath\.basename\s*\(", expr):
         guards.add("path")
+    if _js_expr_is_anchored_path(expr):
+        guards |= {"path", "opt_nodash", "opt_path_anchored"}
     if re.search(r"\b(?:Object\.hasOwn|\.hasOwnProperty|Object\.create\s*\(\s*null\s*\))\b", expr):
         guards.add("proto")
     if file_has_proto_keys and re.search(r"\.includes\s*\(", expr):
         guards.add("proto")
     if re.search(r"['\"]__proto__['\"]", expr) and re.search(r"['\"]constructor['\"]", expr):
         guards.add("proto")
-    m_res = re.search(r"\b(?:path\.(?:resolve|normalize|join)|new\s+URL)\s*\(([^)]+)\)", expr)
+    m_res = re.search(r"\b(?:path\.(?:resolve|normalize|join)|(?:fs\.)?realpathSync|new\s+URL)\s*\(([^)]+)\)", expr)
     if m_res:
         origins |= _js_collect_vars(m_res.group(1))
     return guards, origins
@@ -1466,6 +1856,243 @@ def _js_extract_calls(expr: str, line_no: int) -> list[_IrCall]:
     return out
 
 
+_JS_SPAWN_CALL_RE = re.compile(
+    r"\b(?:(?:cp|child_process|execa)\.|this\._?)?(?:_?spawn(?:Sync|Async)?|_?execFile(?:Sync|Async)?|execa)\s*\("
+)
+
+
+def _js_extract_cwe88_sinks(
+    body_text: str,
+    base_line: int,
+    *,
+    mod_str_consts: dict[str, str],
+    mod_const_arrays: set[str],
+) -> list[_Cwe88Sink]:
+    """Extract structured `_Cwe88Sink` items from non-shell JS/TS `spawn`/`execFile` calls (single or multi-line)."""
+    sinks: list[_Cwe88Sink] = []
+    local_arrays: dict[str, str] = {}
+    for m_arr in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(\[[^;]{1,300}\])", body_text):
+        local_arrays[m_arr.group(1)] = m_arr.group(2)
+
+    for m in _JS_SPAWN_CALL_RE.finditer(body_text):
+        open_p = m.end() - 1
+        pc = _js_extract_paren(body_text, open_p)
+        if pc is None:
+            continue
+        call_inner, _ = pc
+        top_args = _js_split_top_args(call_inner)
+        if len(top_args) < 2:
+            continue
+        # Skip explicit `{ ..., shell: true }` (handled by CWE-78 `command_exec`)
+        if len(top_args) >= 3 and re.search(r"\bshell\s*:\s*true\b", top_args[2]):
+            continue
+        bin_base = _normalize_cwe88_binary_name(top_args[0], mod_str_consts)
+        if bin_base not in _CWE88_SENSITIVE_BINS:
+            continue
+
+        arr_arg = top_args[1].strip()
+        if not arr_arg.startswith("[") and arr_arg in local_arrays:
+            arr_arg = local_arrays[arr_arg]
+        if not arr_arg.startswith("["):
+            # Raw dynamic array variable `spawn('tar', userArgs)` without inline array literal
+            vs_raw = _js_collect_vars(arr_arg)
+            if vs_raw and not (vs_raw <= mod_const_arrays):
+                ln = base_line + body_text[: m.start()].count("\n")
+                sinks.append(
+                    _Cwe88Sink(
+                        line=ln,
+                        binary=bin_base,
+                        subcmd="",
+                        unseparated_pos_vars=[vs_raw],
+                        option_bag_vars=[vs_raw],
+                    )
+                )
+            continue
+
+        bc = _js_extract_bracket(arr_arg, 0)
+        if bc is None:
+            continue
+        elts = _js_split_top_args(bc[0])
+        lit_tokens: list[str | None] = []
+        for e in elts:
+            es = e.strip()
+            if len(es) >= 2 and es[0] in {"'", '"'} and es[-1] == es[0]:
+                lit_tokens.append(es[1:-1])
+            elif es in mod_str_consts:
+                lit_tokens.append(mod_str_consts[es])
+            else:
+                lit_tokens.append(None)
+
+        if bin_base == "ssh" and "-G" in lit_tokens:
+            continue
+        subcmd = lit_tokens[0] if (lit_tokens and lit_tokens[0] is not None and not lit_tokens[0].startswith("-")) else ""
+        if bin_base == "git" and subcmd and subcmd not in {"clone", "fetch", "pull", "push", "ls-remote", "archive", "remote"}:
+            continue
+
+        unsep: list[set[str]] = []
+        opt_bags: list[set[str]] = []
+        post_delim_pos: list[set[str]] = []
+        all_dyn_pos: list[set[str]] = []
+        all_dyn_exprs: list[tuple[str, set[str]]] = []
+        seen_delim = False
+        consume_safe = False
+        consume_danger = False
+        has_curl_proto_lock = False
+
+        for idx_e, elt_raw in enumerate(elts):
+            es = elt_raw.strip()
+            lit_v = lit_tokens[idx_e]
+            if lit_v == "--":
+                seen_delim = True
+                consume_safe = False
+                consume_danger = False
+                continue
+            if idx_e == 0 and subcmd:
+                continue
+
+            if not seen_delim and lit_v is not None:
+                if bin_base == "curl" and (lit_v == "--proto" or lit_v.startswith("--proto=")):
+                    has_curl_proto_lock = True
+                if consume_safe or consume_danger:
+                    consume_safe = False
+                    consume_danger = False
+                    continue
+                if lit_v in _CWE88_DANGEROUS_SINK_FLAGS.get(bin_base, ()):
+                    consume_danger = True
+                    continue
+                if _is_cwe88_safe_value_flag(bin_base, lit_v):
+                    consume_safe = True
+                    continue
+                continue
+
+            if bin_base == "find" and lit_v is not None:
+                if consume_safe or consume_danger:
+                    consume_safe = False
+                    consume_danger = False
+                    continue
+                if lit_v in _CWE88_DANGEROUS_SINK_FLAGS["find"]:
+                    consume_danger = True
+                    continue
+                if _is_cwe88_safe_value_flag("find", lit_v):
+                    consume_safe = True
+                    continue
+                continue
+
+            if es.startswith("..."):
+                consume_safe = False
+                consume_danger = False
+                sp_expr = es[3:].strip()
+                if sp_expr in mod_const_arrays:
+                    continue
+                vs = _js_collect_vars(sp_expr) - mod_const_arrays
+                if vs:
+                    if not seen_delim or bin_base == "find":
+                        unsep.append(vs)
+                        opt_bags.append(vs)
+                    else:
+                        post_delim_pos.append(vs)
+                    all_dyn_pos.append(vs)
+                    all_dyn_exprs.append((es, vs))
+                continue
+
+            if _JS_CONST_LIT_RE.match(es):
+                consume_safe = False
+                consume_danger = False
+                continue
+
+            vs = _js_collect_vars(es) - mod_const_arrays
+            if consume_danger:
+                consume_danger = False
+                if vs:
+                    opt_bags.append(vs)
+                continue
+            if consume_safe:
+                consume_safe = False
+                continue
+
+            d_pat = _CWE88_DANGEROUS_INLINE_FLAG_RE.get(bin_base)
+            if not seen_delim and d_pat is not None and d_pat.search(es) and (("+" in es) or ("${" in es)):
+                if vs:
+                    opt_bags.append(vs)
+                continue
+            if _js_expr_is_anchored_path(es):
+                continue
+            if vs:
+                if not seen_delim or bin_base == "find":
+                    unsep.append(vs)
+                else:
+                    post_delim_pos.append(vs)
+                all_dyn_pos.append(vs)
+                all_dyn_exprs.append((es, vs))
+
+        proto_vars: list[set[str]] = []
+        if bin_base == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"}:
+            cand_pos = post_delim_pos if seen_delim else all_dyn_pos
+            if cand_pos:
+                proto_vars.append(cand_pos[0])
+        elif bin_base == "curl" and not has_curl_proto_lock:
+            cand_pos = post_delim_pos if seen_delim else all_dyn_pos
+            if cand_pos:
+                proto_vars.append(cand_pos[-1])
+        elif bin_base == "scp":
+            has_remote_tpl = any((":" in ex and ("${" in ex or "+" in ex)) for ex, _ in all_dyn_exprs)
+            if has_remote_tpl:
+                for ex, ex_vs in all_dyn_exprs:
+                    if not (":" in ex and ("${" in ex or "+" in ex)) and not _js_expr_is_anchored_path(ex):
+                        proto_vars.append(ex_vs)
+            elif len(all_dyn_exprs) == 1 and all_dyn_exprs[0][0].startswith("..."):
+                # Spread tuple/pair `['--', ...paths]` on `scp` -> verify `opt_proto` on `paths` (or caller local-path element)
+                proto_vars.append(all_dyn_exprs[0][1])
+
+        ln = base_line + body_text[: m.start()].count("\n")
+        sinks.append(
+            _Cwe88Sink(
+                line=ln,
+                binary=bin_base,
+                subcmd=subcmd,
+                unseparated_pos_vars=unsep,
+                protocol_arg_vars=proto_vars,
+                option_bag_vars=opt_bags,
+            )
+        )
+    return sinks
+
+
+def _js_coalesce_multiline_statements(body_text: str) -> list[tuple[int, str]]:
+    """Coalesce multi-line parenthesized call/return/assignment statements without crossing `{`/`}` blocks."""
+    raw_lines = body_text.splitlines()
+    out: list[tuple[int, str]] = []
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        s = raw_lines[i].strip()
+        if not s or s in {"{", "}"}:
+            i += 1
+            continue
+        if s.startswith(("if ", "if(", "for ", "for(", "while ", "while(", "switch ", "try", "catch")) or s.endswith(("{", "}", ";")):
+            out.append((i, s))
+            i += 1
+            continue
+        # Count net `(` / `[` balance outside string literals
+        stripped_q = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", "", s)
+        bal = stripped_q.count("(") - stripped_q.count(")") + stripped_q.count("[") - stripped_q.count("]")
+        start_i = i
+        acc = [s]
+        while bal > 0 and (i + 1) < n and (i - start_i) < 12:
+            nxt = raw_lines[i + 1].strip()
+            if nxt.endswith("{") and not nxt.endswith("({"):
+                break
+            i += 1
+            acc.append(nxt)
+            sq2 = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", "", nxt)
+            bal += sq2.count("(") - sq2.count(")") + sq2.count("[") - sq2.count("]")
+            if bal <= 0 and nxt.endswith(";"):
+                break
+        out.append((start_i, " ".join(acc)))
+        i += 1
+    return out
+
+
 def _js_lower_body_statements(
     body_text: str,
     base_line: int,
@@ -1476,11 +2103,8 @@ def _js_lower_body_statements(
     local_types: dict[str, str] = {}
     alias_origins: dict[str, set[str]] = {}
 
-    for rel_idx, raw_line in enumerate(body_text.splitlines()):
+    for rel_idx, line in _js_coalesce_multiline_statements(body_text):
         ln = base_line + rel_idx
-        line = raw_line.strip()
-        if not line or line in {"{", "}"}:
-            continue
 
         # 1. Early-exit or loop-skip (`return` / `throw` / `continue` / `break`) or positive `if (...)` guard
         if line.startswith("if ") or line.startswith("if("):
@@ -1507,14 +2131,33 @@ def _js_lower_body_statements(
                     return r
 
                 if is_early_exit:
-                    m_sw = re.search(r"!\s*([A-Za-z_$][\w$]*)\.startsWith\s*\(", cond)
+                    m_dash = re.search(r"\b([A-Za-z_$][\w$]*)\.startsWith\s*\(\s*['\"]-['\"]\s*\)", cond)
+                    if m_dash and not cond.strip().startswith("!"):
+                        gv |= _exp_orig({m_dash.group(1)})
+                        dm |= {"opt_nodash", "opt_flags"}
+                    m_colon = re.search(r"\b([A-Za-z_$][\w$]*)\.(?:includes|indexOf)\s*\(\s*['\"]:['\"]\s*\)", cond)
+                    if m_colon and ("!==" in cond or ">=" in cond or not cond.strip().startswith("!")):
+                        gv |= _exp_orig({m_colon.group(1)})
+                        dm.add("opt_proto")
+                    m_sw = re.search(r"!\s*([A-Za-z_$][\w$]*)\.startsWith\s*\(([^)]*)\)", cond)
                     if m_sw:
                         gv |= _exp_orig({m_sw.group(1)})
-                        dm.add("path")
-                    m_inc = re.search(r"!\s*[^()]+\.(?:includes|has|test)\s*\(\s*([A-Za-z_$][\w$]*)", cond)
+                        sw_arg = m_sw.group(2)
+                        if "http://" in sw_arg or "https://" in sw_arg:
+                            dm |= {"host", "opt_proto", "opt_nodash"}
+                        elif "'/'" in sw_arg or '"/"' in sw_arg or "'./'" in sw_arg or '"./"' in sw_arg:
+                            dm |= {"path", "opt_nodash", "opt_path_anchored"}
+                        else:
+                            dm.add("path")
+                    m_inc = re.search(r"!\s*([^()]+)\.(?:includes|has|test)\s*\(\s*([A-Za-z_$][\w$]*)", cond)
                     if m_inc:
-                        gv |= _exp_orig({m_inc.group(1)})
+                        pat_lhs, v_tested = m_inc.group(1), m_inc.group(2)
+                        gv |= _exp_orig({v_tested})
                         dm |= {"escape", "path", "host"}
+                        if re.search(r"\^\[[A-Za-z0-9_.@:/]+", pat_lhs) or not pat_lhs.strip().startswith("/"):
+                            dm.add("opt_nodash")
+                        if "https?" in pat_lhs:
+                            dm |= {"opt_proto", "opt_nodash"}
                     m_ty = re.search(r"typeof\s+([A-Za-z_$][\w$]*)\s*!==?\s*['\"]number['\"]", cond)
                     if m_ty:
                         gv |= _exp_orig({m_ty.group(1)})
@@ -1811,6 +2454,48 @@ def _lower_js_ts_file(
         (m.group(1) or m.group(2)) for m in _JS_ROUTE_REF_RE.finditer(cleaned) if (m.group(1) or m.group(2))
     }
 
+    # Collect module-level constant strings/binaries & constant flag arrays (`const STRICT_HOST_KEY_CHECKING = ['-o', ...]`)
+    mod_str_consts: dict[str, str] = {}
+    mod_const_arrays: set[str] = set()
+    for m_mc in re.finditer(
+        r"\b(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|resolveExecutable\s*\(\s*['\"]([^'\"]+)['\"]\s*\))",
+        cleaned,
+    ):
+        val_s = m_mc.group(2) or m_mc.group(3) or m_mc.group(4) or ""
+        if val_s:
+            mod_str_consts[m_mc.group(1)] = val_s
+    for m_ma in re.finditer(r"\b(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]{0,240})\]", cleaned):
+        arr_items = _js_split_top_args(m_ma.group(2))
+        if arr_items and all(_JS_CONST_LIT_RE.match(x) for x in arr_items):
+            mod_const_arrays.add(m_ma.group(1))
+
+    def _augment_js_cwe88_validators(body_slice: str, s_ln: int, params: list[str], stmts: list[_Stmt]) -> None:
+        if not params:
+            return
+        has_throw = any(isinstance(s, _RaiseStmt) for s in stmts) or ("throw " in body_slice)
+        has_ret_false = bool(re.search(r"\breturn\s+false\b", body_slice))
+        if not (has_throw or has_ret_false):
+            return
+        if has_throw and not any(isinstance(s, _RaiseStmt) for s in stmts):
+            stmts.append(_RaiseStmt(line=s_ln))
+        # 1. Local-path colon-before-separator validator (`indexOf(':')` + separator check + throw, e.g. `_assertLocalPath`)
+        if re.search(r"indexOf\s*\(\s*['\"]:['\"]\s*\)|includes\s*\(\s*['\"]:['\"]\s*\)", body_slice):
+            stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards={"opt_proto"}))
+        # 2. Protocol validator (`https?://` or `::` / `protocol`)
+        if re.search(r"\^https?:\\/\\/|protocol\s*!==?\s*['\"]https?:", body_slice, re.IGNORECASE):
+            stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards={"opt_proto", "opt_nodash", "host"}))
+        elif re.search(r"ext::|::", body_slice) and re.search(r"\.(?:test|match)\s*\(", body_slice):
+            stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards={"opt_proto"}))
+        # 3. Host / identifier whitelist disallowing leading `-` (`/^[A-Za-z0-9_.@:]/.test(p)`)
+        if re.search(r"/\^\[[A-Za-z0-9_.@:/]+\]", body_slice) and re.search(r"\.test\s*\(", body_slice):
+            stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards={"opt_nodash"}))
+        # 4. Binary-specific complete option-bag validator (`opt_flags:<bin>`)
+        inf_g = _infer_nameless_cwe88_option_validator_guards(body_slice)
+        if inf_g:
+            if "opt_nodash" in inf_g and re.search(r"\b(?:for\s*\(|\.every\s*\(|\.some\s*\(|\.forEach\s*\()", body_slice):
+                inf_g = set(inf_g) | {"opt_flags"}
+            stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards=inf_g))
+
     funcs: list[_IrFunc] = []
     seen_spans: set[tuple[int, int]] = set()
 
@@ -1841,10 +2526,19 @@ def _lower_js_ts_file(
                 continue
             seen_spans.add((s_ln, e_ln))
             params = _js_clean_param_names(mm.group(2))
+            m_body_slice = cleaned[abs_open + 1 : abs_close]
+            m_base_ln = offset_to_line(cleaned, abs_open)
             stmts, ltypes = _js_lower_body_statements(
-                cleaned[abs_open + 1 : abs_close],
-                offset_to_line(cleaned, abs_open),
+                m_body_slice,
+                m_base_ln,
                 file_has_proto_keys=file_has_proto_keys,
+            )
+            _augment_js_cwe88_validators(m_body_slice, s_ln, params, stmts)
+            js_c88 = _js_extract_cwe88_sinks(
+                m_body_slice,
+                m_base_ln,
+                mod_str_consts=mod_str_consts,
+                mod_const_arrays=mod_const_arrays,
             )
             funcs.append(
                 _IrFunc(
@@ -1864,6 +2558,7 @@ def _lower_js_ts_file(
                     imports_map=dict(imports_map),
                     local_var_types=ltypes,
                     stmts=stmts,
+                    cwe88_sinks=js_c88,
                 )
             )
 
@@ -1894,14 +2589,22 @@ def _lower_js_ts_file(
         params = _js_clean_param_names(pstr)
         is_route = fname in route_ref_handlers or (len(params) >= 2 and params[0] in {"req", "request"} and params[1] in {"res", "reply"})
         tainted_p = {0} if (is_route and params) else set()
+        body_slice = cleaned[open_b + 1 : close_b]
+        fn_base_ln = offset_to_line(cleaned, open_b)
         stmts, ltypes = _js_lower_body_statements(
-            cleaned[open_b + 1 : close_b],
-            offset_to_line(cleaned, open_b),
+            body_slice,
+            fn_base_ln,
             file_has_proto_keys=file_has_proto_keys,
+        )
+        _augment_js_cwe88_validators(body_slice, s_ln, params, stmts)
+        js_c88_top = _js_extract_cwe88_sinks(
+            body_slice,
+            fn_base_ln,
+            mod_str_consts=mod_str_consts,
+            mod_const_arrays=mod_const_arrays,
         )
         hdr_line = cleaned[fm.start() : open_b]
         is_exp = is_route or ("export " in hdr_line) or ("exports" in hdr_line) or (fname in cleaned[close_b:])
-        body_slice = cleaned[open_b + 1 : close_b]
         has_task_spread = bool(
             re.search(
                 r"\[\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*,\s*\.\.\.|"
@@ -1928,6 +2631,7 @@ def _lower_js_ts_file(
                 imports_map=dict(imports_map),
                 local_var_types=ltypes,
                 stmts=stmts,
+                cwe88_sinks=js_c88_top,
                 has_js_git_task_spread=has_task_spread,
             )
         )
@@ -2413,10 +3117,14 @@ def _solve_single_func_summary(
 
     validator_guards = {k: set(v) for k, v in dom_param_guards.items() if v} if has_raise else {}
     bool_pred_guards: dict[int, set[str]] = {}
-    if not has_raise and ret_san_final and fn.params:
-        for pidx in param_to_ret or {0}:
-            if pidx < len(fn.params):
-                bool_pred_guards[pidx] = set(ret_san_final)
+    if not has_raise and fn.params:
+        if ret_san_final:
+            for pidx in param_to_ret or {0}:
+                if pidx < len(fn.params):
+                    bool_pred_guards.setdefault(pidx, set()).update(ret_san_final)
+        for pidx, dg in dom_param_guards.items():
+            if dg and pidx < len(fn.params):
+                bool_pred_guards.setdefault(pidx, set()).update(dg)
 
     return _FuncSummary(
         validator_param_guards=validator_guards,
@@ -2919,27 +3627,85 @@ def _evaluate_entry_and_disproofs(
             if "escape" in unguarded_sink_domains:
                 fn_verified_guards.discard("ssti_sandbox")
 
-        # Evaluate Python CWE-88 obligations across all `_Cwe88Sink`s in `fn`
+        # Evaluate multi-binary CWE-88 obligations across all `_Cwe88Sink`s in `fn` (Python & JS/TS)
         if fn.cwe88_sinks:
             all_cwe88_safe = True
             for cs88 in fn.cwe88_sinks:
-                # 1. Dynamic positional args before `"--"` must each have `"opt_flags"` (or be proven constant)
+                bin_flag_tok = f"opt_flags:{cs88.binary}"
+                alt_flag_tok = "opt_flags:ssh" if cs88.binary == "scp" else bin_flag_tok
+
+                def _has_pos_guard(v: str) -> bool:
+                    if v in var_const_overwritten:
+                        return True
+                    vg = var_guards.get(v, set())
+                    return bool(vg & {"opt_nodash", "opt_flags", bin_flag_tok, alt_flag_tok})
+
+                def _has_bag_guard(v: str) -> bool:
+                    if v in var_const_overwritten:
+                        return True
+                    vg = var_guards.get(v, set())
+                    return bool(vg & {"opt_flags", bin_flag_tok, alt_flag_tok})
+
+                def _has_proto_guard(v: str) -> bool:
+                    if v in var_const_overwritten:
+                        return True
+                    vg = var_guards.get(v, set())
+                    if "opt_proto" in vg:
+                        return True
+                    if cs88.binary in {"scp", "tar"} and "opt_path_anchored" in vg:
+                        return True
+                    # Check sibling-parameter array correlation at intra-class callers
+                    # (e.g. `_scp(host, localPath, [localPath, `${host}:${remote}`])` where `localPath` is validated inside `_scp`)
+                    if v in fn.params:
+                        p_idx = fn.params.index(v)
+                        sib_ok = False
+                        caller_sites = 0
+                        for caller_fn in funcs:
+                            if caller_fn.func_id == fn.func_id:
+                                continue
+                            for cst in caller_fn.stmts:
+                                c_list = (
+                                    cst.calls if isinstance(cst, _AssignStmt)
+                                    else ([cst.call] if isinstance(cst, _CallStmt)
+                                          else (cst.ret_calls if isinstance(cst, _ReturnStmt) else []))
+                                )
+                                for cc in c_list:
+                                    if fn in resolver.resolve(caller_fn, cc) and p_idx < len(cc.arg_vars):
+                                        caller_sites += 1
+                                        arr_vars = cc.arg_vars[p_idx]
+                                        # Every caller variable feeding `arr_vars` that is also passed as a sibling parameter
+                                        # must be guarded in `fn` (`opt_proto` for local path, `opt_nodash` for host)
+                                        covered_siblings: set[str] = set()
+                                        for sib_i in range(min(len(fn.params), len(cc.arg_vars))):
+                                            if sib_i == p_idx:
+                                                continue
+                                            sib_param = fn.params[sib_i]
+                                            sib_vg = var_guards.get(sib_param, set())
+                                            if "opt_proto" in sib_vg or "opt_path_anchored" in sib_vg:
+                                                covered_siblings |= cc.arg_vars[sib_i]
+                                        if covered_siblings:
+                                            sib_ok = True
+                                        else:
+                                            sib_ok = False
+                                            break
+                        if caller_sites > 0 and sib_ok:
+                            return True
+                    return False
+
                 for uvs in cs88.unseparated_pos_vars:
-                    if not all(("opt_flags" in var_guards.get(v, set()) or v in var_const_overwritten) for v in uvs):
+                    if not all(_has_pos_guard(v) for v in uvs):
                         all_cwe88_safe = False
                         break
                 if not all_cwe88_safe:
                     break
-                # 2. Remote URL / refspec args on git transport commands must have `"opt_proto"` (or be proven constant)
                 for pvs in cs88.protocol_arg_vars:
-                    if not all(("opt_proto" in var_guards.get(v, set()) or v in var_const_overwritten) for v in pvs):
+                    if not all(_has_proto_guard(v) for v in pvs):
                         all_cwe88_safe = False
                         break
                 if not all_cwe88_safe:
                     break
-                # 3. Pre-delimiter option lists AND forwarded `**kwargs` on exec commands must have `"opt_flags"`
                 for ovs in cs88.option_bag_vars:
-                    if not all(("opt_flags" in var_guards.get(v, set()) or v in var_const_overwritten) for v in ovs):
+                    if not all(_has_bag_guard(v) for v in ovs):
                         all_cwe88_safe = False
                         break
                 if not all_cwe88_safe:
@@ -3023,7 +3789,7 @@ _PY_ACTIVE_PARTICIPANT_RE = re.compile(
     r"from_string|Template|SandboxedEnvironment|ImmutableSandboxedEnvironment|execute|RawSQL|"
     r"open|send_file|FileResponse|rmtree|unlink|remove|"
     r"requests|urlopen|httpx|setattr|__dict__|realpath|commonpath|shlex|escape|secure_filename|"
-    r"SafeLoader|urlparse|git|tar|rsync|curl|wget|check_unsafe)\b)"
+    r"SafeLoader|urlparse|git|tar|gtar|bsdtar|rsync|curl|wget|ssh|scp|sftp|find|create_subprocess_exec|check_unsafe)\b)"
 )
 
 

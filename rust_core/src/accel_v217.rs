@@ -849,7 +849,7 @@ fn py_signal_regex_set() -> &'static RegexSet {
             // 8: access_control_gate
             r"\b(?:Depends|login_required|permission_required|user_passes_test|require_auth|verify_token|check_permission|is_authenticated|is_admin)\b",
             // 9: argument_injection (CWE-88 non-shell CLI option/argument injection)
-            r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe))\s*\(\s*\[\s*['\x22](?:[^'\x22]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\x22]|\bgit\.(?:clone|fetch|pull|push|ls_remote|archive|remote)\s*\(",
+            r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe)|(?:asyncio\.)?create_subprocess_exec)\s*\(\s*(?:\*\s*[\(\[]\s*|\[\s*)?(?:['\x22](?:[^'\x22]*[/\\])?(?:git|g?tar|bsdtar|rsync|scp|ssh|sftp|curl|wget|zip|7z[ar]?|g?find)(?:\.exe)?['\x22]|(?:GIT|TAR|RSYNC|SCP|SSH|SFTP|CURL|WGET|FIND)_(?:BIN|CMD|EXE|PATH)\b|(?:git|tar|rsync|scp|ssh|sftp|curl|wget|find)_(?:bin|cmd|exe|path)\b)|\bgit\.(?:clone|fetch|pull|push|ls_remote|archive|remote)\s*\(",
         ])
         .expect("valid py_signal_regex_set")
     })

@@ -692,5 +692,257 @@ export function makeClient(plugins: any) {
             )
 
 
+    def test_python_cwe88_tar_rsync_curl_ssh_find_dangerous_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "py_bins"
+            root.mkdir(parents=True)
+
+            (root / "cli_guards.py").write_text(
+                """
+def check_tar_partial(opts: list[str]) -> None:
+    # Incomplete denylist: blocks --checkpoint-action only, misses --to-command / --use-compress-program
+    for o in opts:
+        if o.startswith("--checkpoint-action"):
+            raise ValueError("blocked checkpoint")
+
+def check_tar_complete(opts: list[str]) -> None:
+    for o in opts:
+        if (
+            o.startswith("--checkpoint")
+            or o.startswith("--to-command")
+            or o.startswith("--use-compress-program")
+            or o == "-I"
+        ):
+            raise ValueError("blocked tar exec flag")
+
+def check_rsync_partial(opts: list[str]) -> None:
+    # Incomplete denylist: blocks -e / --rsh only, misses --rsync-path
+    for o in opts:
+        if o == "-e" or o.startswith("--rsh"):
+            raise ValueError("blocked rsh")
+
+def check_rsync_complete(opts: list[str]) -> None:
+    for o in opts:
+        if o == "-e" or o.startswith("--rsh") or o.startswith("--rsync-path"):
+            raise ValueError("blocked rsync exec flag")
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            (root / "runners.py").write_text(
+                """
+import asyncio
+import os
+import subprocess
+from cli_guards import (
+    check_rsync_complete,
+    check_rsync_partial,
+    check_tar_complete,
+    check_tar_partial,
+)
+
+def tar_unseparated_member(out_tar: str, member: str):
+    return subprocess.run(["tar", "-czf", out_tar, member], check=True)
+
+def tar_partial_opts_bypass(opts: list[str], out_tar: str, member: str):
+    check_tar_partial(opts)
+    return subprocess.run(["tar", *opts, "-czf", out_tar, "--", member], check=True)
+
+def tar_complete_safe(opts: list[str], out_tar: str, member: str):
+    check_tar_complete(opts)
+    return subprocess.run(["tar", *opts, "-czf", out_tar, "--", member], check=True)
+
+def rsync_rsh_sink_vuln(user_rsh: str, src: str, dst: str):
+    return subprocess.run(["rsync", "-av", "-e", user_rsh, "--", src, dst], check=True)
+
+def rsync_partial_opts_bypass(opts: list[str], src: str, dst: str):
+    check_rsync_partial(opts)
+    return subprocess.run(["rsync", "-av", *opts, "--", src, dst], check=True)
+
+def rsync_complete_safe(opts: list[str], src: str, dst: str):
+    check_rsync_complete(opts)
+    return subprocess.run(["rsync", "-av", *opts, "--", src, dst], check=True)
+
+def curl_delim_only_proto_smuggle(url: str):
+    return subprocess.run(["curl", "-s", "--", url], check=True)
+
+def curl_config_flag_vuln(cfg_file: str, url: str):
+    return subprocess.run(["curl", "-K", cfg_file, "--proto", "=https,http", "--", url], check=True)
+
+def curl_proto_locked_safe(auth_hdr: str, url: str):
+    return subprocess.run(["curl", "-H", auth_hdr, "--proto", "=https,http", "--", url], check=True)
+
+def curl_https_allowlist_safe(url: str):
+    if not url.startswith(("https://", "http://")):
+        raise ValueError("https/http only")
+    return subprocess.run(["curl", "-s", url], check=True)
+
+async def ssh_async_unseparated_vuln(destination: str):
+    args = ["-M", "-N"]
+    return await asyncio.create_subprocess_exec(*("/usr/bin/ssh", *args, destination))
+
+async def ssh_async_delim_safe(destination: str):
+    args = ["-M", "-N"]
+    return await asyncio.create_subprocess_exec(*("ssh", *args, "--", destination))
+
+def find_delim_bypass_vuln(user_dir: str):
+    # GNU find still evaluates `-exec` / `-delete` predicates AFTER `--`!
+    return subprocess.run(["find", "--", user_dir, "-type", "f"], check=True)
+
+def find_exec_cmd_vuln(user_cmd: str):
+    return subprocess.run(["find", ".", "-exec", user_cmd, "{}", ";"], check=True)
+
+def find_anchored_and_name_bound_safe(user_dir: str, pattern: str):
+    return subprocess.run(["find", os.path.abspath(user_dir), "-name", pattern], check=True)
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            for vuln_fn in (
+                "tar_unseparated_member",
+                "tar_partial_opts_bypass",
+                "rsync_rsh_sink_vuln",
+                "rsync_partial_opts_bypass",
+                "curl_delim_only_proto_smuggle",
+                "curl_config_flag_vuln",
+                "ssh_async_unseparated_vuln",
+                "find_delim_bypass_vuln",
+                "find_exec_cmd_vuln",
+            ):
+                self.assertEqual(by_name[vuln_fn].logic_verdict["status"], "VIOLATED", msg=vuln_fn)
+                self.assertIn(
+                    "cwe88_argument_option_injection",
+                    by_name[vuln_fn].logic_verdict["explicit_violations"],
+                    msg=vuln_fn,
+                )
+
+            for safe_fn in (
+                "tar_complete_safe",
+                "rsync_complete_safe",
+                "curl_proto_locked_safe",
+                "curl_https_allowlist_safe",
+                "ssh_async_delim_safe",
+                "find_anchored_and_name_bound_safe",
+            ):
+                self.assertEqual(by_name[safe_fn].logic_verdict["status"], "SATISFIED", msg=safe_fn)
+                self.assertEqual(by_name[safe_fn].logic_verdict["explicit_violations"], [], msg=safe_fn)
+
+    def test_js_ts_cwe88_ssh_scp_tar_rsync_curl_find_multihop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ts_bins"
+            root.mkdir(parents=True)
+
+            (root / "validators.ts").write_text(
+                """
+export function assertSafeHost(host: string): void {
+  if (!/^[A-Za-z0-9_.@:][A-Za-z0-9._@:-]*$/.test(host)) {
+    throw new Error('unsafe host');
+  }
+}
+
+export function assertLocalScpPath(localPath: string): void {
+  const colon = localPath.indexOf(':');
+  if (colon === -1) return;
+  const sep = localPath.indexOf('/');
+  if (sep !== -1 && sep < colon) return;
+  throw new Error('remote scp spec rejected');
+}
+
+export function assertSafeFindPreds(preds: string[]): void {
+  for (const p of preds) {
+    if (p.startsWith('-exec') || p === '-delete' || p.startsWith('-ok')) {
+      throw new Error('unsafe find predicate');
+    }
+  }
+}
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            (root / "client.ts").write_text(
+                """
+import { spawn, execFile } from 'child_process';
+import * as path from 'path';
+import { assertSafeHost, assertLocalScpPath, assertSafeFindPreds } from './validators';
+
+const SSH_BIN = 'ssh';
+const SCP_BIN = 'scp';
+const STRICT_OPTS = ['-o', 'StrictHostKeyChecking=accept-new'];
+
+export class SysClient {
+  sshProxyCmdVuln(hostAlias: string, cmd: string) {
+    return spawn(SSH_BIN, [...STRICT_OPTS, hostAlias, cmd]);
+  }
+
+  sshDelimSafe(hostAlias: string, cmd: string) {
+    assertSafeHost(hostAlias);
+    return spawn(SSH_BIN, [...STRICT_OPTS, '--', hostAlias, cmd]);
+  }
+
+  scpRemoteSpecBypassVuln(hostAlias: string, localPath: string, remotePath: string) {
+    assertSafeHost(hostAlias);
+    return execFile(SCP_BIN, [...STRICT_OPTS, '--', localPath, `${hostAlias}:${remotePath}`]);
+  }
+
+  scpFullSafe(hostAlias: string, localPath: string, remotePath: string) {
+    assertSafeHost(hostAlias);
+    assertLocalScpPath(localPath);
+    return execFile(SCP_BIN, [...STRICT_OPTS, '--', localPath, `${hostAlias}:${remotePath}`]);
+  }
+
+  findDelimBypassVuln(dir: string) {
+    return spawn('find', ['--', dir, '-type', 'f']);
+  }
+
+  findAnchoredAndGuardedSafe(dir: string, pat: string, extraPreds: string[]) {
+    assertSafeFindPreds(extraPreds);
+    return spawn('find', [path.resolve(dir), '-name', pat, ...extraPreds]);
+  }
+
+  curlUnseparatedVuln(url: string) {
+    return execFile('curl', ['-s', url]);
+  }
+
+  curlProtoLockedSafe(headerVal: string, url: string) {
+    return execFile('curl', ['-H', headerVal, '--proto', '=https,http', '--', url]);
+  }
+}
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            for vuln_m in (
+                "sshProxyCmdVuln",
+                "scpRemoteSpecBypassVuln",
+                "findDelimBypassVuln",
+                "curlUnseparatedVuln",
+            ):
+                self.assertEqual(by_name[vuln_m].logic_verdict["status"], "VIOLATED", msg=vuln_m)
+                self.assertIn(
+                    "cwe88_argument_option_injection",
+                    by_name[vuln_m].logic_verdict["explicit_violations"],
+                    msg=vuln_m,
+                )
+
+            for safe_m in (
+                "sshDelimSafe",
+                "scpFullSafe",
+                "findAnchoredAndGuardedSafe",
+                "curlProtoLockedSafe",
+            ):
+                self.assertEqual(by_name[safe_m].logic_verdict["status"], "SATISFIED", msg=safe_m)
+                self.assertEqual(by_name[safe_m].logic_verdict["explicit_violations"], [], msg=safe_m)
+
+
 if __name__ == "__main__":
     unittest.main()

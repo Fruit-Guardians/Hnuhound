@@ -155,13 +155,18 @@ def detect_js_prototype_pollution(
     return {"detected": False, "guarded": False, "labels": [], "reason": ""}
 
 
-_CWE88_SENSITIVE_BINS_SET: frozenset[str] = frozenset(
-    {"git", "tar", "rsync", "scp", "ssh", "curl", "wget", "zip", "7z", "find"}
+from .ir_ssa.py_js_multihop import (
+    _CWE88_DANGEROUS_INLINE_FLAG_RE,
+    _CWE88_DANGEROUS_SINK_FLAGS,
+    _CWE88_SENSITIVE_BINS as _CWE88_SENSITIVE_BINS_SET,
+    _infer_nameless_cwe88_option_validator_guards,
+    _is_cwe88_safe_value_flag,
+    _js_extract_cwe88_sinks,
+    _normalize_cwe88_binary_name,
+    _py_expr_has_host_colon_template,
+    _py_inline_sanitizer_guards,
 )
-_JS_DIRECT_SPAWN_BIN_RE = re.compile(
-    r"\b(?:(?:cp|child_process|execa)\.)?(?:spawn|spawnSync|execFile|execFileSync|execa)\s*\(\s*"
-    r"['\"](?:[^'\"]*[/\\])?(git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]\s*,\s*\[([^\]]{1,320})\]"
-)
+
 _JS_GIT_TASK_SPREAD_RE = re.compile(
     r"\[\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*,\s*\.\.\.([A-Za-z_$][\w$]*)|"
     r"\[\s*['\"]remote['\"]\s*,\s*['\"](?:add|set-url)['\"]\s*,\s*\.\.\.([A-Za-z_$][\w$]*)|"
@@ -169,15 +174,18 @@ _JS_GIT_TASK_SPREAD_RE = re.compile(
 )
 
 
-def _js_has_complete_git_opt_guard(code: str) -> bool:
-    has_pack_guard = bool(re.search(r"--(?:\(upload\|receive\)|upload)-pack", code))
-    has_cfg_guard = bool(
-        re.search(r"['\"]-c['\"]|--config|protocol[^;\n]{0,30}allow", code)
-    )
-    has_no_dash_guard = bool(
-        re.search(r"!\s*[A-Za-z_$][\w$]*\.startsWith\s*\(\s*['\"]-['\"]\s*\)|/\^\[\^-\]", code)
-    )
-    return has_no_dash_guard or (has_pack_guard and has_cfg_guard)
+def _has_local_binary_opt_guard(code: str, bin_name: str) -> bool:
+    inf = _infer_nameless_cwe88_option_validator_guards(code)
+    if f"opt_flags:{bin_name}" in inf or ("opt_flags:ssh" in inf and bin_name == "scp"):
+        return True
+    if "opt_nodash" in inf:
+        return True
+    if re.search(
+        r"!\s*[A-Za-z_$][\w$]*\.startsWith\s*\(\s*['\"]-['\"]\s*\)|/\^\[(?:\^-[^\]]*|[A-Za-z0-9_.@:/]+)\]",
+        code,
+    ):
+        return True
+    return False
 
 
 def detect_js_cwe88_argument_injection(
@@ -194,42 +202,49 @@ def detect_js_cwe88_argument_injection(
 
     # 1. Git remote-transport task-command array builders (`['clone', ...customArgs]`, etc.)
     if _JS_GIT_TASK_SPREAD_RE.search(code):
-        if not _js_has_complete_git_opt_guard(code):
+        if not _has_local_binary_opt_guard(code, "git"):
             return True
 
-    # 2. Direct `spawn('git'|'tar'|..., [args...])` without `'--'` before dynamic arguments
-    for m in _JS_DIRECT_SPAWN_BIN_RE.finditer(code):
-        bin_name, raw_arr = m.group(1), m.group(2)
-        parts = [p.strip() for p in raw_arr.split(",") if p.strip()]
-        seen_delim = False
-        has_unseparated_dyn = False
-        has_spread_before_delim = False
-        subcmd = ""
-        for idx, part in enumerate(parts):
-            if part in {"'--'", '"--"'}:
-                seen_delim = True
-                continue
-            is_str_lit = bool(re.fullmatch(r"""['"][^'"`${}]*['"]""", part))
-            if idx == 0 and is_str_lit:
-                subcmd = part.strip("'\"")
-            if not is_str_lit and not seen_delim:
-                has_unseparated_dyn = True
-                if part.startswith("..."):
-                    has_spread_before_delim = True
-        if bin_name == "git" and subcmd and subcmd not in {"clone", "fetch", "pull", "push", "ls-remote", "archive", "remote"}:
-            continue
-        has_no_dash = bool(
-            re.search(r"!\s*[A-Za-z_$][\w$]*\.startsWith\s*\(\s*['\"]-['\"]\s*\)|/\^\[\^-\]", code)
+    # 2. Direct / wrapped `spawn` & `execFile` across all sensitive CLI binaries (`git`, `tar`, `rsync`, `curl`, `ssh`, `scp`, `find`, ...)
+    mod_consts: dict[str, str] = {}
+    mod_const_arrays: set[str] = set()
+    for m_mc in re.finditer(
+        r"\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|resolveExecutable\s*\(\s*['\"]([^'\"]+)['\"]\s*\))",
+        code,
+    ):
+        val_s = m_mc.group(2) or m_mc.group(3) or m_mc.group(4) or ""
+        if val_s:
+            mod_consts[m_mc.group(1)] = val_s
+    for m_ma in re.finditer(r"\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]{0,240})\]", code):
+        if all(re.match(r"^\s*['\"][^'\"]*['\"]\s*$", x) for x in m_ma.group(2).split(",") if x.strip()):
+            mod_const_arrays.add(m_ma.group(1))
+
+    sinks = _js_extract_cwe88_sinks(code, 1, mod_str_consts=mod_consts, mod_const_arrays=mod_const_arrays)
+    has_no_dash = bool(
+        re.search(
+            r"\.startsWith\s*\(\s*['\"]-['\"]\s*\)|/\^\[(?:\^-[^\]]*|[A-Za-z0-9_.@:/]+)\]|path\.resolve\s*\(|realpathSync\s*\(",
+            code,
         )
-        if has_spread_before_delim and not _js_has_complete_git_opt_guard(code):
+    )
+    has_http_proto = bool(re.search(r"startsWith\s*\(\s*['\"]https?://|/\^https?:\\/\\/|\.protocol\s*===?\s*['\"]https?:", code))
+    has_git_proto = has_http_proto or bool(re.search(r"protocol[^;\n]{0,30}allow|::", code))
+    has_scp_proto = bool(re.search(r"indexOf\s*\(\s*['\"]:['\"]\s*\)|includes\s*\(\s*['\"]:['\"]\s*\)|path\.resolve\s*\(", code))
+
+    for cs in sinks:
+        b = cs.binary
+        if cs.option_bag_vars and not _has_local_binary_opt_guard(code, b):
             return True
-        if has_unseparated_dyn and not has_no_dash:
-            return True
-        if bin_name == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"}:
-            has_proto_guard = bool(
-                re.search(r"startsWith\s*\(\s*['\"]https?://|/\^https?:\/\/|protocol[^;\n]{0,30}allow|::", code)
-            )
-            if not has_proto_guard:
+        if cs.unseparated_pos_vars:
+            if b == "curl" and has_http_proto:
+                pass
+            elif not (has_no_dash or _has_local_binary_opt_guard(code, b)):
+                return True
+        if cs.protocol_arg_vars:
+            if b == "git" and not has_git_proto:
+                return True
+            if b == "curl" and not has_http_proto:
+                return True
+            if b == "scp" and not has_scp_proto:
                 return True
     return False
 
@@ -500,19 +515,42 @@ def _detect_python_cwe88_ast(
     const_vars: set[str],
     const_self_fields: set[str],
 ) -> bool:
-    """Intra-procedural AST fallback for Python CWE-88 non-shell argument/option injection."""
+    """Intra-procedural AST fallback for Python CWE-88 non-shell argument/option injection across CLI binaries."""
     if tree is None:
         return False
-    has_no_dash = bool(re.search(r"startswith\s*\(\s*['\"]-['\"]\s*\)", code))
-    has_local_proto_guard = bool(
-        re.search(r"check_unsafe_protocols|startswith\s*\(\s*\(?\s*['\"]https?://|::", code)
+    inferred_opt = _infer_nameless_cwe88_option_validator_guards(code)
+    has_no_dash = "opt_nodash" in inferred_opt or bool(
+        re.search(r"startswith\s*\(\s*['\"]-['\"]\s*\)|\^\[[A-Za-z0-9_.@:/]+|os\.path\.(?:abspath|realpath)\s*\(", code)
     )
-    has_local_opt_guard = bool(re.search(r"check_unsafe_options|--upload-pack", code))
+    has_http_proto = bool(
+        re.search(r"startswith\s*\(\s*\(?\s*['\"]https?://|\.scheme\s+in\b[^:\n]*(?:http|https)|https\?://", code)
+    )
+    has_git_proto = has_http_proto or bool(re.search(r"check_unsafe_protocols|::", code))
+    has_scp_proto = bool(re.search(r"['\"]:['\"]\s+(?:not\s+)?in\b|os\.path\.(?:abspath|realpath)\s*\(", code))
+    has_git_opt = ("opt_flags:git" in inferred_opt) or bool(re.search(r"check_unsafe_options|--upload-pack", code))
 
     fn_has_kwarg = any(
         isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.args.kwarg is not None
         for n in ast.walk(tree)
     )
+
+    local_str_consts: dict[str, str] = {}
+    local_built_lists: set[str] = set()
+    for st_n in ast.walk(tree):
+        if isinstance(st_n, ast.Assign) and len(st_n.targets) == 1 and isinstance(st_n.targets[0], ast.Name):
+            tn = st_n.targets[0].id
+            if isinstance(st_n.value, ast.Constant) and isinstance(st_n.value.value, str):
+                local_str_consts[tn] = st_n.value.value
+            elif isinstance(st_n.value, ast.List) and any(
+                isinstance(e, ast.Constant) and isinstance(e.value, str) and e.value.startswith("-")
+                for e in st_n.value.elts
+            ):
+                local_built_lists.add(tn)
+
+    def _has_bin_opt_guard(b: str) -> bool:
+        if b == "git":
+            return has_git_opt
+        return (f"opt_flags:{b}" in inferred_opt) or ("opt_flags:ssh" in inferred_opt and b == "scp")
 
     for sub in ast.walk(tree):
         if not isinstance(sub, ast.Call):
@@ -521,44 +559,162 @@ def _detect_python_cwe88_ast(
         bare = fn_dn.rsplit(".", 1)[-1]
         kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg}
 
-        # Case A: `subprocess.run(["git"|"tar"|..., ...])` (non-shell)
-        if (
+        is_subproc = (
             fn_dn.startswith("subprocess.") and bare in {"Popen", "run", "call", "check_call", "check_output"}
         ) or (
             fn_dn.startswith("os.") and bare in {"execv", "execve", "execvp", "execvpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"}
-        ):
+        )
+        is_async_exec = bare == "create_subprocess_exec" and fn_dn in {"asyncio.create_subprocess_exec", "create_subprocess_exec"}
+
+        # Case A: Non-shell `subprocess.*`, `os.execv*`, or `asyncio.create_subprocess_exec`
+        if is_subproc or is_async_exec:
             sh = kw_map.get("shell")
             if isinstance(sh, ast.Constant) and sh.value is True:
                 continue
-            a0 = sub.args[0] if sub.args else kw_map.get("args")
-            if not isinstance(a0, (ast.List, ast.Tuple)) or not a0.elts:
+            raw_elts: list[ast.AST] = []
+            has_appended_bag = False
+            if is_async_exec:
+                for an in sub.args:
+                    if isinstance(an, ast.Starred) and isinstance(an.value, (ast.Tuple, ast.List)):
+                        raw_elts.extend(an.value.elts)
+                    else:
+                        raw_elts.append(an)
+            else:
+                a0 = sub.args[0] if sub.args else kw_map.get("args")
+                while isinstance(a0, ast.BinOp) and isinstance(a0.op, ast.Add):
+                    if isinstance(a0.right, (ast.List, ast.Tuple)):
+                        raw_elts = list(a0.right.elts) + raw_elts
+                    elif not _py_ast_is_const_in_env(a0.right, const_vars, const_self_fields):
+                        has_appended_bag = True
+                    a0 = a0.left
+                if not isinstance(a0, (ast.List, ast.Tuple)) or not a0.elts:
+                    continue
+                raw_elts = list(a0.elts) + raw_elts
+
+            if not raw_elts:
                 continue
-            e0 = a0.elts[0]
-            if not (isinstance(e0, ast.Constant) and isinstance(e0.value, str)):
-                continue
-            bin_base = e0.value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+            e0 = raw_elts[0]
+            if isinstance(e0, ast.Constant) and isinstance(e0.value, str):
+                bin_base = _normalize_cwe88_binary_name(f'"{e0.value}"', local_str_consts)
+            elif isinstance(e0, ast.Name):
+                bin_base = _normalize_cwe88_binary_name(e0.id, local_str_consts)
+            else:
+                bin_base = ""
             if bin_base not in _CWE88_SENSITIVE_BINS_SET:
                 continue
-            elts = a0.elts[1:]
-            subcmd = elts[0].value if (elts and isinstance(elts[0], ast.Constant) and isinstance(elts[0].value, str)) else ""
+
+            elts = raw_elts[1:]
+            lit_toks = [
+                (e.value if (isinstance(e, ast.Constant) and isinstance(e.value, str)) else (local_str_consts.get(e.id) if isinstance(e, ast.Name) else None))
+                for e in elts
+            ]
+            if bin_base == "ssh" and "-G" in lit_toks:
+                continue
+            subcmd = lit_toks[0] if (lit_toks and lit_toks[0] is not None and not lit_toks[0].startswith("-")) else ""
             if bin_base == "git" and subcmd and subcmd not in {"clone", "fetch", "pull", "push", "ls-remote", "archive", "remote"}:
                 continue
+
             seen_delim = False
+            consume_safe = False
+            consume_danger = False
+            has_curl_proto_lock = False
+            dyn_nodes: list[ast.AST] = []
+
             for idx_e, elt in enumerate(elts):
-                if isinstance(elt, ast.Constant) and elt.value == "--":
+                lv = lit_toks[idx_e]
+                if lv == "--":
                     seen_delim = True
+                    consume_safe = False
+                    consume_danger = False
                     continue
                 if idx_e == 0 and subcmd:
                     continue
-                is_c = not isinstance(elt, ast.Starred) and _py_ast_is_const_in_env(elt, const_vars, const_self_fields)
-                if not is_c and not seen_delim:
-                    if isinstance(elt, ast.Starred):
-                        if not has_local_opt_guard:
-                            return True
-                    elif not has_no_dash and not has_local_opt_guard:
+                if not seen_delim and lv is not None:
+                    if bin_base == "curl" and (lv == "--proto" or lv.startswith("--proto=")):
+                        has_curl_proto_lock = True
+                    if consume_safe or consume_danger:
+                        consume_safe = False
+                        consume_danger = False
+                        continue
+                    if lv in _CWE88_DANGEROUS_SINK_FLAGS.get(bin_base, ()):
+                        consume_danger = True
+                        continue
+                    if _is_cwe88_safe_value_flag(bin_base, lv):
+                        consume_safe = True
+                        continue
+                    continue
+                if bin_base == "find" and lv is not None:
+                    if consume_safe or consume_danger:
+                        consume_safe = False
+                        consume_danger = False
+                        continue
+                    if lv in _CWE88_DANGEROUS_SINK_FLAGS["find"]:
+                        consume_danger = True
+                        continue
+                    if _is_cwe88_safe_value_flag("find", lv):
+                        consume_safe = True
+                        continue
+                    continue
+
+                if isinstance(elt, ast.Starred):
+                    consume_safe = False
+                    consume_danger = False
+                    if isinstance(elt.value, ast.Name) and (elt.value.id in const_vars or elt.value.id in local_built_lists):
+                        continue
+                    if (not seen_delim or bin_base == "find") and not (_has_bin_opt_guard(bin_base) or has_no_dash):
                         return True
-            if bin_base == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"} and not has_local_proto_guard:
+                    dyn_nodes.append(elt.value)
+                    continue
+
+                is_c = _py_ast_is_const_in_env(elt, const_vars, const_self_fields)
+                if is_c:
+                    consume_safe = False
+                    consume_danger = False
+                    continue
+                if consume_danger:
+                    consume_danger = False
+                    if not _has_bin_opt_guard(bin_base):
+                        return True
+                    continue
+                if consume_safe:
+                    prev_lv = lit_toks[idx_e - 1] if idx_e >= 1 else ""
+                    consume_safe = False
+                    if (
+                        bin_base == "tar"
+                        and prev_lv
+                        and (prev_lv in {"-f", "--file"} or re.fullmatch(r"-[A-Za-z0-9]*f", prev_lv))
+                        and "--force-local" not in lit_toks
+                        and "--" not in lit_toks
+                    ):
+                        ig_f, _ = _py_inline_sanitizer_guards(elt)
+                        if "opt_nodash" not in ig_f and not (has_no_dash or _has_bin_opt_guard("tar")):
+                            return True
+                    continue
+                elt_src = ast.unparse(elt) if hasattr(ast, "unparse") else ""
+                d_pat = _CWE88_DANGEROUS_INLINE_FLAG_RE.get(bin_base)
+                if not seen_delim and d_pat is not None and d_pat.search(elt_src):
+                    if not _has_bin_opt_guard(bin_base):
+                        return True
+                    continue
+                ig_e, _ = _py_inline_sanitizer_guards(elt)
+                if "opt_nodash" in ig_e:
+                    continue
+                dyn_nodes.append(elt)
+                if not seen_delim or bin_base == "find":
+                    if bin_base == "curl" and has_http_proto:
+                        pass
+                    elif not (has_no_dash or _has_bin_opt_guard(bin_base)):
+                        return True
+
+            if has_appended_bag and (not seen_delim or bin_base == "find") and not (_has_bin_opt_guard(bin_base) or has_no_dash):
                 return True
+            if bin_base == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"} and dyn_nodes and not has_git_proto:
+                return True
+            if bin_base == "curl" and not has_curl_proto_lock and dyn_nodes and not has_http_proto:
+                return True
+            if bin_base == "scp" and len(dyn_nodes) >= 2:
+                if any(_py_expr_has_host_colon_template(n) for n in dyn_nodes) and not has_scp_proto:
+                    return True
 
         # Case B: `<git_obj>.<subcmd>(*args, **kwargs)` CLI proxy
         if isinstance(sub.func, ast.Attribute) and bare in {"clone", "fetch", "pull", "push", "ls_remote", "archive", "remote"}:
@@ -583,11 +739,11 @@ def _detect_python_cwe88_ast(
                 is_c = not isinstance(arg_n, ast.Starred) and _py_ast_is_const_in_env(arg_n, const_vars, const_self_fields)
                 if isinstance(arg_n, ast.Name) and arg_n.id in {"self", "cls"}:
                     continue
-                if not is_c and not seen_delim and not has_local_opt_guard:
+                if not is_c and not seen_delim and not has_git_opt:
                     return True
             if not seen_delim:
                 return True
-            if bare in {"clone", "fetch", "pull", "push", "ls_remote", "remote"} and not has_local_proto_guard:
+            if bare in {"clone", "fetch", "pull", "push", "ls_remote", "remote"} and not has_git_proto:
                 return True
             if bare in {"clone", "fetch", "pull", "push"} and fn_has_kwarg:
                 forwards_kwargs = any(kw.arg is None for kw in sub.keywords)

@@ -18,11 +18,11 @@ from .models import SurfaceNode
 
 JS_CLASS_RE = re.compile(r"\bclass\s+([A-Za-z_$][\w$]*)\b")
 
-# 1. Standard function declarations: `export async function foo(...) {`
+# 1. Standard function declarations: `export async function foo(...) {` (supports `options = {}` & TS object param types)
 JS_FUNC_DECL_RE = re.compile(
     r"^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*"
-    r"([A-Za-z_$][\w$]*)\s*(?:<[^<>;{}\r\n]{1,120}>)?\s*\([^;{}]{0,400}\)"
-    r"(?:\s*:\s*[^{;]{1,120})?\s*\{",
+    r"([A-Za-z_$][\w$]*)\s*(?:<[^<>;{}\r\n]{1,120}>)?\s*\((?:[^;{}()]|\{[^{};]{0,120}\}){0,450}\)"
+    r"(?:\s*:\s*(?:[^{;]|<[^{};]*>){1,160})?\s*\{",
     re.MULTILINE,
 )
 
@@ -33,17 +33,17 @@ JS_ASSIGNED_FN_RE = re.compile(
     r"(?:exports|module\.exports)\.([A-Za-z_$][\w$]*)|"
     r"(module\.exports))\s*"
     r"(?::\s*[^=\n]{1,80})?=\s*(?:async\s+)?"
-    r"(?:function(?:\s+([A-Za-z_$][\w$]*))?\s*\([^;{}]{0,400}\)|"
-    r"\([^;{}]{0,400}\)\s*(?::\s*[^{;]{1,80})?=>|"
+    r"(?:function(?:\s+([A-Za-z_$][\w$]*))?\s*\((?:[^;{}()]|\{[^{};]{0,120}\}){0,450}\)|"
+    r"\((?:[^;{}()]|\{[^{};]{0,120}\}){0,450}\)\s*(?::\s*[^{;]{1,80})?=>|"
     r"[A-Za-z_$][\w$]*\s*=>)\s*\{",
     re.MULTILINE,
 )
 
-# 3. Class / object methods: `public async handle(req, res) {`
+# 3. Class / object methods: `public async handle(req, res, opts = {}) {`
 JS_METHOD_RE = re.compile(
     r"^[ \t]{2,8}(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*"
-    r"([A-Za-z_$][\w$]*)\s*(?:<[^<>;{}\r\n]{1,120}>)?\s*\([^;{}]{0,400}\)"
-    r"(?:\s*:\s*[^{;]{1,120})?\s*\{",
+    r"([A-Za-z_$][\w$]*)\s*(?:<[^<>;{}\r\n]{1,120}>)?\s*\((?:[^;{}()]|\{[^{};]{0,120}\}){0,450}\)"
+    r"(?:\s*:\s*(?:[^{;]|<[^{};]*>){1,160})?\s*\{",
     re.MULTILINE,
 )
 
@@ -193,7 +193,7 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "argument_injection",
         23.0,
         re.compile(
-            r"\b(?:(?:cp|child_process|execa)\.)?(?:spawn|spawnSync|execFile|execFileSync|execa)\s*\(\s*['\"](?:[^'\"]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]\s*,\s*\[|"
+            r"\b(?:(?:cp|child_process|execa)\.|this\._?)?(?:_?spawn(?:Sync|Async)?|_?execFile(?:Sync|Async)?|execa)\s*\(\s*(?:['\"](?:[^'\"]*[/\\])?(?:git|g?tar|bsdtar|rsync|scp|ssh|sftp|curl|wget|zip|7z[ar]?|g?find)(?:\.exe)?['\"]|(?:GIT|TAR|RSYNC|SCP|SSH|SFTP|CURL|WGET|FIND)_(?:BIN|CMD|EXE|PATH)\b|(?:git|tar|rsync|scp|ssh|sftp|curl|wget|find)(?:Bin|Cmd|Exe|Path|_(?:bin|cmd|exe|path))\b)\s*,|"
             r"\[\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*,\s*\.\.\.|"
             r"\[\s*['\"]remote['\"]\s*,\s*['\"](?:add|set-url)['\"]\s*,\s*\.\.\.|"
             r"\[\s*\.\.\.[A-Za-z_$][\w$]*\s*\][\s\S]{0,180}?\.unshift\s*\(\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*\)"
