@@ -160,6 +160,23 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "prototype_pollution",
+        23.0,
+        re.compile(
+            r"\b[A-Za-z_$][\w$]*\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*=|"
+            r"\b__proto__\b|\bconstructor\b[^;\n]{0,40}\bprototype\b|"
+            r"\bfor\s*\([^)]*\b(?:in|of)\b[^\n]*\n?[^{]*\{[^}]{0,300}\[\s*[A-Za-z_$][\w$]*\s*\]\s*="
+        ),
+    ),
+    (
+        "electron_ipc",
+        18.0,
+        re.compile(
+            r"\b(?:ipcMain\.(?:handle|on)|ipcRenderer\.(?:invoke|send|sendSync)|"
+            r"contextBridge\.exposeInMainWorld|shell\.openExternal)\s*\("
+        ),
+    ),
+    (
         "http_route_entry",
         12.0,
         re.compile(
@@ -171,7 +188,7 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
 )
 
 JS_GUARD_CHECK_RE = re.compile(
-    r"\b(?:event\.origin|allowedOrigins?|DOMPurify|sanitize|escapeHtml|"
+    r"\b(?:event\.origin|allowedOrigins?|DOMPurify|sanitize|escapeHtml|Object\.hasOwn|hasOwnProperty|Object\.create\s*\(\s*null\s*\)|"
     r"isValid|validate|validator|zod|Joi|yup|path\.resolve\s*\(|startsWith\s*\(|"
     r"requireAuth|isAuthenticated|verifyToken|jwt\.verify\s*\(|"
     r"checkPermission|authorize|whitelist|allowlist|csrf)\b",

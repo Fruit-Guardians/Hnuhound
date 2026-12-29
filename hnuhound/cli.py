@@ -22,6 +22,8 @@ from .js_parser import is_js_bundle_file, parse_js_file
 from .manifest_parser import ManifestInfo, parse_android_manifest
 from .models import SurfaceNode
 from .php_parser import parse_php_file
+from .polyglot_v217 import export_sarif_v210
+from .python_parser import parse_python_file
 from .ranking import rank_and_enrich_nodes
 from .security_audit_v216 import (
     generate_default_threat_model,
@@ -175,6 +177,7 @@ def run_preprocess(
     total_h = 0
     total_js = 0
     total_php = 0
+    total_py = 0
     total_skipped_tp = 0
     total_skipped_min = 0
     all_module_manifests_count = 0
@@ -208,6 +211,7 @@ def run_preprocess(
         total_h += len(idx.header_files)
         total_js += len(idx.js_ts_files)
         total_php += len(idx.php_files)
+        total_py += len(idx.python_files)
         total_skipped_tp += idx.skipped_third_party_dirs
         total_skipped_min += idx.skipped_minified_files
         all_module_manifests_count += len(idx.module_manifests)
@@ -421,6 +425,17 @@ def run_preprocess(
             )
             all_nodes.extend(parsed)
 
+        py_global_list = [_rel_global(fp) for fp in idx.python_files]
+        for fpath, r_global in zip(idx.python_files, py_global_list):
+            rel_files.append(r_global)
+            indexed_file_entries.append((fpath, r_global))
+            parsed = parse_python_file(
+                fpath,
+                idx.source_root,
+                rel_path=r_global,
+            )
+            all_nodes.extend(parsed)
+
     promote_unsanitized_sink_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
     total_before_selection = len(all_nodes)
     exclude_patterns = load_exclude_patterns(exclude_file=exclude_file, inline_patterns=exclude_nodes)
@@ -499,6 +514,7 @@ def run_preprocess(
             "header_files_scanned": total_h,
             "js_ts_files_scanned": total_js,
             "php_files_scanned": total_php,
+            "python_files_scanned": total_py,
             "skipped_third_party_dirs": total_skipped_tp,
             "skipped_minified_files": total_skipped_min,
             "shards_count": len(shards),
@@ -557,7 +573,7 @@ def render_markdown_report(
             f"- **Files scanned**: Java `{st['java_files_scanned']}` | "
             f"C `{st['c_files_scanned']}` | C++ `{st['cpp_files_scanned']}` | "
             f"Headers `{st['header_files_scanned']}` | JS/TS `{st['js_ts_files_scanned']}` | "
-            f"PHP `{st['php_files_scanned']}` "
+            f"PHP `{st['php_files_scanned']}` | Python `{st.get('python_files_scanned', 0)}` "
             f"(skipped third-party dirs: `{st['skipped_third_party_dirs']}`, "
             f"minified JS: `{st['skipped_minified_files']}`)"
         ),
@@ -1196,6 +1212,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Deterministically triage an external SARIF 2.1.0 report against Hnuhound IR/SSA + K3 evidence",
     )
     p.add_argument(
+        "--export-sarif",
+        action="store_true",
+        help="Export findings with K3/3-Axis Quorum/BoundaryContract ledger as SARIF v2.1.0 (report.sarif.json)",
+    )
+    p.add_argument(
         "--verify-patch-against",
         type=Path,
         default=None,
@@ -1317,6 +1338,10 @@ def main(argv: list[str] | None = None) -> int:
     if res.get('patch_verification') is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         (args.out_dir / 'patch_verification.json').write_text(json.dumps(res['patch_verification'], indent=2, ensure_ascii=False), encoding='utf-8')
+    if getattr(args, 'export_sarif', False):
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        sarif_doc = export_sarif_v210(res['nodes'], next_probes=(res.get('theory') or {}).get('next_probes'))
+        (args.out_dir / 'report.sarif.json').write_text(json.dumps(sarif_doc, indent=2, ensure_ascii=False), encoding='utf-8')
     write_outputs(
         res,
         args.out_dir,
@@ -1332,7 +1357,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[OK] Scanned Java={st['java_files_scanned']}, C={st['c_files_scanned']}, "
         f"C++={st['cpp_files_scanned']}, Headers={st['header_files_scanned']}, "
-        f"JS/TS={st['js_ts_files_scanned']}, PHP={st['php_files_scanned']} "
+        f"JS/TS={st['js_ts_files_scanned']}, PHP={st['php_files_scanned']}, Python={st.get('python_files_scanned', 0)} "
         f"in {st['elapsed_ms']} ms -> {st['total_nodes']} nodes ({st['exported_nodes']} exported, "
         f"K3={th['logic_k3_distribution']}) across {st['shards_count']} shards."
     )
@@ -1348,6 +1373,8 @@ def main(argv: list[str] | None = None) -> int:
         written_files.append("fp_diagnosis.json")
     if (th.get("cybernetics") or {}).get("enabled") and args.state is None:
         written_files.append("cybernetic_state.json")
+    if getattr(args, "export_sarif", False):
+        written_files.append("report.sarif.json")
     print(f"[OK] Wrote {', '.join(written_files)} to {args.out_dir.resolve()}")
     return 0
 

@@ -86,6 +86,10 @@ from .math_theory import (
     solve_stackelberg_allocation,
 )
 from .models import SurfaceNode
+from .polyglot_v217 import (
+    link_polyglot_boundaries,
+    pair_poiv_gadgets,
+)
 from .security_audit_v216 import (
     analyze_attack_surface_exposure,
     apply_threat_model,
@@ -1128,6 +1132,9 @@ def rank_and_enrich_nodes(
     quorum_meta = evaluate_three_axis_quorum(all_nodes_for_chains, entry_node_ids, directed_edges)
     variant_meta = expand_confirmed_variants(all_nodes_for_chains)
     threat_model_meta = apply_threat_model(all_nodes_for_chains, threat_model)
+    # v2.17.0: POIV Gadget Pairing + Universal Cross-Language / Cross-Process BoundaryContract Linker
+    poiv_meta = pair_poiv_gadgets(all_nodes_for_chains)
+    boundary_linker_meta = link_polyglot_boundaries(source_root, all_nodes_for_chains, rel_files)
 
     # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
     _, two_graph_meta = detect_two_graph_energy_conflicts(all_nodes_for_chains, directed_edges)
@@ -1321,6 +1328,8 @@ def rank_and_enrich_nodes(
         "attack_surface_reduction": attack_surface_meta,
         "variant_expansion": variant_meta,
         "threat_model": threat_model_meta,
+        "poiv_gadgets": poiv_meta,
+        "boundary_linker": boundary_linker_meta,
         "git_counterfactual_mining": git_feature_mining,
         "root_cause_clustering": cluster_meta,
         "vendored_duplicates_collapsed": vendored_dups_collapsed,

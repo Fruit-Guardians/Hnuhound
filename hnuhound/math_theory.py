@@ -391,6 +391,14 @@ VIOLATION_IMPACT: dict[str, float] = {
     "zip_slip_unvalidated_entry": 90.0,
     "java_xxe_insecure_factory": 88.0,
     "cold_path_loop_overflow": 92.0,
+    "js_prototype_pollution_cwe1321": 90.0,
+    "electron_postmessage_weak_origin": 86.0,
+    "python_unsafe_deserialization": 96.0,
+    "python_ssti_template_injection": 95.0,
+    "python_shell_command_exec": 96.0,
+    "python_sql_orm_injection": 92.0,
+    "python_dynamic_attr_pollution": 88.0,
+    "python_code_eval": 95.0,
     "quantifier_mismatch_forall_implements_exists": 92.0,
     "fail_open_auth_return_true": 92.0,
     "unchecked_alloc_before_copy": 92.0,
@@ -1518,6 +1526,26 @@ def evaluate_hoare_k3_logic(
     if _cold_loop.get("detected"):
         explicit_violations.append("cold_path_loop_overflow")
         ctx["cold_path_loop_overflow"] = _cold_loop
+
+    # v2.17.0 JS/TS 3-Label Prototype Pollution Automaton, Electron weak origin & Python K3 violations
+    from .polyglot_v217 import (
+        detect_electron_weak_postmessage,
+        detect_js_prototype_pollution,
+        detect_python_k3_violations,
+    )
+    if "prototype_pollution" in signals or "postmessage_webview" in signals or "electron_ipc" in signals or ".origin" in code:
+        _pp = detect_js_prototype_pollution(code, method_name=method_name)
+        if _pp.get("detected"):
+            explicit_violations.append("js_prototype_pollution_cwe1321")
+            ctx["prototype_pollution_3label"] = _pp
+        if detect_electron_weak_postmessage(code):
+            explicit_violations.append("electron_postmessage_weak_origin")
+    if any(s in signals for s in ("deserialization_reflect", "template_ssti", "command_exec", "sql_query", "dynamic_attr_pollution", "code_eval")):
+        # Only run Python K3 checks when code looks like Python (`def ` / `import ` / `pickle.` / `subprocess.` / `render_template_string` / `setattr(`)
+        if re.search(r"\b(?:def\s+|async\s+def\s+|pickle\.|yaml\.|torch\.load|subprocess\.|os\.system|render_template_string|jinja2\.|setattr\s*\(|__dict__)", code):
+            for pv in detect_python_k3_violations(code, signals):
+                if pv not in explicit_violations:
+                    explicit_violations.append(pv)
 
 
     # v2.7.0 IR/SSA Constant-Overwrite Disproof vs Multi-Hop / JNI / IDA-C SSA Violations
