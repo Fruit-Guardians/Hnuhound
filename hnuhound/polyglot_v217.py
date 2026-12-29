@@ -6,7 +6,8 @@ Implements four core capabilities from the Hnuhound Polyglot Evolution Roadmap:
    + Electron `postMessage` weak origin check & Next.js / Zod guard awareness.
 2. Python High-SNR K3 Violation Checks (CWE-502 deserialization, CWE-1336 SSTI,
    CWE-78 shell=True command exec, CWE-89 ORM/SQL injection, CWE-915 dynamic attr pollution,
-   CWE-94 eval/exec) with nameless dominance guards (`isinstance`, `int()`, `realpath+sep`).
+   CWE-94 eval/exec) with AST constant-propagation, SandboxedEnvironment awareness,
+   and nameless/interprocedural dominance guards (`isinstance`, `int()`, `realpath+sep`).
 3. Universal Cross-Language / Cross-Process `BoundaryContract` Linker (`BridgeRegistry`):
    - Python <-> C/C++ (`PyMethodDef` + `PyArg_ParseTuple`, `ctypes.CDLL` / `cffi`)
    - Python <-> Rust (`#[pyfunction]` / `#[pyo3(name=...)]`)
@@ -20,11 +21,14 @@ Implements four core capabilities from the Hnuhound Polyglot Evolution Roadmap:
 
 from __future__ import annotations
 
+import ast
 import re
+import textwrap
 from pathlib import Path
 from typing import Any
 
 from .models import SurfaceNode
+from .python_parser import _heal_python_source, has_real_python_eval_call
 
 # ---------------------------------------------------------------------------
 # 1. JS/TS 3-Label Prototype Pollution Automaton + Silent Spring POIV Gadgets
@@ -35,18 +39,19 @@ _JS_PROTO_GUARD_RE = re.compile(
     r"\.hasOwnProperty\s*\(|"
     r"Object\.prototype\.hasOwnProperty\.call\s*\(|"
     r"Object\.create\s*\(\s*null\s*\)|"
+    r"getOwnPropertyNames\s*\(\s*Object\.prototype\s*\)|"
     r"\bnew\s+Map\s*\(|"
     r"['\"]__proto__['\"][^;\n]{0,80}(?:!==|!=|===|==|includes|indexOf|has\s*\()|"
     r"(?:!==|!=|===|==)[^;\n]{0,40}['\"]__proto__['\"]"
 )
 _JS_TWO_LEVEL_WRITE_RE = re.compile(
-    r"\b([A-Za-z_$][\w$]*)\s*\[\s*([A-Za-z_$][\w$]*)\s*\]\s*\[\s*([A-Za-z_$][\w$]*)\s*\]\s*="
+    r"\b([A-Za-z_$][\w$]*)\s*\[\s*([A-Za-z_$][\w$]*)\s*\]\s*\[\s*([A-Za-z_$][\w$]*)\s*\]\s*(?<![=!<>])=(?!=)"
 )
 _JS_RECURSIVE_MERGE_WRITE_RE = re.compile(
-    r"\b([A-Za-z_$][\w$]*)\s*\[\s*([A-Za-z_$][\w$]*)\s*\]\s*=\s*([^;\n]+)"
+    r"\b([A-Za-z_$][\w$]*)\s*\[\s*([A-Za-z_$][\w$]*)\s*\]\s*(?<![=!<>])=(?!=)\s*([^;\n]+)"
 )
 _JS_DYNAMIC_READ_RE = re.compile(
-    r"(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*\[\s*([A-Za-z_$][\w$]*)\s*\]"
+    r"(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*(?<![=!<>])=(?!=)\s*([A-Za-z_$][\w$]*)\s*\[\s*([A-Za-z_$][\w$]*)\s*\]"
 )
 _JS_LOOP_KEY_RE = re.compile(
     r"\bfor\s*\(\s*(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s+(?:in|of)\b|"
@@ -71,20 +76,30 @@ _ELECTRON_STRICT_ORIGIN_RE = re.compile(
 )
 
 
-def detect_js_prototype_pollution(code: str, method_name: str = "") -> dict[str, Any]:
+def detect_js_prototype_pollution(
+    code: str,
+    method_name: str = "",
+    *,
+    verified_guards: set[str] | None = None,
+) -> dict[str, Any]:
     """3-Label Automaton (L_VAL | L_KEY | L_PROTO_HANDLE) for JS/TS CWE-1321.
 
     Distinguishes real prototype guards (`Object.hasOwn`, `hasOwnProperty`,
-    `__proto__` blocklist, `Object.create(null)`, `Map`) from pseudo-guards
+    `__proto__` + `constructor` blocklist, `Object.create(null)`, `Map`, or
+    interprocedurally verified `proto` validator summaries) from pseudo-guards
     (`typeof x === "object"`).
     """
+    if verified_guards and "proto" in verified_guards:
+        return {"detected": False, "guarded": True, "labels": [], "reason": "interproc_proto_guard_verified"}
+
     # Strict container/ownership guards always protect against prototype pollution.
     # A `__proto__`-only string check WITHOUT also blocking `constructor`/`prototype`
     # is bypassable via `constructor.prototype` (CVE-2021-44906, minimist v1.2.5).
     strict_container_guard = bool(
         re.search(
             r"Object\.hasOwn\s*\(|\.hasOwnProperty\s*\(|Object\.prototype\.hasOwnProperty\.call\s*\("
-            r"|Object\.create\s*\(\s*null\s*\)|\bnew\s+Map\s*\(|isConstructorOrProto\s*\(",
+            r"|Object\.create\s*\(\s*null\s*\)|\bnew\s+Map\s*\(|isConstructorOrProto\s*\("
+            r"|getOwnPropertyNames\s*\(\s*Object\.prototype\s*\)",
             code,
         )
     )
@@ -93,7 +108,7 @@ def detect_js_prototype_pollution(code: str, method_name: str = "") -> dict[str,
     if strict_container_guard or (has_proto_blk and has_ctor_blk):
         return {"detected": False, "guarded": True, "labels": [], "reason": "proto_guard_present"}
 
-    # Pattern A: Direct 2-level dynamic property write `obj[k1][k2] = val`
+    # Pattern A: Direct 2-level dynamic property write `obj[k1][k2] = val` (rejecting `===` / `==` / `!==`)
     m2 = _JS_TWO_LEVEL_WRITE_RE.search(code)
     if m2:
         base, k1, k2 = m2.group(1), m2.group(2), m2.group(3)
@@ -121,10 +136,15 @@ def detect_js_prototype_pollution(code: str, method_name: str = "") -> dict[str,
                         "reason": f"recursive_or_nested_merge_write({base}[{key}]=val)",
                     }
 
-    # Pattern C: Dynamic path walk `cur = cur[k]` inside loop followed by `cur[last] = val`
+    # Pattern C: Dynamic path walk `cur = cur[k]` inside loop paired with `cur[last] = val`
+    # (either lexically after `cur = cur[k]` OR in an earlier branch of the same loop such as
+    # `if (isLast) { cur[k] = val; } else { cur = cur[k]; }` as in express-fileupload CVE-2020-7699)
     for rm in _JS_DYNAMIC_READ_RE.finditer(code):
         lhs, rhs_base, k1 = rm.group(1), rm.group(2), rm.group(3)
-        if lhs == rhs_base and re.search(rf"\b{re.escape(lhs)}\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*=", code[rm.end() :]):
+        if lhs == rhs_base and re.search(
+            rf"\b{re.escape(lhs)}\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*(?<![=!<>])=(?!=)",
+            code,
+        ):
             return {
                 "detected": True,
                 "guarded": False,
@@ -197,8 +217,203 @@ def pair_poiv_gadgets(nodes: list[SurfaceNode]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 2. Python High-SNR K3 Violation Checks (Nameless Dominance Guard Aware)
+# 2. Python High-SNR K3 Violation Checks (AST Constant & Sandbox Aware)
 # ---------------------------------------------------------------------------
+
+_PY_LINENO_GUTTER_RE = re.compile(r"^[ \t]*\d+:\s?")
+
+
+def _strip_py_lineno_gutter(code: str) -> str:
+    stripped_lines = [_PY_LINENO_GUTTER_RE.sub("", ln) for ln in code.splitlines()]
+    return textwrap.dedent("\n".join(stripped_lines))
+
+
+def _py_ast_dotted(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        lhs = _py_ast_dotted(node.value)
+        return f"{lhs}.{node.attr}" if lhs else node.attr
+    if isinstance(node, ast.Call):
+        return _py_ast_dotted(node.func)
+    return ""
+
+
+def _py_ast_is_literal_const(node: ast.AST | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_py_ast_is_literal_const(e) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(_py_ast_is_literal_const(k) and _py_ast_is_literal_const(v) for k, v in zip(node.keys, node.values))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _py_ast_is_literal_const(node.operand)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _py_ast_is_literal_const(node.left) and _py_ast_is_literal_const(node.right)
+    return False
+
+
+def _py_ast_is_const_in_env(
+    node: ast.AST | None,
+    const_vars: set[str],
+    const_self_fields: set[str],
+) -> bool:
+    if _py_ast_is_literal_const(node):
+        return True
+    if isinstance(node, ast.Name):
+        return node.id in const_vars
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}:
+        return f"self.{node.attr}" in const_self_fields
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_py_ast_is_const_in_env(e, const_vars, const_self_fields) for e in node.elts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return _py_ast_is_const_in_env(node.left, const_vars, const_self_fields) and _py_ast_is_const_in_env(
+            node.right, const_vars, const_self_fields
+        )
+    return False
+
+
+def _is_sandboxed_jinja_env_call(node: ast.AST | None) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    callee = _py_ast_dotted(node.func).rsplit(".", 1)[-1]
+    return callee in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}
+
+
+def _is_template_env_receiver(
+    recv_node: ast.AST,
+    unsandboxed_env_vars: set[str],
+    sandboxed_env_vars: set[str],
+) -> bool:
+    """Distinguish Jinja2/Django template Environment/Engine `.from_string(...)` from unrelated `ClassName.from_string(...)`."""
+    recv_dn = _py_ast_dotted(recv_node)
+    if isinstance(recv_node, ast.Call):
+        callee_bare = _py_ast_dotted(recv_node.func).rsplit(".", 1)[-1]
+        return (
+            callee_bare.endswith("Environment")
+            or callee_bare in {"Engine", "get_default"}
+            or "jinja" in recv_dn.lower()
+        )
+    if recv_dn in unsandboxed_env_vars or recv_dn in sandboxed_env_vars:
+        return True
+    tail = recv_dn.rsplit(".", 1)[-1]
+    if tail and tail[0].isupper():
+        return tail.endswith(("Environment", "Engine"))
+    return any(tok in recv_dn.lower() for tok in ("env", "jinja", "template", "tmpl", "engine"))
+
+
+def _collect_py_ast_const_and_sandbox_env(
+    tree: ast.Module,
+    verified_guards: set[str],
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Return `(const_vars, const_self_fields, sandboxed_env_vars, unsandboxed_env_vars)`."""
+    const_vars: set[str] = {
+        g.split(":", 1)[1] for g in verified_guards if g.startswith("param_const:")
+    }
+    const_self_fields: set[str] = {
+        g.split(":", 1)[1] for g in verified_guards if g.startswith("field_const:")
+    }
+    sandboxed_env_vars: set[str] = set()
+    unsandboxed_env_vars: set[str] = set()
+    tainted_reassigned: set[str] = set()
+
+    # Walk top-level or function-body statements to collect constant bindings, tuple-loop constants & sandboxed envs
+    roots: list[ast.AST] = []
+    for st in tree.body:
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            roots.extend(st.body)
+        else:
+            roots.append(st)
+
+    for node in ast.walk(ast.Module(body=roots, type_ignores=[])):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            val = node.value
+            targets = node.targets if isinstance(node, ast.Assign) else ([node.target] if node.target else [])
+            for tgt in targets:
+                if isinstance(tgt, ast.Name):
+                    vname = tgt.id
+                    if val is not None and _is_sandboxed_jinja_env_call(val):
+                        sandboxed_env_vars.add(vname)
+                    elif isinstance(val, ast.Call) and _py_ast_dotted(val.func).rsplit(".", 1)[-1] == "Environment":
+                        unsandboxed_env_vars.add(vname)
+                    if val is not None and _py_ast_is_literal_const(val) and vname not in tainted_reassigned:
+                        const_vars.add(vname)
+                    else:
+                        const_vars.discard(vname)
+                        tainted_reassigned.add(vname)
+                elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in {"self", "cls"}:
+                    fkey = f"self.{tgt.attr}"
+                    if val is not None and _is_sandboxed_jinja_env_call(val):
+                        sandboxed_env_vars.add(fkey)
+                    elif isinstance(val, ast.Call) and _py_ast_dotted(val.func).rsplit(".", 1)[-1] == "Environment":
+                        unsandboxed_env_vars.add(fkey)
+                    if val is not None and not _py_ast_is_literal_const(val) and fkey not in const_self_fields:
+                        const_self_fields.discard(fkey)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            const_vars.discard(node.target.id)
+            tainted_reassigned.add(node.target.id)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            it = node.iter
+            tgt = node.target
+            if isinstance(tgt, ast.Name) and _py_ast_is_literal_const(it):
+                if tgt.id not in tainted_reassigned:
+                    const_vars.add(tgt.id)
+            elif (
+                isinstance(tgt, (ast.Tuple, ast.List))
+                and isinstance(it, (ast.Tuple, ast.List, ast.Set))
+                and it.elts
+                and all(isinstance(row, (ast.Tuple, ast.List)) for row in it.elts)
+            ):
+                for slot_idx, slot_tgt in enumerate(tgt.elts):
+                    if isinstance(slot_tgt, ast.Name) and slot_tgt.id not in tainted_reassigned:
+                        if all(
+                            slot_idx < len(row.elts) and _py_ast_is_literal_const(row.elts[slot_idx])
+                            for row in it.elts
+                        ):
+                            const_vars.add(slot_tgt.id)
+
+    return const_vars, const_self_fields, sandboxed_env_vars, unsandboxed_env_vars
+
+
+def _sql_expr_has_non_const_interpolation(
+    expr: ast.AST | None,
+    const_vars: set[str],
+    const_self_fields: set[str],
+) -> bool:
+    """True iff `expr` constructs a SQL query via f-string / `%` / `+` / `.format` with at least one non-constant term."""
+    if expr is None or _py_ast_is_const_in_env(expr, const_vars, const_self_fields):
+        return False
+
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.JoinedStr):
+            for part in sub.values:
+                if isinstance(part, ast.FormattedValue) and not _py_ast_is_const_in_env(
+                    part.value, const_vars, const_self_fields
+                ):
+                    return True
+        elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Add):
+            if not (
+                _py_ast_is_const_in_env(sub.left, const_vars, const_self_fields)
+                and _py_ast_is_const_in_env(sub.right, const_vars, const_self_fields)
+            ):
+                return True
+        elif isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mod):
+            rhs = sub.right
+            if isinstance(rhs, (ast.Tuple, ast.List)):
+                if any(not _py_ast_is_const_in_env(e, const_vars, const_self_fields) for e in rhs.elts):
+                    return True
+            elif not _py_ast_is_const_in_env(rhs, const_vars, const_self_fields):
+                return True
+        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "format":
+            fmt_terms = [*sub.args, *(kw.value for kw in sub.keywords if kw.value is not None)]
+            if any(not _py_ast_is_const_in_env(t, const_vars, const_self_fields) for t in fmt_terms):
+                return True
+    return False
+
 
 def detect_python_k3_violations(
     code: str,
@@ -206,7 +421,7 @@ def detect_python_k3_violations(
     *,
     verified_guards: set[str] | None = None,
 ) -> list[str]:
-    """Deterministic Python K3 explicit violation checks honoring nameless & interprocedural dominance guards."""
+    """Deterministic Python K3 explicit violation checks honoring AST constants, SandboxedEnvironment & dominance guards."""
     viols: list[str] = []
     vg = verified_guards or set()
     has_escape_guard = "escape" in vg
@@ -218,6 +433,15 @@ def detect_python_k3_violations(
         )
     )
 
+    clean_src = _strip_py_lineno_gutter(code)
+    tree, _ = _heal_python_source(clean_src)
+    const_vars: set[str] = set()
+    const_self_fields: set[str] = set()
+    sandboxed_env_vars: set[str] = set()
+    unsandboxed_env_vars: set[str] = set()
+    if tree is not None:
+        const_vars, const_self_fields, sandboxed_env_vars, unsandboxed_env_vars = _collect_py_ast_const_and_sandbox_env(tree, vg)
+
     # 1. CWE-502 Unsafe Deserialization
     if "deserialization_reflect" in signals:
         if re.search(r"\b(?:pickle|cPickle|dill|cloudpickle|shelve|marshal)\.(?:loads?|Unpickler)\s*\(", code):
@@ -227,13 +451,51 @@ def detect_python_k3_violations(
         elif re.search(r"\btorch\.load\s*\(", code) and not re.search(r"\bweights_only\s*=\s*True\b", code):
             viols.append("python_unsafe_deserialization")
 
-    # 2. CWE-1336 SSTI (render_template_string / jinja2.Template with dynamic input)
-    if "template_ssti" in signals:
-        if re.search(
-            r"\b(?:render_template_string|jinja2\.Template|Template|from_string)\s*\(\s*(?!['\"][^'\"]*['\"]\s*\))",
-            code,
-        ) and not has_numeric_narrowing:
-            viols.append("python_ssti_template_injection")
+    # 2. CWE-1336 SSTI (`render_template_string`, `jinja2.Template`, `Environment(...).from_string` vs `ImmutableSandboxedEnvironment`)
+    if "template_ssti" in signals and not has_escape_guard:
+        if tree is not None:
+            has_unsafe_ssti = False
+            for sub in ast.walk(tree):
+                if not isinstance(sub, ast.Call):
+                    continue
+                fn_dn = _py_ast_dotted(sub.func)
+                bare = fn_dn.rsplit(".", 1)[-1]
+                is_direct_tpl = fn_dn in {"render_template_string", "flask.render_template_string", "jinja2.Template", "Template"}
+                is_from_str = isinstance(sub.func, ast.Attribute) and bare == "from_string"
+                if not (is_direct_tpl or is_from_str):
+                    continue
+                if is_from_str:
+                    recv_node = sub.func.value
+                    if not _is_template_env_receiver(recv_node, unsandboxed_env_vars, sandboxed_env_vars):
+                        continue
+                    recv_dn = _py_ast_dotted(recv_node)
+                    if _is_sandboxed_jinja_env_call(recv_node):
+                        continue
+                    if recv_dn in sandboxed_env_vars:
+                        continue
+                    if "ssti_sandbox" in vg and recv_dn.startswith("self."):
+                        continue
+                kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg}
+                tpl_arg = sub.args[0] if sub.args else kw_map.get("source")
+                if tpl_arg is not None and _py_ast_is_const_in_env(tpl_arg, const_vars, const_self_fields):
+                    continue
+                if isinstance(tpl_arg, ast.Call) and _py_ast_dotted(tpl_arg.func) in {"int", "float", "str", "bool"} and _py_ast_dotted(tpl_arg.func) != "str":
+                    continue
+                if isinstance(tpl_arg, ast.Name) and re.search(rf"\bisinstance\s*\(\s*{re.escape(tpl_arg.id)}\s*,[^)]*(?:int|float|bool|UUID)\b", code):
+                    continue
+                has_unsafe_ssti = True
+                break
+            if has_unsafe_ssti:
+                viols.append("python_ssti_template_injection")
+        else:
+            if (
+                re.search(
+                    r"\b(?:render_template_string|jinja2\.Template|Template|from_string)\s*\(\s*(?!['\"][^'\"]*['\"]\s*\))",
+                    code,
+                )
+                and not re.search(r"\b(?:ImmutableSandboxedEnvironment|SandboxedEnvironment)\b", code)
+            ):
+                viols.append("python_ssti_template_injection")
 
     # 3. CWE-78 Command Injection (`shell=True` or `os.system`/`os.popen` with non-literal)
     if "command_exec" in signals and not has_escape_guard and not re.search(r"\bshlex\.quote\s*\(", code):
@@ -242,28 +504,80 @@ def detect_python_k3_violations(
         elif re.search(r"\bsubprocess\.\w+\s*\([^)]*\bshell\s*=\s*True\b", code, re.DOTALL):
             viols.append("python_shell_command_exec")
 
-    # 4. CWE-89 SQL / ORM Injection (f-string / % / + concatenation into execute/raw/extra/text)
+    # 4. CWE-89 SQL / ORM Injection (f-string / % / + / .format concatenation with non-constant terms)
     if "sql_query" in signals and not has_numeric_narrowing:
-        if re.search(
-            r"(?:\.(?:execute|raw|extra)|(?:RawSQL|text))\s*\(\s*(?:f['\"]|['\"][^'\"]*['\"]\s*(?:\+|%|\.format\s*\())",
-            code,
-        ):
-            viols.append("python_sql_orm_injection")
+        if tree is not None:
+            has_unsafe_sql = False
+            for sub in ast.walk(tree):
+                if not isinstance(sub, ast.Call):
+                    continue
+                fn_dn = _py_ast_dotted(sub.func)
+                bare = fn_dn.rsplit(".", 1)[-1]
+                if bare in {"execute", "executemany", "raw", "extra"} and isinstance(sub.func, ast.Attribute):
+                    sql_arg = sub.args[0] if sub.args else None
+                    if _sql_expr_has_non_const_interpolation(sql_arg, const_vars, const_self_fields):
+                        has_unsafe_sql = True
+                        break
+                elif bare in {"RawSQL", "text"} and (fn_dn in {"RawSQL", "text", "sqlalchemy.text"}):
+                    sql_arg = sub.args[0] if sub.args else None
+                    if _sql_expr_has_non_const_interpolation(sql_arg, const_vars, const_self_fields):
+                        has_unsafe_sql = True
+                        break
+            if has_unsafe_sql:
+                viols.append("python_sql_orm_injection")
+        else:
+            if re.search(
+                r"(?:\.(?:execute|raw|extra)|(?:RawSQL|text))\s*\(\s*(?:f['\"]|['\"][^'\"]*['\"]\s*(?:\+|%|\.format\s*\())",
+                code,
+            ):
+                viols.append("python_sql_orm_injection")
 
     # 5. CWE-915 Dynamic Attribute / Class-Meta Pollution (`setattr(obj, dyn_k, val)` / `__dict__[dyn_k] = val`)
     if "dynamic_attr_pollution" in signals and not has_escape_guard:
         has_meta_guard = bool(
             re.search(r"startswith\s*\(\s*['\"]_['\"]\s*\)|__class__|__globals__|__builtins__|ALLOWED_ATTRS|allowlist", code, re.IGNORECASE)
         )
-        if not has_meta_guard and (
-            re.search(r"\bsetattr\s*\(\s*[^,]+,\s*(?!['\"])[A-Za-z_]", code)
-            or re.search(r"\.__dict__\s*\[\s*(?!['\"])[A-Za-z_]\w*\s*\]\s*=", code)
-        ):
-            viols.append("python_dynamic_attr_pollution")
+        if not has_meta_guard:
+            if tree is not None:
+                has_unsafe_attr = False
+                for sub in ast.walk(tree):
+                    if isinstance(sub, ast.Call) and _py_ast_dotted(sub.func) in {"setattr", "builtins.setattr"}:
+                        if len(sub.args) >= 2 and not _py_ast_is_const_in_env(sub.args[1], const_vars, const_self_fields):
+                            has_unsafe_attr = True
+                            break
+                    elif isinstance(sub, ast.Assign):
+                        for tgt in sub.targets:
+                            if (
+                                isinstance(tgt, ast.Subscript)
+                                and isinstance(tgt.value, ast.Attribute)
+                                and tgt.value.attr == "__dict__"
+                                and not _py_ast_is_const_in_env(tgt.slice, const_vars, const_self_fields)
+                            ):
+                                has_unsafe_attr = True
+                                break
+                if has_unsafe_attr:
+                    viols.append("python_dynamic_attr_pollution")
+            elif (
+                re.search(r"\bsetattr\s*\(\s*[^,]+,\s*(?!['\"])[A-Za-z_]", code)
+                or re.search(r"\.__dict__\s*\[\s*(?!['\"])[A-Za-z_]\w*\s*\]\s*=", code)
+            ):
+                viols.append("python_dynamic_attr_pollution")
 
-    # 6. CWE-94 Dynamic eval/exec
+    # 6. CWE-94 Dynamic eval/exec (excluding `def eval(...)` method headers and `model.eval()` attribute calls)
     if "code_eval" in signals and not has_numeric_narrowing:
-        if re.search(r"\b(?:eval|exec)\s*\(\s*(?!['\"][^'\"]*['\"]\s*\))", code):
+        if tree is not None:
+            has_unsafe_eval = False
+            for sub in ast.walk(tree):
+                if isinstance(sub, ast.Call):
+                    fn_dn = _py_ast_dotted(sub.func)
+                    if fn_dn in {"eval", "exec", "builtins.eval", "builtins.exec"}:
+                        a0 = sub.args[0] if sub.args else None
+                        if a0 is not None and not _py_ast_is_const_in_env(a0, const_vars, const_self_fields):
+                            has_unsafe_eval = True
+                            break
+            if has_unsafe_eval:
+                viols.append("python_code_eval")
+        elif has_real_python_eval_call(code, include_compile=False, require_non_literal=True):
             viols.append("python_code_eval")
 
     return viols

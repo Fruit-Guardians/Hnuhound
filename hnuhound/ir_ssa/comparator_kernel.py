@@ -20,7 +20,7 @@ from .domain import _PY_SINK_KIND_SIG
 KERNEL_VERSION = "comparator_v1"
 
 VALID_ROLES = frozenset({"sink", "sanitizer", "validator", "numeric_coercion", "passthrough"})
-VALID_GUARDS = frozenset({"path", "host", "escape", "auth"})
+VALID_GUARDS = frozenset({"path", "host", "escape", "auth", "proto"})
 VALID_CLEAR_CHARS = frozenset({"path_sep", "shell_meta", "sql_quote", "html_js", "crlf", "null_byte"})
 VALID_SINK_KINDS = frozenset(_PY_SINK_KIND_SIG.keys())
 

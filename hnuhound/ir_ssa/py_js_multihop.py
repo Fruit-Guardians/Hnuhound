@@ -4,17 +4,20 @@ Brings Python and JavaScript/TypeScript frontends to interprocedural parity with
 Hnuhound's Java/Kotlin/C/C++ IR/SSA engine while keeping `dependencies = []`:
 
 1. Whole-repo buildless lowering of Python (`ast` + fault-tolerant pre-healer) and
-   JS/TS (ESM/CommonJS imports, classes, arrow functions, Express/Fastify/Next routes,
-   and Electron `ipcMain` handlers) into a unified statement-level Micro-IR.
+   JS/TS (ESM/CommonJS imports, default `module.exports = function(...)`, classes,
+   arrow functions, Express/Fastify/Next routes, and Electron `ipcMain` handlers)
+   into a unified statement-level Micro-IR.
 2. Tarjan Strongly Connected Component (SCC) bottom-up fixed-point summary solver:
    - `validator_param_guards`: throwing/raising void validators (`ensure_safe_path(base, p)`)
-   - `bool_pred_param_guards`: boolean predicate helpers (`if not is_allowed_host(u): return`)
+   - `bool_pred_param_guards`: boolean predicate helpers (`if not is_allowed_host(u): return`,
+     `if (!isSafeFromPollution(cur, k)) continue`)
    - `return_sanitized_guards`: sanitizer & numeric-narrowing return helpers (`clean_cmd(x)`)
    - `param_to_return`: N-hop passthrough data-flow transformers (`normalize(x) -> x.strip()`)
    - `param_sinks`: N-hop parameter-to-sink summaries with step-by-step witness chains
 3. Two-pass Shannon EIG external sanitizer/validator summary inference verified
    through `comparator_kernel.py` (`verify_solver_result`).
-4. SSA constant-overwrite & closed-world constant-caller disproofs.
+4. SSA constant-overwrite, closed-world constant-caller (`param_const:*`), and
+   constructor-initialized constant class-field (`field_const:self.*`) disproofs.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ _GENERIC_METHOD_NAMES: frozenset[str] = frozenset(
         "open", "close", "read", "write", "load", "save", "parse", "format",
         "process", "handle", "execute", "query", "update", "delete", "create",
         "render", "send", "to_dict", "from_dict", "toString", "valueOf", "then",
+        "exports", "default", "clear", "pop", "put", "remove",
     }
 )
 
@@ -75,9 +79,27 @@ class _IrCall:
     raw_callee: str
     bare_name: str
     receiver: str  # e.g. "self", "this", module alias, or local var
-    arg_vars: list[set[str]]  # per argument position: set of local variable names referenced
-    arg_is_const: list[bool]  # per argument position: True iff pure constant literal
+    arg_vars: list[set[str]]  # positional argument variable references
+    arg_is_const: list[bool]  # positional argument constant flags
     line: int
+    kw_args: dict[str, tuple[set[str], bool]] = field(default_factory=dict)  # kw_name -> (vars, is_const)
+
+
+def _align_call_arg(
+    call: _IrCall,
+    callee_params: list[str],
+    param_idx: int,
+) -> tuple[set[str], bool, bool]:
+    """Resolve `(arg_vars, is_const, was_provided)` for formal `param_idx` of `callee_params`."""
+    if param_idx < len(call.arg_vars):
+        is_c = param_idx < len(call.arg_is_const) and call.arg_is_const[param_idx]
+        return call.arg_vars[param_idx], is_c, True
+    if param_idx < len(callee_params):
+        pname = callee_params[param_idx]
+        if pname in call.kw_args:
+            kvs, kc = call.kw_args[pname]
+            return kvs, kc, True
+    return set(), False, False
 
 
 @dataclass(slots=True)
@@ -113,7 +135,7 @@ class _SinkStmt:
     line: int
     sink_kind: str  # must be in comparator_kernel VALID_SINK_KINDS
     sink_signal: str
-    required_guard: str  # "escape" | "path" | "host"
+    required_guard: str  # "escape" | "path" | "host" | "proto"
     arg_vars: set[str] = field(default_factory=set)
     inline_calls: list[_IrCall] = field(default_factory=list)
     inline_guards: set[str] = field(default_factory=set)
@@ -154,8 +176,10 @@ class _IrFunc:
     is_method: bool = False
     is_entry: bool = False
     is_exported: bool = True
+    param_defaults_const: set[int] = field(default_factory=set)
     tainted_entry_params: set[int] = field(default_factory=set)
     entry_guards: set[str] = field(default_factory=set)
+    sandboxed_self_fields: set[str] = field(default_factory=set)
     imports_map: dict[str, tuple[str, str]] = field(default_factory=dict)  # local_alias -> (target_module_key, exported_symbol_or_*)
     local_var_types: dict[str, str] = field(default_factory=dict)
     stmts: list[_Stmt] = field(default_factory=list)
@@ -243,6 +267,8 @@ def _py_is_const_node(node: ast.AST | None) -> bool:
         return all(_py_is_const_node(k) and _py_is_const_node(v) for k, v in zip(node.keys, node.values))
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
         return _py_is_const_node(node.operand)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _py_is_const_node(node.left) and _py_is_const_node(node.right)
     return False
 
 
@@ -251,10 +277,10 @@ def _py_collect_names(node: ast.AST | None) -> set[str]:
         return set()
     out: set[str] = set()
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
-            out.add(sub.id)
-        elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+        if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in {"self", "cls"}:
             out.add(f"self.{sub.attr}")
+        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in {"self", "cls"}:
+            out.add(sub.id)
     return out
 
 
@@ -306,6 +332,8 @@ def _py_inline_sanitizer_guards(node: ast.AST | None) -> tuple[set[str], set[str
             arg_names |= _py_collect_names(a)
         if fn in {"int", "float", "bool", "uuid.UUID", "UUID"}:
             guards |= {"escape", "path", "host"}
+        elif bare in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
+            guards |= {"escape", "ssti_sandbox"}
         elif fn in {"shlex.quote", "pipes.quote", "html.escape", "markupsafe.escape", "cgi.escape"}:
             guards.add("escape")
         elif fn in {"os.path.basename", "posixpath.basename", "ntpath.basename", "werkzeug.utils.secure_filename", "secure_filename"}:
@@ -332,12 +360,15 @@ def _py_extract_calls(node: ast.AST | None) -> list[_IrCall]:
         else:
             recv, bare = "", raw
         arg_vars = [_py_collect_names(a) for a in sub.args]
+        arg_const = [_py_is_const_node(a) for a in sub.args]
+        kw_map: dict[str, tuple[set[str], bool]] = {}
         for kw in sub.keywords:
             if kw.value is not None:
-                arg_vars.append(_py_collect_names(kw.value))
-        arg_const = [_py_is_const_node(a) for a in sub.args] + [
-            _py_is_const_node(kw.value) for kw in sub.keywords if kw.value is not None
-        ]
+                if kw.arg:
+                    kw_map[kw.arg] = (_py_collect_names(kw.value), _py_is_const_node(kw.value))
+                else:
+                    arg_vars.append(_py_collect_names(kw.value))
+                    arg_const.append(_py_is_const_node(kw.value))
         calls.append(
             _IrCall(
                 raw_callee=raw,
@@ -346,12 +377,17 @@ def _py_extract_calls(node: ast.AST | None) -> list[_IrCall]:
                 arg_vars=arg_vars,
                 arg_is_const=arg_const,
                 line=getattr(sub, "lineno", 1),
+                kw_args=kw_map,
             )
         )
     return calls
 
 
-def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
+def _py_classify_sink_call(
+    call_node: ast.Call,
+    *,
+    sandboxed_vars: set[str] | None = None,
+) -> _SinkStmt | None:
     fn = _py_dotted_name(call_node.func)
     if not fn:
         return None
@@ -384,7 +420,6 @@ def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
         a0 = call_node.args[0] if call_node.args else kw_map.get("args")
         shell_node = kw_map.get("shell")
         shell_true = isinstance(shell_node, ast.Constant) and shell_node.value is True
-        # Safe if `shell` is not True AND `a0` is a List/Tuple whose element 0 is a constant binary string!
         if not shell_true and isinstance(a0, (ast.List, ast.Tuple)) and a0.elts and _py_is_const_node(a0.elts[0]):
             return None
         ig, _ = _py_inline_sanitizer_guards(a0)
@@ -400,13 +435,28 @@ def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
             detail=f"{fn}(..., shell={shell_true})",
         )
 
-    # 2. Code Eval & SSTI
-    if fn in {"eval", "exec"} or bare in {"render_template_string", "from_string"} or fn in {"jinja2.Template"}:
-        # Must NOT be a method `.eval()` on ML model (only bare `eval`/`exec` or template APIs)
+    # 2. Code Eval & SSTI (`ImmutableSandboxedEnvironment` / `SandboxedEnvironment` aware)
+    if fn in {"eval", "exec"} or bare in {"render_template_string", "from_string"} or fn in {"jinja2.Template", "Template"}:
         if bare in {"eval", "exec"} and isinstance(call_node.func, ast.Attribute):
             return None
-        a0 = call_node.args[0] if call_node.args else None
+        a0 = call_node.args[0] if call_node.args else kw_map.get("source")
         ig, _ = _py_inline_sanitizer_guards(a0)
+        if bare == "from_string" and isinstance(call_node.func, ast.Attribute):
+            recv_node = call_node.func.value
+            recv_dn = _py_dotted_name(recv_node)
+            recv_bare = recv_dn.rsplit(".", 1)[-1]
+            if isinstance(recv_node, ast.Call):
+                if not (recv_bare.endswith("Environment") or recv_bare in {"Engine", "get_default"}):
+                    return None
+            else:
+                if recv_bare and recv_bare[0].isupper() and not recv_bare.endswith(("Environment", "Engine")):
+                    return None
+                if not any(tok in recv_dn.lower() for tok in ("env", "jinja", "template", "tmpl", "engine")):
+                    return None
+            if recv_bare in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"} or (
+                sandboxed_vars and recv_dn in sandboxed_vars
+            ):
+                ig |= {"escape", "ssti_sandbox"}
         sig = "template_ssti" if ("template" in fn.lower() or bare == "from_string") else "code_eval"
         return _SinkStmt(
             line=ln,
@@ -420,7 +470,25 @@ def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
             detail=f"{fn}(...)",
         )
 
-    # 3. Unsafe Deserialization
+    # 3. Dynamic Attribute Pollution (`setattr(obj, dyn_attr, val)`)
+    if fn in {"setattr", "builtins.setattr"} and len(call_node.args) >= 2:
+        key_arg = call_node.args[1]
+        if _py_is_const_node(key_arg):
+            return None
+        ig, _ = _py_inline_sanitizer_guards(key_arg)
+        return _SinkStmt(
+            line=ln,
+            sink_kind="command_exec",
+            sink_signal="dynamic_attr_pollution",
+            required_guard="escape",
+            arg_vars=_py_collect_names(key_arg),
+            inline_calls=_py_extract_calls(key_arg),
+            inline_guards=ig,
+            is_const_arg=False,
+            detail="setattr(obj, dynamic_key, ...)",
+        )
+
+    # 4. Unsafe Deserialization
     if fn in {
         "pickle.loads", "pickle.load", "cPickle.loads", "cPickle.load",
         "dill.loads", "dill.load", "cloudpickle.loads", "cloudpickle.load",
@@ -468,13 +536,13 @@ def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
             detail="torch.load(..., weights_only!=True)",
         )
 
-    # 4. SQL / ORM Raw Query
+    # 5. SQL / ORM Raw Query
     if bare in {"execute", "executemany", "raw", "RawSQL", "text"} and (
         isinstance(call_node.func, ast.Attribute) or bare in {"RawSQL", "text"}
     ):
         a0 = call_node.args[0] if call_node.args else None
         if a0 is None or _py_is_const_node(a0):
-            return None  # Parameterized query with constant SQL string is safe!
+            return None
         ig, _ = _py_inline_sanitizer_guards(a0)
         is_inline_concat = _py_expr_is_dynamic_concat(a0)
         return _SinkStmt(
@@ -490,7 +558,7 @@ def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
             detail=f"{fn}(dynamic_sql)",
         )
 
-    # 5. File / Path / Archive Sink
+    # 6. File / Path / Archive Sink
     if fn in {
         "open", "os.remove", "os.unlink", "shutil.rmtree", "shutil.copy", "shutil.move",
         "shutil.unpack_archive", "send_file", "flask.send_file", "FileResponse",
@@ -511,7 +579,7 @@ def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
             detail=f"{fn}(...)",
         )
 
-    # 6. SSRF / Network Request Sink
+    # 7. SSRF / Network Request Sink
     if fn in {
         "requests.get", "requests.post", "requests.put", "requests.delete", "requests.request",
         "urllib.request.urlopen", "urlopen", "httpx.get", "httpx.post", "httpx.request",
@@ -536,7 +604,7 @@ def _py_classify_sink_call(call_node: ast.Call) -> _SinkStmt | None:
 
 
 def _py_body_Always_Exits(stmts: list[ast.stmt]) -> bool:
-    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise))
+    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
 
 
 def _py_extract_cond_guards(
@@ -545,10 +613,7 @@ def _py_extract_cond_guards(
     negated: bool,
     alias_origins: dict[str, set[str]],
 ) -> tuple[set[str], set[str], list[tuple[_IrCall, bool]]]:
-    """Analyze a Python condition `test` (or its negation on early-exit `if test: raise/return`).
-
-    Returns `(guarded_vars, guard_domains, predicate_calls)`.
-    """
+    """Analyze a Python condition `test` (or its negation on early-exit `if test: raise/return/continue`)."""
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         return _py_extract_cond_guards(test.operand, negated=not negated, alias_origins=alias_origins)
 
@@ -562,9 +627,7 @@ def _py_extract_cond_guards(
             res |= alias_origins.get(v, set())
         return res
 
-    # Conjunction / Disjunction handling via De Morgan
     if isinstance(test, ast.BoolOp):
-        # Truth holds for all sub-clauses when `(And and not negated)` or `(Or and negated)`
         if (isinstance(test.op, ast.And) and not negated) or (isinstance(test.op, ast.Or) and negated):
             for val in test.values:
                 gv, dm, pc = _py_extract_cond_guards(val, negated=negated, alias_origins=alias_origins)
@@ -574,37 +637,31 @@ def _py_extract_cond_guards(
             return guarded_vars, domains, pred_calls
 
     if not negated:
-        # Positive condition that holds on the fallthrough/enclosed path:
         if isinstance(test, ast.Call):
             fn = _py_dotted_name(test.func)
             bare = fn.rsplit(".", 1)[-1]
-            # `isinstance(x, (int, float, bool, UUID))`
             if fn == "isinstance" and len(test.args) >= 2:
                 type_src = ast.unparse(test.args[1]) if hasattr(ast, "unparse") else ""
                 if any(t in type_src for t in ("int", "float", "bool", "UUID")):
                     guarded_vars |= _expand_origins(_py_collect_names(test.args[0]))
                     domains |= {"escape", "path", "host"}
                     return guarded_vars, domains, pred_calls
-            # `real.startswith(base)` / `p.is_relative_to(base)`
             if bare in {"startswith", "is_relative_to"} and isinstance(test.func, ast.Attribute):
                 guarded_vars |= _expand_origins(_py_collect_names(test.func.value))
                 domains.add("path")
                 return guarded_vars, domains, pred_calls
-            # `SAFE_RE.fullmatch(x)` / `re.fullmatch(pat, x)`
             if bare in {"fullmatch", "match"}:
                 target_arg = test.args[-1] if test.args else None
                 guarded_vars |= _expand_origins(_py_collect_names(target_arg))
                 domains |= {"escape", "path"}
                 return guarded_vars, domains, pred_calls
-            # Interprocedural boolean predicate helper `is_safe_path(p)`
             calls = _py_extract_calls(test)
             if calls:
                 pred_calls.append((calls[0], True))
 
         elif isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
             op = test.ops[0]
-            lhs, rhs = test.left, test.comparators[0]
-            # `x in ALLOWLIST` or `urlparse(u).hostname in ALLOWED_HOSTS`
+            lhs, _rhs = test.left, test.comparators[0]
             if isinstance(op, (ast.In, ast.Eq)):
                 lhs_dn = _py_dotted_name(lhs)
                 if any(h in lhs_dn for h in ("hostname", "netloc", "scheme", "origin")):
@@ -613,9 +670,11 @@ def _py_extract_cond_guards(
                 elif "commonpath" in lhs_dn:
                     guarded_vars |= _expand_origins(_py_collect_names(lhs))
                     domains.add("path")
-                elif isinstance(op, ast.In):
-                    guarded_vars |= _expand_origins(_py_collect_names(lhs))
-                    domains |= {"escape", "path", "host"}
+                elif isinstance(op, ast.In) and not _py_is_const_node(lhs):
+                    gvs = _expand_origins(_py_collect_names(lhs))
+                    if gvs:
+                        guarded_vars |= gvs
+                        domains |= {"escape", "path", "host"}
 
     return guarded_vars, domains, pred_calls
 
@@ -662,7 +721,8 @@ def _lower_python_file(
             start_ln = min(start_ln, min(d.lineno for d in fn_node.decorator_list))
         end_ln = getattr(fn_node, "end_lineno", None) or start_ln
 
-        raw_args = [a.arg for a in fn_node.args.posonlyargs + fn_node.args.args]
+        all_pos_args = list(fn_node.args.posonlyargs) + list(fn_node.args.args)
+        raw_args = [a.arg for a in all_pos_args]
         is_method = bool(cls_name and raw_args and raw_args[0] in {"self", "cls"})
         params = raw_args[1:] if is_method else raw_args
 
@@ -676,15 +736,17 @@ def _lower_python_file(
             if _PY_AUTH_DEC_RE.search(dn):
                 entry_guards.add("auth")
 
-        # Django/DRF conventional `def view(request, ...)`
         if not is_web_entry and params and params[0] in {"request", "req"} and not fn_node.name.startswith("_"):
             is_web_entry = True
 
-        # FastAPI `Depends(...)` inspection on parameter defaults
+        # Inspect parameter defaults for both FastAPI `Depends(...)` and constant defaults (`table="queue"`)
         dep_guarded_params: set[str] = set()
+        param_defaults_const: set[int] = set()
         defaults = fn_node.args.defaults or []
-        aligned_args = (fn_node.args.posonlyargs + fn_node.args.args)[-len(defaults) :] if defaults else []
+        aligned_args = all_pos_args[-len(defaults) :] if defaults else []
         for arg_obj, def_val in zip(aligned_args, defaults):
+            if _py_is_const_node(def_val) and arg_obj.arg in params:
+                param_defaults_const.add(params.index(arg_obj.arg))
             if isinstance(def_val, ast.Call) and _py_dotted_name(def_val.func).endswith("Depends") and def_val.args:
                 dep_target = _py_dotted_name(def_val.args[0])
                 if re.search(r"(?:auth|token|perm|admin|user|verify)", dep_target, re.IGNORECASE):
@@ -704,6 +766,8 @@ def _lower_python_file(
         ir_stmts: list[_Stmt] = []
         local_types: dict[str, str] = {}
         alias_origins: dict[str, set[str]] = {}
+        sandboxed_vars: set[str] = set()
+        sandboxed_self_fields: set[str] = set()
 
         def _walk_block(block: list[ast.stmt]) -> None:
             for st in block:
@@ -715,7 +779,7 @@ def _lower_python_file(
                     for t in targets:
                         if isinstance(t, ast.Name):
                             tgt_names.append(t.id)
-                        elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                        elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in {"self", "cls"}:
                             tgt_names.append(f"self.{t.attr}")
                         elif isinstance(t, (ast.Tuple, ast.List)):
                             for elt in t.elts:
@@ -723,13 +787,26 @@ def _lower_python_file(
                                     tgt_names.append(elt.id)
 
                     if val is not None:
-                        # Check if RHS itself is a sink call (e.g. `out = subprocess.check_output(cmd, shell=True)`)
+                        # Record `env = ImmutableSandboxedEnvironment(...)` before classifying chained `.from_string(...)`
+                        if isinstance(val, ast.Call):
+                            val_bare = _py_dotted_name(val.func).rsplit(".", 1)[-1]
+                            if val_bare in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
+                                for tn in tgt_names:
+                                    sandboxed_vars.add(tn)
+                                    if tn.startswith("self."):
+                                        sandboxed_self_fields.add(tn)
+
                         for sub_c in [n for n in ast.walk(val) if isinstance(n, ast.Call)]:
-                            sk = _py_classify_sink_call(sub_c)
+                            if isinstance(sub_c, ast.Call):
+                                sb = _py_dotted_name(sub_c.func).rsplit(".", 1)[-1]
+                                if sb in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
+                                    for tn in tgt_names:
+                                        if tn.startswith("self."):
+                                            sandboxed_self_fields.add(tn)
+                            sk = _py_classify_sink_call(sub_c, sandboxed_vars=sandboxed_vars)
                             if sk is not None:
                                 ir_stmts.append(sk)
 
-                        # Track constructor instantiation `svc = ReportService()`
                         if isinstance(val, ast.Call):
                             cname = _py_dotted_name(val.func).rsplit(".", 1)[-1]
                             if cname and cname[0].isupper():
@@ -778,7 +855,7 @@ def _lower_python_file(
 
                 elif isinstance(st, ast.Expr):
                     if isinstance(st.value, ast.Call):
-                        sk = _py_classify_sink_call(st.value)
+                        sk = _py_classify_sink_call(st.value, sandboxed_vars=sandboxed_vars)
                         if sk is not None:
                             ir_stmts.append(sk)
                         else:
@@ -788,13 +865,11 @@ def _lower_python_file(
 
                 elif isinstance(st, ast.If):
                     if _py_body_Always_Exits(st.body) and not st.orelse:
-                        # Dominating early-exit guard! First inspect body for Raise, then emit negated guard
                         _walk_block(st.body)
                         gv, dm, pc = _py_extract_cond_guards(st.test, negated=True, alias_origins=alias_origins)
                         if gv or dm or pc:
                             ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
                     else:
-                        # Positive branch: guards from `st.test` hold inside `st.body`
                         gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
                         if gv or dm or pc:
                             ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
@@ -810,11 +885,10 @@ def _lower_python_file(
                 elif isinstance(st, ast.Return):
                     if st.value is not None:
                         for sub_c in [n for n in ast.walk(st.value) if isinstance(n, ast.Call)]:
-                            sk = _py_classify_sink_call(sub_c)
+                            sk = _py_classify_sink_call(sub_c, sandboxed_vars=sandboxed_vars)
                             if sk is not None:
                                 ir_stmts.append(sk)
                     rg, _ = _py_inline_sanitizer_guards(st.value)
-                    # Also detect boolean predicate return `return urlparse(u).hostname in ALLOWED`
                     gv_ret, dm_ret, _ = _py_extract_cond_guards(st.value, negated=False, alias_origins=alias_origins) if st.value is not None else (set(), set(), [])
                     if gv_ret and dm_ret:
                         ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv_ret, guards=dm_ret))
@@ -832,7 +906,25 @@ def _lower_python_file(
                 elif isinstance(st, ast.Raise):
                     ir_stmts.append(_RaiseStmt(line=ln))
 
-                elif isinstance(st, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                elif isinstance(st, (ast.For, ast.AsyncFor)):
+                    # Emit constant assignment for literal loop iterables (including tuple-of-tuples constant columns!)
+                    it, tgt = st.iter, st.target
+                    if isinstance(tgt, ast.Name) and _py_is_const_node(it):
+                        ir_stmts.append(_AssignStmt(target=tgt.id, line=ln, is_const=True))
+                    elif (
+                        isinstance(tgt, (ast.Tuple, ast.List))
+                        and isinstance(it, (ast.Tuple, ast.List, ast.Set))
+                        and it.elts
+                        and all(isinstance(r, (ast.Tuple, ast.List)) for r in it.elts)
+                    ):
+                        for slot_idx, slot_t in enumerate(tgt.elts):
+                            if isinstance(slot_t, ast.Name) and all(
+                                slot_idx < len(r.elts) and _py_is_const_node(r.elts[slot_idx]) for r in it.elts
+                            ):
+                                ir_stmts.append(_AssignStmt(target=slot_t.id, line=ln, is_const=True))
+                    _walk_block(st.body)
+
+                elif isinstance(st, (ast.While, ast.With, ast.AsyncWith)):
                     _walk_block(st.body)
                 elif isinstance(st, ast.Try):
                     _walk_block(st.body)
@@ -857,8 +949,10 @@ def _lower_python_file(
                 is_method=is_method,
                 is_entry=is_web_entry,
                 is_exported=is_web_entry or not fn_node.name.startswith("_"),
+                param_defaults_const=param_defaults_const,
                 tainted_entry_params=tainted_params,
                 entry_guards=entry_guards,
+                sandboxed_self_fields=sandboxed_self_fields,
                 imports_map=dict(imports_map),
                 local_var_types=local_types,
                 stmts=ir_stmts,
@@ -897,7 +991,9 @@ _JS_FN_HEADER_RE = re.compile(
     r"""^[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*[^{=\n]+)?\s*\{"""
     r"""|^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*(?::\s*[^=]+)?=>\s*\{"""
     r"""|^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\s*\(([^)]*)\)\s*\{"""
-    r"""|^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{""",
+    r"""|^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{"""
+    r"""|^[ \t]*(module\.exports)\s*=\s*(?:async\s+)?function(?:\s+([A-Za-z_$][\w$]*))?\s*\(([^)]*)\)\s*\{"""
+    r"""|^[ \t]*(module\.exports)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{""",
     re.MULTILINE,
 )
 _JS_ONE_LINE_ARROW_RE = re.compile(
@@ -1030,7 +1126,6 @@ def _js_clean_param_names(param_str: str) -> list[str]:
 
 
 def _js_collect_vars(expr: str) -> set[str]:
-    # Strip string literals (except `${...}` interpolations inside template strings!)
     interp_vars: set[str] = set()
     for tm in re.finditer(r"`(?:\\.|[^`\\])*`", expr):
         for im in re.finditer(r"\$\{([^}]+)\}", tm.group(0)):
@@ -1044,7 +1139,7 @@ def _js_collect_vars(expr: str) -> set[str]:
     return ids | interp_vars
 
 
-def _js_inline_guards(expr: str) -> tuple[set[str], set[str]]:
+def _js_inline_guards(expr: str, *, file_has_proto_keys: bool = False) -> tuple[set[str], set[str]]:
     guards: set[str] = set()
     origins: set[str] = set()
     if re.search(r"\b(?:parseInt|parseFloat|Number|BigInt)\s*\(", expr):
@@ -1053,6 +1148,12 @@ def _js_inline_guards(expr: str) -> tuple[set[str], set[str]]:
         guards.add("escape")
     if re.search(r"\bpath\.basename\s*\(", expr):
         guards.add("path")
+    if re.search(r"\b(?:Object\.hasOwn|\.hasOwnProperty|Object\.create\s*\(\s*null\s*\))\b", expr):
+        guards.add("proto")
+    if file_has_proto_keys and re.search(r"\.includes\s*\(", expr):
+        guards.add("proto")
+    if re.search(r"['\"]__proto__['\"]", expr) and re.search(r"['\"]constructor['\"]", expr):
+        guards.add("proto")
     m_res = re.search(r"\b(?:path\.(?:resolve|normalize|join)|new\s+URL)\s*\(([^)]+)\)", expr)
     if m_res:
         origins |= _js_collect_vars(m_res.group(1))
@@ -1086,7 +1187,12 @@ def _js_extract_calls(expr: str, line_no: int) -> list[_IrCall]:
     return out
 
 
-def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stmt], dict[str, str]]:
+def _js_lower_body_statements(
+    body_text: str,
+    base_line: int,
+    *,
+    file_has_proto_keys: bool = False,
+) -> tuple[list[_Stmt], dict[str, str]]:
     stmts: list[_Stmt] = []
     local_types: dict[str, str] = {}
     alias_origins: dict[str, set[str]] = {}
@@ -1097,19 +1203,18 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
         if not line or line in {"{", "}"}:
             continue
 
-        # 1. Early-exit or positive `if (...)` guard
+        # 1. Early-exit or loop-skip (`return` / `throw` / `continue` / `break`) or positive `if (...)` guard
         if line.startswith("if ") or line.startswith("if("):
             open_p = line.find("(")
             pc = _js_extract_paren(line, open_p)
             if pc is not None:
                 cond, close_p = pc
                 tail = line[close_p + 1 :].strip()
-                is_early_exit = bool(re.search(r"\b(?:return|throw)\b", tail))
-                # Also look ahead 1-2 lines in body_text if `{` opens an early-exit block
+                is_early_exit = bool(re.search(r"\b(?:return|throw|continue|break)\b", tail))
                 if not is_early_exit and tail.startswith("{"):
                     lines_slice = body_text.splitlines()[rel_idx : rel_idx + 4]
                     joined_blk = " ".join(s.strip() for s in lines_slice)
-                    if re.search(r"\{\s*(?:res\.status\([^)]*\)\.[^;]+;\s*)?(?:return|throw)\b", joined_blk):
+                    if re.search(r"\{\s*(?:res\.status\([^)]*\)\.[^;]+;\s*)?(?:return|throw|continue|break)\b", joined_blk):
                         is_early_exit = True
 
                 gv: set[str] = set()
@@ -1123,33 +1228,31 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
                     return r
 
                 if is_early_exit:
-                    # `if (!resolved.startsWith(base)) throw/return;`
                     m_sw = re.search(r"!\s*([A-Za-z_$][\w$]*)\.startsWith\s*\(", cond)
                     if m_sw:
                         gv |= _exp_orig({m_sw.group(1)})
                         dm.add("path")
-                    # `if (!ALLOWED.includes(x))` / `if (!ALLOWED.has(x))` / `if (!/.../.test(x))`
                     m_inc = re.search(r"!\s*[^()]+\.(?:includes|has|test)\s*\(\s*([A-Za-z_$][\w$]*)", cond)
                     if m_inc:
                         gv |= _exp_orig({m_inc.group(1)})
                         dm |= {"escape", "path", "host"}
-                    # `if (typeof x !== 'number')`
                     m_ty = re.search(r"typeof\s+([A-Za-z_$][\w$]*)\s*!==?\s*['\"]number['\"]", cond)
                     if m_ty:
                         gv |= _exp_orig({m_ty.group(1)})
                         dm |= {"escape", "path", "host"}
-                    # `if (urlObj.hostname !== '...')`
                     m_host = re.search(r"([A-Za-z_$][\w$]*)\.(?:hostname|host|origin)\s*!==?\s*['\"]", cond)
                     if m_host:
                         gv |= _exp_orig({m_host.group(1)})
                         dm.add("host")
-                    # `if (!helperPred(x)) return/throw;`
+                    if re.search(r"['\"]__proto__['\"]", cond) and re.search(r"['\"]constructor['\"]", cond):
+                        gv |= _exp_orig(_js_collect_vars(cond))
+                        dm.add("proto")
+                    # `if (!helperPred(x)) return/throw/continue;`
                     if cond.strip().startswith("!"):
                         cs = _js_extract_calls(cond.strip()[1:], ln)
                         if cs:
                             gcalls.append((cs[0], True))
                 else:
-                    # Positive enclosing guard `if (helperPred(x)) {` or `if (resolved.startsWith(base)) {`
                     m_sw_p = re.search(r"\b([A-Za-z_$][\w$]*)\.startsWith\s*\(", cond)
                     if m_sw_p and not cond.strip().startswith("!"):
                         gv |= _exp_orig({m_sw_p.group(1)})
@@ -1173,7 +1276,6 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
         for call in _js_extract_calls(line, ln):
             bare = call.bare_name
             raw_c = call.raw_callee
-            # Extract first raw argument string for constant / template inspection
             m_pos = line.find(raw_c)
             open_idx = line.find("(", m_pos + len(raw_c)) if m_pos != -1 else -1
             pc_arg = _js_extract_paren(line, open_idx) if open_idx != -1 else None
@@ -1181,9 +1283,8 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
             a0_str = raw_args[0] if raw_args else ""
 
             if bare in {"exec", "execSync"} and raw_c not in {"RegExp.exec"} and not (call.receiver and "regex" in call.receiver.lower()):
-                # Exclude RegExp `.exec(str)`: regex objects or `/.../ .exec`
                 if not re.search(r"/[^/]+/[gimsuy]*\.exec\s*\(", line):
-                    ig, _ = _js_inline_guards(a0_str)
+                    ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
                     stmts.append(
                         _SinkStmt(
                             line=ln,
@@ -1198,7 +1299,7 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
                         )
                     )
             elif bare in {"spawn", "spawnSync"} and "shell" in line and "true" in line:
-                ig, _ = _js_inline_guards(a0_str)
+                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
                 stmts.append(
                     _SinkStmt(
                         line=ln,
@@ -1213,7 +1314,7 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
                     )
                 )
             elif raw_c in {"eval", "Function", "vm.runInNewContext", "vm.runInThisContext"}:
-                ig, _ = _js_inline_guards(a0_str)
+                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
                 stmts.append(
                     _SinkStmt(
                         line=ln,
@@ -1228,7 +1329,7 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
                     )
                 )
             elif bare in {"readFile", "readFileSync", "writeFile", "writeFileSync", "unlink", "unlinkSync", "sendFile", "createReadStream"}:
-                ig, _ = _js_inline_guards(a0_str)
+                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
                 stmts.append(
                     _SinkStmt(
                         line=ln,
@@ -1243,7 +1344,7 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
                     )
                 )
             elif bare == "query" and call.receiver and not _JS_CONST_LIT_RE.match(a0_str):
-                ig, _ = _js_inline_guards(a0_str)
+                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
                 is_inline_cat = ("+" in a0_str) or ("${" in a0_str)
                 stmts.append(
                     _SinkStmt(
@@ -1260,7 +1361,7 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
                     )
                 )
             elif bare in {"loadURL", "executeJavaScript"}:
-                ig, _ = _js_inline_guards(a0_str)
+                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
                 stmts.append(
                     _SinkStmt(
                         line=ln,
@@ -1278,12 +1379,13 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
         # 3. Return statement
         if line.startswith("return ") or line == "return;":
             rhs = line[len("return") :].rstrip(";").strip()
-            ig, _ = _js_inline_guards(rhs)
-            # Detect boolean predicate return `return ALLOWED.has(x)` / `return x.startsWith(base)`
+            ig, _ = _js_inline_guards(rhs, file_has_proto_keys=file_has_proto_keys)
             if re.search(r"\.startsWith\s*\(", rhs):
                 ig.add("path")
             elif re.search(r"\.(?:includes|has|test)\s*\(", rhs):
                 ig |= {"escape", "path", "host"}
+                if file_has_proto_keys:
+                    ig.add("proto")
             elif re.search(r"\.(?:hostname|origin)\s*===", rhs):
                 ig.add("host")
             stmts.append(
@@ -1335,7 +1437,7 @@ def _js_lower_body_statements(body_text: str, base_line: int) -> tuple[list[_Stm
                 )
             )
             dyn_cat = ("+" in rhs and not is_c) or ("${" in rhs)
-            ig, origs = _js_inline_guards(rhs)
+            ig, origs = _js_inline_guards(rhs, file_has_proto_keys=file_has_proto_keys)
             evars = _js_collect_vars(rhs)
             if origs:
                 alias_origins[tgt] = set(origs)
@@ -1386,6 +1488,9 @@ def _lower_js_ts_file(
     lang = "ts" if file_path.suffix.lower() in {".ts", ".tsx"} else "js"
     mod_key = _js_module_key_from_rel(rel_path)
     mod_stem = Path(rel_path).stem
+    file_has_proto_keys = bool(
+        re.search(r"getOwnPropertyNames\s*\(\s*Object\.prototype\s*\)|Object\.prototype\b", cleaned)
+    )
 
     # 1. Imports (ESM + CommonJS)
     imports_map: dict[str, tuple[str, str]] = {}
@@ -1457,7 +1562,11 @@ def _lower_js_ts_file(
                 continue
             seen_spans.add((s_ln, e_ln))
             params = _js_clean_param_names(mm.group(2))
-            stmts, ltypes = _js_lower_body_statements(cleaned[abs_open + 1 : abs_close], offset_to_line(cleaned, abs_open))
+            stmts, ltypes = _js_lower_body_statements(
+                cleaned[abs_open + 1 : abs_close],
+                offset_to_line(cleaned, abs_open),
+                file_has_proto_keys=file_has_proto_keys,
+            )
             funcs.append(
                 _IrFunc(
                     func_id=f"{lang}:{rel_path}:{cname}:{mname}:{s_ln}",
@@ -1479,12 +1588,19 @@ def _lower_js_ts_file(
                 )
             )
 
-    # 3. Top-level named functions & block arrow functions
+    # 3. Top-level named functions, CommonJS default `module.exports = function(...)`, & block arrow functions
     for fm in _JS_FN_HEADER_RE.finditer(cleaned):
         if any(cs <= fm.start() <= ce for cs, ce in class_spans):
             continue
-        fname = fm.group(1) or fm.group(3) or fm.group(6) or fm.group(8) or ""
-        pstr = fm.group(2) or fm.group(4) or fm.group(5) or fm.group(7) or fm.group(9) or ""
+        if fm.group(10):
+            fname = fm.group(11) or "exports"
+            pstr = fm.group(12) or ""
+        elif fm.group(13):
+            fname = "exports"
+            pstr = fm.group(14) or ""
+        else:
+            fname = fm.group(1) or fm.group(3) or fm.group(6) or fm.group(8) or ""
+            pstr = fm.group(2) or fm.group(4) or fm.group(5) or fm.group(7) or fm.group(9) or ""
         if not fname or fname in _JS_KEYWORDS_SKIP:
             continue
         open_b = fm.end() - 1
@@ -1499,9 +1615,13 @@ def _lower_js_ts_file(
         params = _js_clean_param_names(pstr)
         is_route = fname in route_ref_handlers or (len(params) >= 2 and params[0] in {"req", "request"} and params[1] in {"res", "reply"})
         tainted_p = {0} if (is_route and params) else set()
-        stmts, ltypes = _js_lower_body_statements(cleaned[open_b + 1 : close_b], offset_to_line(cleaned, open_b))
+        stmts, ltypes = _js_lower_body_statements(
+            cleaned[open_b + 1 : close_b],
+            offset_to_line(cleaned, open_b),
+            file_has_proto_keys=file_has_proto_keys,
+        )
         hdr_line = cleaned[fm.start() : open_b]
-        is_exp = is_route or ("export " in hdr_line) or ("exports." in hdr_line) or (fname in cleaned[close_b:])
+        is_exp = is_route or ("export " in hdr_line) or ("exports" in hdr_line) or (fname in cleaned[close_b:])
         funcs.append(
             _IrFunc(
                 func_id=f"{lang}:{rel_path}:{mod_stem}:{fname}:{s_ln}",
@@ -1533,7 +1653,11 @@ def _lower_js_ts_file(
             continue
         seen_spans.add((s_ln, s_ln))
         params = _js_clean_param_names(pstr)
-        stmts, ltypes = _js_lower_body_statements(f"return {expr};", s_ln)
+        stmts, ltypes = _js_lower_body_statements(
+            f"return {expr};",
+            s_ln,
+            file_has_proto_keys=file_has_proto_keys,
+        )
         funcs.append(
             _IrFunc(
                 func_id=f"{lang}:{rel_path}:{mod_stem}:{fname}:{s_ln}",
@@ -1576,10 +1700,13 @@ def _lower_js_ts_file(
             clean_c = re.sub(r"[^A-Za-z0-9_]+", "_", chan).strip("_") or "channel"
             mname = f"ipc_{ipc_kind}_{clean_c}"
             params = _js_clean_param_names(pstr)
-            # In Electron `ipcMain.handle(chan, (event, payload, ...))` param 1+ carry renderer payload
             tainted_p = set(range(1, len(params))) if len(params) >= 2 else ({0} if params else set())
 
-        stmts, ltypes = _js_lower_body_statements(cleaned[open_b + 1 : close_b], offset_to_line(cleaned, open_b))
+        stmts, ltypes = _js_lower_body_statements(
+            cleaned[open_b + 1 : close_b],
+            offset_to_line(cleaned, open_b),
+            file_has_proto_keys=file_has_proto_keys,
+        )
         funcs.append(
             _IrFunc(
                 func_id=f"{lang}:{rel_path}:{mod_stem}:{mname}:{s_ln}",
@@ -1612,12 +1739,13 @@ class _CallResolver:
     def __init__(self, funcs: list[_IrFunc], class_bases: dict[str, list[str]]) -> None:
         self.by_id: dict[str, _IrFunc] = {f.func_id: f for f in funcs}
         self.by_mod_and_name: dict[tuple[str, str], list[_IrFunc]] = {}
+        self.by_mod_and_class_init: dict[tuple[str, str], list[_IrFunc]] = {}
         self.by_file_and_name: dict[tuple[str, str], list[_IrFunc]] = {}
         self.by_class_and_name: dict[tuple[str, str], list[_IrFunc]] = {}
+        self.by_class_init: dict[str, list[_IrFunc]] = {}
         self.by_bare_name: dict[str, list[_IrFunc]] = {}
         self.class_bases = class_bases
 
-        # Build CHA subclasses map for polymorphic method resolution
         self.subclasses: dict[str, set[str]] = {}
         for sub_c, bases in class_bases.items():
             for b in bases:
@@ -1628,29 +1756,53 @@ class _CallResolver:
             self.by_file_and_name.setdefault((f.rel_path, f.method_name), []).append(f)
             self.by_class_and_name.setdefault((f.class_name, f.method_name), []).append(f)
             self.by_bare_name.setdefault(f.method_name, []).append(f)
+            if f.method_name in {"__init__", "constructor"}:
+                self.by_mod_and_class_init.setdefault((f.module_key, f.class_name), []).append(f)
+                self.by_class_init.setdefault(f.class_name, []).append(f)
+
+    def _match_mod_key(self, tmod: str, candidate_mod: str) -> bool:
+        if tmod == candidate_mod:
+            return True
+        # Handle package-root difference (`scrapyd.sqlite` vs `sqlite` when scanning `scrapyd/` directly)
+        return tmod.endswith("." + candidate_mod) or candidate_mod.endswith("." + tmod)
 
     def resolve(self, caller: _IrFunc, call: _IrCall) -> list[_IrFunc]:
         bare = call.bare_name
         recv = call.receiver
 
-        # 1. Direct imported function alias (`from pkg.sec import clean_cmd`)
+        # 1. Direct imported function, class constructor, or CommonJS/ESM default export
         if not recv and bare in caller.imports_map:
             tmod, tsym = caller.imports_map[bare]
             target_name = bare if tsym == "*" else tsym
-            hits = self.by_mod_and_name.get((tmod, target_name))
+            hits = self.by_mod_and_name.get((tmod, target_name)) or self.by_mod_and_class_init.get((tmod, target_name))
+            if not hits and tsym == "*":
+                hits = self.by_mod_and_name.get((tmod, "exports")) or self.by_mod_and_name.get((tmod, "default"))
+            if not hits and "." in tmod:
+                short_mod = tmod.split(".", 1)[1]
+                hits = (
+                    self.by_mod_and_name.get((short_mod, target_name))
+                    or self.by_mod_and_class_init.get((short_mod, target_name))
+                )
             if hits:
                 return [h for h in hits if h.language == caller.language]
 
-        # 2. Imported module alias (`import pkg.sec as sec; sec.clean_cmd(...)` or `const u = require('./u'); u.fn()`)
+        # 2. Imported module alias (`import pkg.sec as sec; sec.clean_cmd(...)` or `mod.ClassName(...)`)
         if recv and recv in caller.imports_map:
             tmod, tsym = caller.imports_map[recv]
             if tsym == "*":
-                hits = self.by_mod_and_name.get((tmod, bare))
+                hits = self.by_mod_and_name.get((tmod, bare)) or self.by_mod_and_class_init.get((tmod, bare))
+                if not hits and "." in tmod:
+                    short_mod = tmod.split(".", 1)[1]
+                    hits = self.by_mod_and_name.get((short_mod, bare)) or self.by_mod_and_class_init.get((short_mod, bare))
                 if hits:
                     return [h for h in hits if h.language == caller.language]
             else:
-                # Imported class instance/static call `MyService.run(...)`
-                hits = self.by_class_and_name.get((tsym, bare))
+                hits = self.by_class_and_name.get((tsym, bare)) or (
+                    self.by_mod_and_name.get((f"{tmod}.{tsym}", bare))
+                    or self.by_mod_and_class_init.get((f"{tmod}.{tsym}", bare))
+                    or self.by_mod_and_name.get((tsym, bare))
+                    or self.by_mod_and_class_init.get((tsym, bare))
+                )
                 if hits:
                     return [h for h in hits if h.language == caller.language]
 
@@ -1662,21 +1814,26 @@ class _CallResolver:
                 cand_classes.add(anc)
             for sub in self.subclasses.get(base_cls, ()):
                 cand_classes.add(sub)
-            hits: list[_IrFunc] = []
+            hits_m: list[_IrFunc] = []
             for cn in cand_classes:
                 for h in self.by_class_and_name.get((cn, bare), ()):
-                    if h.language == caller.language and h not in hits:
-                        hits.append(h)
-            if hits:
-                return hits
+                    if h.language == caller.language and h not in hits_m:
+                        hits_m.append(h)
+            if hits_m:
+                return hits_m
 
-        # 4. Same-file function
+        # 4. Same-file function or class constructor `ClassName(...)`
         same_file = [
             h for h in self.by_file_and_name.get((caller.rel_path, bare), ())
             if not h.is_method
         ]
         if same_file:
             return same_file
+        if not recv and bare in self.by_class_init:
+            inits = [h for h in self.by_class_init[bare] if h.language == caller.language]
+            if len(inits) == 1 or any(h.rel_path == caller.rel_path for h in inits):
+                same_inits = [h for h in inits if h.rel_path == caller.rel_path]
+                return same_inits or inits
 
         # 5. Unique repo-wide non-generic function in the same language ecosystem
         if bare not in _GENERIC_METHOD_NAMES:
@@ -1697,10 +1854,6 @@ def _solve_single_func_summary(
     max_hops: int,
 ) -> _FuncSummary:
     """Compute intraprocedural symbolic taint & guard state transfer for `fn` using current callee summaries."""
-    # Track for each local variable:
-    #   param_origins[var] -> set of formal param indices flowing into `var`
-    #   var_guards[var] -> set of guard domains established on `var`
-    #   var_concat[var] -> True if built via string concat / f-string / template interpolation
     param_origins: dict[str, set[int]] = {p: {idx} for idx, p in enumerate(fn.params)}
     var_guards: dict[str, set[str]] = {p: set(fn.entry_guards) for p in fn.params}
     var_concat: dict[str, bool] = {}
@@ -1716,7 +1869,6 @@ def _solve_single_func_summary(
         return ext_summaries.get(call.raw_callee) or ext_summaries.get(call.bare_name)
 
     def _call_return_effect(call: _IrCall) -> tuple[set[int], set[str]]:
-        """Return `(propagated_param_indices, sanitized_guards_on_return)` for `call`."""
         ext = _lookup_ext(call)
         if ext is not None:
             role = ext.get("role")
@@ -1727,10 +1879,10 @@ def _solve_single_func_summary(
 
         callees = resolver.resolve(fn, call)
         if not callees:
-            # Unknown external function: conservatively propagate argument origins without clearing taint
             p_orig: set[int] = set()
             g_inter: set[str] | None = None
-            for avs in call.arg_vars:
+            all_arg_sets = [*call.arg_vars, *(kvs for kvs, _ in call.kw_args.values())]
+            for avs in all_arg_sets:
                 for v in avs:
                     if v in param_origins:
                         p_orig |= param_origins[v]
@@ -1738,7 +1890,6 @@ def _solve_single_func_summary(
                         g_inter = set(vg) if g_inter is None else (g_inter & vg)
             return p_orig, (g_inter or set())
 
-        # Union origins across polymorphic targets; intersect sanitizer guarantees (sound CHA/RTA join!)
         union_orig: set[int] = set()
         inter_san: set[str] | None = None
         for cal in callees:
@@ -1748,13 +1899,13 @@ def _solve_single_func_summary(
                 continue
             cal_san = set(csum.return_sanitized_guards)
             for p_idx in csum.param_to_return:
-                if p_idx < len(call.arg_vars):
-                    for av in call.arg_vars[p_idx]:
+                avs, _, provided = _align_call_arg(call, cal.params, p_idx)
+                if provided:
+                    for av in avs:
                         union_orig |= param_origins.get(av, set())
             inter_san = cal_san if inter_san is None else (inter_san & cal_san)
 
-        eff_san = inter_san or set()
-        return union_orig, eff_san
+        return union_orig, (inter_san or set())
 
     def _apply_validator_call(call: _IrCall, *, is_bool_pred: bool) -> None:
         ext = _lookup_ext(call)
@@ -1770,10 +1921,14 @@ def _solve_single_func_summary(
         callees = resolver.resolve(fn, call)
         if not callees:
             return
-        # Sound intersection of guard guarantees across target implementations
-        for arg_i, avs in enumerate(call.arg_vars):
+        max_p = max((len(c.params) for c in callees), default=len(call.arg_vars))
+        for arg_i in range(max_p):
             inter_g: set[str] | None = None
+            union_avs: set[str] = set()
             for cal in callees:
+                avs, _, provided = _align_call_arg(call, cal.params, arg_i)
+                if provided:
+                    union_avs |= avs
                 csum = summaries.get(cal.func_id)
                 if csum is None:
                     inter_g = set()
@@ -1781,8 +1936,8 @@ def _solve_single_func_summary(
                 gmap = csum.bool_pred_param_guards if is_bool_pred else csum.validator_param_guards
                 cg = gmap.get(arg_i, set())
                 inter_g = set(cg) if inter_g is None else (inter_g & cg)
-            if inter_g:
-                for av in avs:
+            if inter_g and union_avs:
+                for av in union_avs:
                     var_guards.setdefault(av, set()).update(inter_g)
                     for pidx in param_origins.get(av, ()):
                         dom_param_guards.setdefault(pidx, set()).update(inter_g)
@@ -1828,11 +1983,12 @@ def _solve_single_func_summary(
             if csum is None:
                 continue
             for ps in csum.param_sinks:
-                if ps.hop_count + 1 > max_hops or ps.param_idx >= len(call.arg_vars):
+                if ps.hop_count + 1 > max_hops:
                     continue
-                if ps.param_idx < len(call.arg_is_const) and call.arg_is_const[ps.param_idx]:
+                avs, is_c, provided = _align_call_arg(call, cal.params, ps.param_idx)
+                if not provided or is_c:
                     continue
-                for av in call.arg_vars[ps.param_idx]:
+                for av in avs:
                     if ps.required_guard in var_guards.get(av, set()):
                         continue
                     for pidx in param_origins.get(av, ()):
@@ -1865,7 +2021,7 @@ def _solve_single_func_summary(
                 _check_callee_param_sinks(c)
             if st.is_const:
                 param_origins[st.target] = set()
-                var_guards[st.target] = {"escape", "path", "host", "auth"}
+                var_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
                 var_concat[st.target] = False
                 continue
 
@@ -1959,7 +2115,6 @@ def _solve_single_func_summary(
             if r_san:
                 ret_guards_acc.append(r_san)
 
-    # Compute return sanitizer intersection across non-const return statements
     ret_san_final: set[str] = set()
     if ret_guards_acc:
         inter = set(ret_guards_acc[0])
@@ -1967,9 +2122,7 @@ def _solve_single_func_summary(
             inter &= s
         ret_san_final = inter
 
-    # Void / raising validator summary: if `fn` raises/throws on bad inputs and dominates exit with `dom_param_guards`
     validator_guards = {k: set(v) for k, v in dom_param_guards.items() if v} if has_raise else {}
-    # Boolean predicate summary: `def is_safe(x): return ...` establishing `dom_param_guards` or `ret_san_final`
     bool_pred_guards: dict[int, set[str]] = {}
     if not has_raise and ret_san_final and fn.params:
         for pidx in param_to_ret or {0}:
@@ -1983,6 +2136,141 @@ def _solve_single_func_summary(
         param_to_return=param_to_ret,
         param_sinks=param_sinks,
     )
+
+
+def _compute_constant_params_and_fields(
+    funcs: list[_IrFunc],
+    resolver: _CallResolver,
+) -> tuple[dict[str, set[int]], dict[str, set[str]], dict[str, bool]]:
+    """Compute closed-world constant formal parameters, constant class `self.<field>`s, and sandboxed class envs.
+
+    - `const_params_by_fn[func_id]`: set of formal parameter indices proven constant across all
+      intra-repo call sites (plus constant defaults when omitted) for non-entry functions/constructors.
+    - `const_fields_by_cls[class_name]`: set of `"self.<field>"` attributes whose every assignment
+      across all methods of `class_name` is a constant literal or proven constant parameter.
+    - `sandbox_cls_env[class_name]`: True when `class_name` initializes a `self.<env>` field with
+      `ImmutableSandboxedEnvironment` / `SandboxedEnvironment`.
+    """
+    # Collect all call sites `(caller_fn, call, callee_fn)` across the repo
+    incoming_sites: dict[str, list[tuple[_IrFunc, _IrCall, _IrFunc]]] = {}
+    for fn in funcs:
+        for st in fn.stmts:
+            calls_here: list[_IrCall] = []
+            if isinstance(st, _AssignStmt):
+                calls_here.extend(st.calls)
+            elif isinstance(st, _GuardStmt):
+                calls_here.extend(c for c, _ in st.guard_calls)
+            elif isinstance(st, _CallStmt):
+                calls_here.append(st.call)
+            elif isinstance(st, _SinkStmt):
+                calls_here.extend(st.inline_calls)
+            elif isinstance(st, _ReturnStmt):
+                calls_here.extend(st.ret_calls)
+            for c in calls_here:
+                for cal in resolver.resolve(fn, c):
+                    incoming_sites.setdefault(cal.func_id, []).append((fn, c, cal))
+
+    # Track local literal-constant variables inside each function
+    local_const_vars: dict[str, set[str]] = {}
+    for fn in funcs:
+        cset: set[str] = set()
+        reassigned_non_c: set[str] = set()
+        for st in fn.stmts:
+            if isinstance(st, _AssignStmt) and not st.target.startswith("self."):
+                if st.is_const and st.target not in reassigned_non_c:
+                    cset.add(st.target)
+                else:
+                    cset.discard(st.target)
+                    reassigned_non_c.add(st.target)
+        local_const_vars[fn.func_id] = cset
+
+    # 2-round fixed-point for transitive constant parameters (e.g. `SqliteSpiderQueue.__init__` -> `JsonSqlitePriorityQueue.__init__`)
+    const_params_by_fn: dict[str, set[int]] = {}
+    for _ in range(3):
+        updated: dict[str, set[int]] = {}
+        for fn in funcs:
+            if fn.is_entry or not fn.params:
+                continue
+            sites = incoming_sites.get(fn.func_id) or []
+            is_ctor = fn.method_name in {"__init__", "constructor"}
+            # Non-exported helpers require >=1 call site; constructors allow 0 call sites ONLY for params with constant defaults
+            if not sites and not is_ctor:
+                continue
+            if not is_ctor and fn.is_exported:
+                continue
+
+            c_indices: set[int] = set()
+            for p_idx in range(len(fn.params)):
+                if not sites:
+                    if is_ctor and p_idx in fn.param_defaults_const:
+                        c_indices.add(p_idx)
+                    continue
+                all_sites_const = True
+                for caller, call, _ in sites:
+                    avs, is_c, provided = _align_call_arg(call, fn.params, p_idx)
+                    if not provided:
+                        if p_idx not in fn.param_defaults_const:
+                            all_sites_const = False
+                            break
+                        continue
+                    if is_c:
+                        continue
+                    # Check if argument references exclusively constant locals or proven-constant caller params
+                    caller_c_locals = local_const_vars.get(caller.func_id, set())
+                    caller_c_params = {
+                        caller.params[i]
+                        for i in const_params_by_fn.get(caller.func_id, set())
+                        if i < len(caller.params)
+                    }
+                    if avs and avs.issubset(caller_c_locals | caller_c_params):
+                        continue
+                    all_sites_const = False
+                    break
+                if all_sites_const:
+                    c_indices.add(p_idx)
+            if c_indices:
+                updated[fn.func_id] = c_indices
+        const_params_by_fn = updated
+
+    # Class-level `self.<field>` constant & SandboxedEnvironment provenance
+    field_writes_by_cls: dict[str, dict[str, list[tuple[_IrFunc, _AssignStmt]]]] = {}
+    sandbox_cls_env: dict[str, bool] = {}
+    for fn in funcs:
+        if not fn.is_method or not fn.class_name:
+            continue
+        if fn.sandboxed_self_fields:
+            sandbox_cls_env[fn.class_name] = True
+        for st in fn.stmts:
+            if isinstance(st, _AssignStmt) and st.target.startswith("self."):
+                field_writes_by_cls.setdefault(fn.class_name, {}).setdefault(st.target, []).append((fn, st))
+
+    const_fields_by_cls: dict[str, set[str]] = {}
+    for cls_name, fmap in field_writes_by_cls.items():
+        cfields: set[str] = set()
+        for ftarget, writes in fmap.items():
+            all_w_const = True
+            for writer_fn, wst in writes:
+                if wst.source_taint or wst.calls:
+                    all_w_const = False
+                    break
+                if wst.is_const:
+                    continue
+                writer_c_locals = local_const_vars.get(writer_fn.func_id, set())
+                writer_c_params = {
+                    writer_fn.params[i]
+                    for i in const_params_by_fn.get(writer_fn.func_id, set())
+                    if i < len(writer_fn.params)
+                }
+                if wst.expr_vars and wst.expr_vars.issubset(writer_c_locals | writer_c_params):
+                    continue
+                all_w_const = False
+                break
+            if all_w_const:
+                cfields.add(ftarget)
+        if cfields:
+            const_fields_by_cls[cls_name] = cfields
+
+    return const_params_by_fn, const_fields_by_cls, sandbox_cls_env
 
 
 def _evaluate_entry_and_disproofs(
@@ -2000,13 +2288,15 @@ def _evaluate_entry_and_disproofs(
     unresolved_ext_hits: Counter[str] = Counter()
     seen_finding_keys: set[tuple[str, str, str, int]] = set()
 
-    # Track incoming intra-repo call-site argument guard & constant status for every callee
+    const_params_by_fn, const_fields_by_cls, sandbox_cls_env = _compute_constant_params_and_fields(
+        funcs, resolver
+    )
+
     incoming_calls_count: Counter[str] = Counter()
     incoming_all_const: dict[str, bool] = {}
     incoming_common_guards: dict[str, set[str] | None] = {}
 
     for fn in funcs:
-        # Track active taint state inside `fn` (seeded from `tainted_entry_params` AND explicit source APIs)
         tainted_vars: set[str] = {
             fn.params[idx] for idx in fn.tainted_entry_params if idx < len(fn.params)
         }
@@ -2015,8 +2305,25 @@ def _evaluate_entry_and_disproofs(
         var_ever_tainted: set[str] = set(tainted_vars)
         var_concat: dict[str, bool] = {}
         fn_verified_guards: set[str] = set(fn.entry_guards)
+
+        # Seed proven closed-world constant parameters & constant class fields
+        for c_pidx in const_params_by_fn.get(fn.func_id, set()):
+            if c_pidx < len(fn.params):
+                pname = fn.params[c_pidx]
+                var_const_overwritten.add(pname)
+                var_guards[pname] = {"escape", "path", "host", "auth", "proto"}
+                fn_verified_guards.add(f"param_const:{pname}")
+        if fn.is_method and fn.class_name:
+            for cfield in const_fields_by_cls.get(fn.class_name, set()):
+                var_const_overwritten.add(cfield)
+                var_guards[cfield] = {"escape", "path", "host", "auth", "proto"}
+                fn_verified_guards.add(f"field_const:{cfield}")
+            if sandbox_cls_env.get(fn.class_name):
+                fn_verified_guards.add("ssti_sandbox")
+
         had_sink_stmt = False
         all_sinks_const_overwritten = True
+        unguarded_sink_domains: set[str] = set()
 
         def _lookup_ext(call: _IrCall) -> dict[str, Any] | None:
             return ext_summaries.get(call.raw_callee) or ext_summaries.get(call.bare_name)
@@ -2035,12 +2342,13 @@ def _evaluate_entry_and_disproofs(
                     return False, eg
 
             callees = resolver.resolve(fn, call)
+            all_call_var_sets = [*call.arg_vars, *(kvs for kvs, _ in call.kw_args.values())]
             if not callees:
-                if any(av & tainted_vars for av in call.arg_vars):
+                if any(av & tainted_vars for av in all_call_var_sets):
                     unresolved_ext_hits[call.raw_callee] += 1
-                any_t = any(av & tainted_vars for av in call.arg_vars)
+                any_t = any(av & tainted_vars for av in all_call_var_sets)
                 g_int: set[str] | None = None
-                for av in call.arg_vars:
+                for av in all_call_var_sets:
                     for v in av & tainted_vars:
                         vg = var_guards.get(v, set())
                         g_int = set(vg) if g_int is None else (g_int & vg)
@@ -2051,10 +2359,11 @@ def _evaluate_entry_and_disproofs(
 
             for cal in callees:
                 incoming_calls_count[cal.func_id] += 1
-                all_args_c = bool(call.arg_is_const) and all(call.arg_is_const)
+                pos_c = all(call.arg_is_const) if call.arg_is_const else True
+                kw_c = all(kc for _, kc in call.kw_args.values()) if call.kw_args else True
+                all_args_c = (bool(call.arg_is_const) or bool(call.kw_args)) and pos_c and kw_c
                 incoming_all_const[cal.func_id] = incoming_all_const.get(cal.func_id, True) and all_args_c
 
-                # Compute guard intersection across arguments passed to `cal`
                 call_arg_guards: set[str] = set()
                 for idx_a, avs in enumerate(call.arg_vars):
                     if idx_a < len(call.arg_is_const) and call.arg_is_const[idx_a]:
@@ -2079,16 +2388,17 @@ def _evaluate_entry_and_disproofs(
                     else (inter_san & csum.return_sanitized_guards)
                 )
                 for p_idx in csum.param_to_return:
-                    if p_idx < len(call.arg_vars) and (call.arg_vars[p_idx] & tainted_vars):
+                    avs, _, provided = _align_call_arg(call, cal.params, p_idx)
+                    if provided and (avs & tainted_vars):
                         ret_tainted = True
 
-                # Check if tainted argument enters a multi-hop `ParamSinkFlow` of `cal`!
                 for ps in csum.param_sinks:
-                    if ps.hop_count + 1 > max_hops or ps.param_idx >= len(call.arg_vars):
+                    if ps.hop_count + 1 > max_hops:
                         continue
-                    if ps.param_idx < len(call.arg_is_const) and call.arg_is_const[ps.param_idx]:
+                    avs, is_c, provided = _align_call_arg(call, cal.params, ps.param_idx)
+                    if not provided or is_c:
                         continue
-                    tainted_args_here = call.arg_vars[ps.param_idx] & tainted_vars
+                    tainted_args_here = avs & tainted_vars
                     for tav in tainted_args_here:
                         if ps.required_guard in var_guards.get(tav, set()):
                             fn_verified_guards.add(ps.required_guard)
@@ -2150,9 +2460,14 @@ def _evaluate_entry_and_disproofs(
                 if any(av & tainted_vars for av in call.arg_vars):
                     unresolved_ext_hits[call.raw_callee] += 1
                 return
-            for arg_i, avs in enumerate(call.arg_vars):
+            max_p = max((len(c.params) for c in callees), default=len(call.arg_vars))
+            for arg_i in range(max_p):
                 inter_g: set[str] | None = None
+                union_avs: set[str] = set()
                 for cal in callees:
+                    avs, _, provided = _align_call_arg(call, cal.params, arg_i)
+                    if provided:
+                        union_avs |= avs
                     csum = summaries.get(cal.func_id)
                     if csum is None:
                         inter_g = set()
@@ -2161,7 +2476,7 @@ def _evaluate_entry_and_disproofs(
                     cg = gmap.get(arg_i, set())
                     inter_g = set(cg) if inter_g is None else (inter_g & cg)
                 if inter_g:
-                    for av in avs:
+                    for av in union_avs:
                         var_guards.setdefault(av, set()).update(inter_g)
                     fn_verified_guards.update(inter_g)
 
@@ -2175,10 +2490,24 @@ def _evaluate_entry_and_disproofs(
                     call_san |= cs
 
                 if st.is_const:
-                    if st.target in var_ever_tainted:
+                    if st.target in var_ever_tainted or not st.target.startswith("self."):
                         var_const_overwritten.add(st.target)
                     tainted_vars.discard(st.target)
-                    var_guards[st.target] = {"escape", "path", "host", "auth"}
+                    var_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
+                    var_concat[st.target] = False
+                    continue
+
+                # Preserve constant provenance when assigning purely from already-proven constants (`q = "select %s" % self.table`)
+                if (
+                    not st.source_taint
+                    and not st.calls
+                    and st.expr_vars
+                    and st.expr_vars.issubset(var_const_overwritten)
+                    and not (st.expr_vars & tainted_vars)
+                ):
+                    var_const_overwritten.add(st.target)
+                    tainted_vars.discard(st.target)
+                    var_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
                     var_concat[st.target] = False
                     continue
 
@@ -2189,6 +2518,8 @@ def _evaluate_entry_and_disproofs(
                     var_const_overwritten.discard(st.target)
                 else:
                     tainted_vars.discard(st.target)
+                    if st.target in var_const_overwritten and not st.expr_vars.issubset(var_const_overwritten):
+                        var_const_overwritten.discard(st.target)
 
                 carried: set[str] | None = None
                 for ev in st.expr_vars & tainted_vars:
@@ -2227,10 +2558,20 @@ def _evaluate_entry_and_disproofs(
                 if st.arg_vars and st.arg_vars.issubset(var_const_overwritten) and not (st.arg_vars & tainted_vars):
                     continue
                 all_sinks_const_overwritten = False
+                req_g = st.required_guard
+                if req_g not in inline_san:
+                    if not st.arg_vars or any(req_g not in var_guards.get(av, set()) for av in st.arg_vars):
+                        if not (st.requires_concat_for_sql and all(not var_concat.get(av, False) and av not in fn.params for av in st.arg_vars)):
+                            unguarded_sink_domains.add(req_g)
 
             elif isinstance(st, _ReturnStmt):
                 for rc in st.ret_calls:
                     _record_call_to_callees(rc)
+
+        if unguarded_sink_domains:
+            fn_verified_guards -= unguarded_sink_domains
+            if "escape" in unguarded_sink_domains:
+                fn_verified_guards.discard("ssti_sandbox")
 
         if fn_verified_guards:
             verified_guards_out.append(
@@ -2253,10 +2594,12 @@ def _evaluate_entry_and_disproofs(
                 }
             )
 
-    # Propagate universal caller guards / constant-only callers down to non-entry internal sink helpers!
     vg_by_key: dict[tuple[str, int, str], set[str]] = {
         (v["rel_path"], v["start_line"], v["method_name"]): set(v["guards"])
         for v in verified_guards_out
+    }
+    existing_disproofs = {
+        (d["rel_path"], d["start_line"], d["method_name"]) for d in const_disproofs_out
     }
     for fn in funcs:
         if fn.is_entry or incoming_calls_count[fn.func_id] < 1:
@@ -2264,9 +2607,10 @@ def _evaluate_entry_and_disproofs(
         has_local_sink = any(isinstance(s, _SinkStmt) for s in fn.stmts)
         if not has_local_sink:
             continue
-        # Closed-world internal helper check (`_`-prefixed, non-exported, or non-entry internal helper with callers)
         if not fn.is_exported or not fn.is_entry:
-            if incoming_all_const.get(fn.func_id, False) and not fn.is_exported:
+            dkey = (fn.rel_path, fn.start_line, fn.method_name)
+            if incoming_all_const.get(fn.func_id, False) and not fn.is_exported and dkey not in existing_disproofs:
+                existing_disproofs.add(dkey)
                 const_disproofs_out.append(
                     {
                         "rel_path": fn.rel_path,
@@ -2278,8 +2622,7 @@ def _evaluate_entry_and_disproofs(
                 )
             cg = incoming_common_guards.get(fn.func_id)
             if cg:
-                k = (fn.rel_path, fn.start_line, fn.method_name)
-                vg_by_key.setdefault(k, set()).update(cg)
+                vg_by_key.setdefault(dkey, set()).update(cg)
 
     merged_vg = [
         {"rel_path": rel, "start_line": sln, "method_name": mn, "guards": sorted(gs), "py_js": True}
@@ -2296,7 +2639,8 @@ _PY_IMPORT_EXTRACT_RE = re.compile(
 _PY_ACTIVE_PARTICIPANT_RE = re.compile(
     r"(?:@\s*[A-Za-z_]|\b(?:request|req|Depends|input|argv|environ|subprocess|popen|system|"
     r"pickle|cPickle|dill|cloudpickle|marshal|yaml|torch|eval|exec|render_template_string|"
-    r"from_string|Template|execute|RawSQL|open|send_file|FileResponse|rmtree|unlink|remove|"
+    r"from_string|Template|SandboxedEnvironment|ImmutableSandboxedEnvironment|execute|RawSQL|"
+    r"open|send_file|FileResponse|rmtree|unlink|remove|"
     r"requests|urlopen|httpx|setattr|__dict__|realpath|commonpath|shlex|escape|secure_filename|"
     r"SafeLoader|urlparse)\b)"
 )
@@ -2388,7 +2732,6 @@ def analyze_py_js_ir_ssa(
     resolver = _CallResolver(funcs, class_bases)
     idx_of = {f.func_id: i for i, f in enumerate(funcs)}
 
-    # Build call adjacency for Tarjan SCC topological bottom-up ordering
     adj: list[list[int]] = [[] for _ in range(len(funcs))]
     for i, fn in enumerate(funcs):
         seen_c: set[int] = set()
@@ -2411,7 +2754,6 @@ def analyze_py_js_ir_ssa(
                         seen_c.add(j)
                         adj[i].append(j)
 
-    # `_tarjan_scc_py` returns SCCs in reverse topological order (callees before callers!)
     sccs = _tarjan_scc_py(len(funcs), adj)
 
     def _run_scc_pass(active_ext: dict[str, dict[str, Any]]) -> dict[str, _FuncSummary]:
@@ -2443,7 +2785,6 @@ def analyze_py_js_ir_ssa(
         funcs, resolver, summaries, active_ext, max_hops=max_hops
     )
 
-    # Pass 2: Shannon EIG Auto-Verification of External Sanitizer/Validator Calls
     auto_verified: dict[str, dict[str, Any]] = {}
     eig_candidates: list[dict[str, Any]] = []
     for ext_sym, hit_cnt in unresolved_hits.most_common(25):

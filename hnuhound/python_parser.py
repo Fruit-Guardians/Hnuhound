@@ -9,16 +9,51 @@ high-SNR security signals with zero third-party dependencies.
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
 
-import hashlib
 from .models import SurfaceNode
+
 
 def make_node_id(*parts: object) -> str:
     key = ":".join(str(x) for x in parts)
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+_PY_EVAL_CALL_TOKEN_RE = re.compile(r"(?<!\.)\b(eval|exec|compile)\s*\(")
+_PY_DEF_PREFIX_RE = re.compile(r"\bdef\s+$")
+_PY_STR_LITERAL_ONLY_ARG_RE = re.compile(
+    r"""^\s*[rRbBuU]{0,2}(?:'''[\s\S]*?'''|\"\"\"[\s\S]*?\"\"\"|'[^'\\]*(?:\\.[^'\\]*)*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\")\s*\)"""
+)
+
+
+def has_real_python_eval_call(
+    code: str,
+    *,
+    include_compile: bool = True,
+    require_non_literal: bool = True,
+) -> bool:
+    """True iff `code` contains an actual `eval(...)`/`exec(...)`[/`compile(...)`] call.
+
+    Rejects method calls (`model.eval()`), function/method definitions (`def eval(self, tokens):`),
+    and pure constant string literals (`eval("1 + 1")`) when `require_non_literal=True`.
+    """
+    allowed = {"eval", "exec", "compile"} if include_compile else {"eval", "exec"}
+    for m in _PY_EVAL_CALL_TOKEN_RE.finditer(code):
+        if m.group(1) not in allowed:
+            continue
+        prefix = code[max(0, m.start() - 24) : m.start()]
+        if _PY_DEF_PREFIX_RE.search(prefix):
+            continue
+        if require_non_literal:
+            tail = code[m.end() : m.end() + 240]
+            if _PY_STR_LITERAL_ONLY_ARG_RE.match(tail):
+                continue
+        return True
+    return False
+
 
 PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     (
@@ -47,7 +82,7 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "template_ssti",
         24.0,
         re.compile(
-            r"\b(?:render_template_string|jinja2\.Template|Template|Environment\s*\([^)]*\)\.from_string)\s*\("
+            r"\b(?:render_template_string|jinja2\.Template|Template)\s*\(|\.from_string\s*\("
         ),
     ),
     (
@@ -96,6 +131,7 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
 PYTHON_GUARD_CHECK_RE = re.compile(
     r"\b(?:isinstance\s*\([^)]*(?:int|float|bool|UUID)|"
     r"SafeLoader|CSafeLoader|weights_only\s*=\s*True|"
+    r"ImmutableSandboxedEnvironment|SandboxedEnvironment|"
     r"shlex\.quote|markupsafe\.escape|html\.escape|"
     r"os\.path\.realpath|os\.path\.commonpath|Path\([^)]*\)\.resolve|"
     r"BaseModel|Field\s*\(|verify_token|login_required|permission_required|check_permission)\b"
@@ -174,8 +210,16 @@ def _filter_python_signals(code: str, *, active_signal_mask: int | None = None) 
             if not (has_os_cmd or has_shell_true or has_dynamic_subproc_cmd):
                 continue
         elif name == "code_eval":
-            # Exclude pure literal eval/exec like `eval("1+1")`
-            if not re.search(r"\b(?:eval|exec|compile)\s*\(\s*(?!['\"])", code):
+            # Exclude method declarations `def eval(self, ...)` and pure literal `eval("1+1")`
+            if not has_real_python_eval_call(code, include_compile=True, require_non_literal=True):
+                continue
+        elif name == "template_ssti":
+            # Ensure `.from_string(` belongs to a template/environment context rather than unrelated deserializers
+            if not re.search(
+                r"\b(?:render_template_string|jinja2|Environment|SandboxedEnvironment|Template|template|render)\b",
+                code,
+                re.IGNORECASE,
+            ):
                 continue
         signals.append(name)
     return signals

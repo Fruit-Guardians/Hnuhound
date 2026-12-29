@@ -1,8 +1,9 @@
 """Deterministic JavaScript / TypeScript / ArkTS function chunker and static tagger.
 
 Supports standard function declarations, arrow functions, class/object methods,
-Express/Koa/Fastify route handlers, and top-level script fallback while skipping
-braces inside quotes, template literals, and comments.
+CommonJS default `module.exports = function(...)` exports, Express/Koa/Fastify
+route handlers, and top-level script fallback while skipping braces inside
+quotes, template literals, and comments.
 """
 
 from __future__ import annotations
@@ -25,12 +26,14 @@ JS_FUNC_DECL_RE = re.compile(
     re.MULTILINE,
 )
 
-# 2. Assigned arrow / function expressions: `const foo = async (...) => {` or `exports.foo = function(...) {`
+# 2. Assigned arrow / function expressions:
+#    `const foo = async (...) => {`, `exports.foo = function(...) {`, or `module.exports = function(...) {`
 JS_ASSIGNED_FN_RE = re.compile(
     r"^[ \t]*(?:(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)|"
-    r"(?:exports|module\.exports)\.([A-Za-z_$][\w$]*))\s*"
+    r"(?:exports|module\.exports)\.([A-Za-z_$][\w$]*)|"
+    r"(module\.exports))\s*"
     r"(?::\s*[^=\n]{1,80})?=\s*(?:async\s+)?"
-    r"(?:function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^;{}]{0,400}\)|"
+    r"(?:function(?:\s+([A-Za-z_$][\w$]*))?\s*\([^;{}]{0,400}\)|"
     r"\([^;{}]{0,400}\)\s*(?::\s*[^{;]{1,80})?=>|"
     r"[A-Za-z_$][\w$]*\s*=>)\s*\{",
     re.MULTILINE,
@@ -163,9 +166,10 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "prototype_pollution",
         23.0,
         re.compile(
-            r"\b[A-Za-z_$][\w$]*\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*=|"
+            r"\b[A-Za-z_$][\w$]*\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*(?<![=!<>])=(?!=)|"
             r"\b__proto__\b|\bconstructor\b[^;\n]{0,40}\bprototype\b|"
-            r"\bfor\s*\([^)]*\b(?:in|of)\b[^\n]*\n?[^{]*\{[^}]{0,300}\[\s*[A-Za-z_$][\w$]*\s*\]\s*="
+            r"\bfor\s*\([^)]*\b(?:in|of)\b[^\n]*\n?[^{]*\{[^}]{0,300}\[\s*[A-Za-z_$][\w$]*\s*\]\s*(?<![=!<>])=(?!=)|"
+            r"\b([A-Za-z_$][\w$]*)\s*(?<![=!<>])=(?!=)\s*\1\s*\[\s*[A-Za-z_$][\w$]*\s*\]"
         ),
     ),
     (
@@ -188,7 +192,8 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
 )
 
 JS_GUARD_CHECK_RE = re.compile(
-    r"\b(?:event\.origin|allowedOrigins?|DOMPurify|sanitize|escapeHtml|Object\.hasOwn|hasOwnProperty|Object\.create\s*\(\s*null\s*\)|"
+    r"\b(?:event\.origin|allowedOrigins?|DOMPurify|sanitize|escapeHtml|Object\.hasOwn|hasOwnProperty|"
+    r"Object\.create\s*\(\s*null\s*\)|getOwnPropertyNames\s*\(\s*Object\.prototype\s*\)|"
     r"isValid|validate|validator|zod|Joi|yup|path\.resolve\s*\(|startsWith\s*\(|"
     r"requireAuth|isAuthenticated|verifyToken|jwt\.verify\s*\(|"
     r"checkPermission|authorize|whitelist|allowlist|csrf)\b",
@@ -644,7 +649,7 @@ def parse_js_file(
             if name not in JS_KEYWORDS:
                 candidates.append((m.start(), m.end() - 1, name, {}))
         for m in JS_ASSIGNED_FN_RE.finditer(text):
-            name = m.group(1) or m.group(2) or ""
+            name = m.group(1) or m.group(2) or (m.group(4) if m.group(3) else "") or ("exports" if m.group(3) else "")
             if name and name not in JS_KEYWORDS:
                 candidates.append((m.start(), m.end() - 1, name, {}))
         for m in JS_METHOD_RE.finditer(text):

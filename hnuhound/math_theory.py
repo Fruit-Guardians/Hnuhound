@@ -730,7 +730,7 @@ def analyze_intra_procedural_causality(code: str, has_external_entry: bool = Fal
                         tainted_vars.add(lhs)
                         tainted_vars.add(lhs_root)
 
-        if has_any_sink and "(" in line:
+        if has_any_sink and "(" in line and not re.match(r"^\s*(?:\d+:\s*)?(?:async\s+)?def\s+", line):
             for sm in _SINK_CALL_RE.finditer(line):
                 sink_lines.append((idx, sm.group(1)))
 
@@ -1021,6 +1021,9 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "deserialization_reflect": ("CLASS_ALLOWLIST_PRECONDITION", re.compile(r"\b(?:ObjectInputFilter|resolveClass|allowlist|whitelist)\b", re.I)),
     "postmessage_webview": ("MESSAGE_ORIGIN_VERIFICATION", re.compile(r"\b(?:event\.origin|allowedOrigins?|origin\s*===)\b", re.I)),
     "dom_xss": ("OUTPUT_SANITIZATION", re.compile(r"\b(?:DOMPurify|sanitize|escapeHtml|textContent)\b", re.I)),
+    "template_ssti": ("SANDBOXED_OR_STATIC_TEMPLATE", re.compile(r"\b(?:ImmutableSandboxedEnvironment|SandboxedEnvironment)\b")),
+    "prototype_pollution": ("PROTOTYPE_KEY_AND_NULL_PROTO_GUARD", re.compile(r"(?:Object\.create\s*\(\s*null\s*\)|Object\.hasOwn\s*\(|\.hasOwnProperty\s*\(|\bnew\s+Map\s*\(|getOwnPropertyNames\s*\(\s*Object\.prototype\s*\))")),
+    "dynamic_attr_pollution": ("ATTRIBUTE_ALLOWLIST_OR_PRIVATE_GUARD", re.compile(r"(?:ALLOWED_ATTRS|allowlist|startswith\s*\(\s*['\"]_['\"]\s*\))", re.I)),
 }
 
 
@@ -1552,7 +1555,7 @@ def evaluate_hoare_k3_logic(
         detect_python_k3_violations,
     )
     if "prototype_pollution" in signals or "postmessage_webview" in signals or "electron_ipc" in signals or ".origin" in code:
-        _pp = detect_js_prototype_pollution(code, method_name=method_name)
+        _pp = detect_js_prototype_pollution(code, method_name=method_name, verified_guards=ssa_verified_guards)
         if _pp.get("detected"):
             explicit_violations.append("js_prototype_pollution_cwe1321")
             ctx["prototype_pollution_3label"] = _pp
@@ -1560,7 +1563,7 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append("electron_postmessage_weak_origin")
     if any(s in signals for s in ("deserialization_reflect", "template_ssti", "command_exec", "sql_query", "dynamic_attr_pollution", "code_eval")):
         # Only run Python K3 checks when code looks like Python (`def ` / `import ` / `pickle.` / `subprocess.` / `render_template_string` / `setattr(`)
-        if re.search(r"\b(?:def\s+|async\s+def\s+|pickle\.|yaml\.|torch\.load|subprocess\.|os\.system|render_template_string|jinja2\.|setattr\s*\(|__dict__)", code):
+        if re.search(r"\b(?:def\s+|async\s+def\s+|pickle\.|yaml\.|torch\.load|subprocess\.|os\.system|render_template_string|jinja2\.|from_string\s*\(|setattr\s*\(|__dict__)", code):
             for pv in detect_python_k3_violations(code, signals, verified_guards=ssa_verified_guards):
                 if pv not in explicit_violations:
                     explicit_violations.append(pv)
@@ -1614,6 +1617,10 @@ def evaluate_hoare_k3_logic(
         elif ctx.get("py_js_ssa_verified") and (
             (sig in {"path_file_zip", "path_fs_io", "path_file_upload"} and "path" in ssa_verified_guards)
             or (sig in {"command_exec", "command_process", "sql_query", "sql_nosql_query", "template_ssti", "code_eval", "xss_dom_html", "dynamic_attr_pollution"} and "escape" in ssa_verified_guards)
+            or (sig == "template_ssti" and "ssti_sandbox" in ssa_verified_guards)
+            or (sig == "prototype_pollution" and "proto" in ssa_verified_guards)
+            or (sig == "dynamic_attr_pollution" and any(g.startswith("param_const:") for g in ssa_verified_guards))
+            or (sig == "sql_query" and any(g.startswith("field_const:") for g in ssa_verified_guards))
             or (sig in {"ssrf_xxe_network", "postmessage_webview", "electron_ipc"} and "host" in ssa_verified_guards)
             or (sig == "access_control_gate" and "auth" in ssa_verified_guards)
         ):

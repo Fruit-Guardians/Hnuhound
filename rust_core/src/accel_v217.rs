@@ -648,7 +648,16 @@ fn analyze_causality_single_rs(code: &str, has_external_entry: bool) -> CausalRe
             }
         }
 
-        if has_any_sink && line.contains('(') {
+        let trimmed_ln = line.trim_start();
+        let after_ln_num = match trimmed_ln.find(':') {
+            Some(pos) if !trimmed_ln[..pos].is_empty() && trimmed_ln[..pos].bytes().all(|b| b.is_ascii_digit()) => {
+                trimmed_ln[pos + 1..].trim_start()
+            }
+            _ => trimmed_ln,
+        };
+        let is_py_def_hdr = after_ln_num.starts_with("def ") || after_ln_num.starts_with("async def ");
+
+        if has_any_sink && line.contains('(') && !is_py_def_hdr {
             for sm in re.sink_call.captures_iter(line) {
                 if let Some(g1) = sm.get(1) {
                     sink_lines.push((idx, g1.as_str().to_string()));
@@ -828,7 +837,7 @@ fn py_signal_regex_set() -> &'static RegexSet {
             // 2: code_eval (conservative superset of (?<!\.)\b(?:eval|exec|compile)\s*\()
             r"\b(?:eval|exec|compile)\s*\(",
             // 3: template_ssti
-            r"\b(?:render_template_string|jinja2\.Template|Template|Environment\s*\([^)]*\)\.from_string)\s*\(",
+            r"\b(?:render_template_string|jinja2\.Template|Template)\s*\(|\.from_string\s*\(",
             // 4: sql_query
             r"\.execute\s*\(|\.(?:raw|extra)\s*\(|\b(?:RawSQL|sqlalchemy\.text|text)\s*\(",
             // 5: dynamic_attr_pollution

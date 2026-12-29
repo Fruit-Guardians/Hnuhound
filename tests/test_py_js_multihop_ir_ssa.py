@@ -277,5 +277,249 @@ def get_template_view(name: str):
             self.assertEqual(by_name_no["get_template_view"].logic_verdict["status"], "VIOLATED")
 
 
+    def test_multiline_jinja2_ssti_sandbox_counterfactual_and_def_eval_no_fp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "llama_like"
+            root.mkdir(parents=True)
+
+            (root / "model.py").write_text(
+                """
+import jinja2
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+class GrammarParser:
+    @classmethod
+    def from_string(cls, gbnf: str):
+        return gbnf
+
+class ModelRunner:
+    def eval(self, tokens):
+        return len(tokens)
+
+    def format_vuln(self, tokenizer_config: dict):
+        assert "chat_template" in tokenizer_config
+        chat_template = tokenizer_config["chat_template"]
+        env = jinja2.Environment(
+            loader=jinja2.BaseLoader(),
+            trim_blocks=True,
+        ).from_string(chat_template)
+        return env.render()
+
+    def format_patched(self, tokenizer_config: dict):
+        chat_template = tokenizer_config["chat_template"]
+        env = ImmutableSandboxedEnvironment(
+            trim_blocks=True,
+        ).from_string(chat_template)
+        return env.render()
+
+    def format_const_template_and_grammar(self, dynamic_gbnf: str):
+        fixed_tpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
+        renderer = jinja2.Environment(
+            loader=jinja2.BaseLoader(),
+        ).from_string(fixed_tpl)
+        g = GrammarParser.from_string(dynamic_gbnf)
+        return renderer.render(), g
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            # `def eval(self, tokens)` must NOT trigger code_eval
+            self.assertNotIn("eval", by_name)
+
+            # Unsandboxed multi-line jinja2.Environment(loader=BaseLoader()).from_string(chat_template) -> VIOLATED
+            self.assertIn("format_vuln", by_name)
+            self.assertEqual(by_name["format_vuln"].logic_verdict["status"], "VIOLATED")
+            self.assertIn("python_ssti_template_injection", by_name["format_vuln"].logic_verdict["explicit_violations"])
+
+            # ImmutableSandboxedEnvironment(...).from_string(chat_template) -> SATISFIED (counterfactual suppression)
+            self.assertIn("format_patched", by_name)
+            self.assertEqual(by_name["format_patched"].logic_verdict["status"], "SATISFIED")
+            self.assertEqual(by_name["format_patched"].logic_verdict["explicit_violations"], [])
+            self.assertGreater(
+                by_name["format_vuln"].priority_score,
+                by_name["format_patched"].priority_score + 40.0,
+            )
+
+            # Hardcoded local constant string + non-template `GrammarParser.from_string` -> NOT VIOLATED
+            if "format_const_template_and_grammar" in by_name:
+                self.assertNotEqual(
+                    by_name["format_const_template_and_grammar"].logic_verdict["status"],
+                    "VIOLATED",
+                )
+
+    def test_js_cursor_loop_prototype_pollution_counterfactual_and_strict_eq_no_fp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vuln_dir = Path(td) / "vuln_pkg"
+            safe_dir = Path(td) / "safe_pkg"
+            vuln_dir.mkdir(parents=True)
+            safe_dir.mkdir(parents=True)
+
+            # Vulnerable `.split('.')` cursor-walk CommonJS default export + `===` read helper
+            (vuln_dir / "util.js").write_text(
+                """
+function findObjectByKey(array, key, value) {
+  for (let i = 0; i < array.length; i++) {
+    if (array[i][key] === value) {
+      return i;
+    }
+  }
+  return -1;
+}
+module.exports = { findObjectByKey };
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            (vuln_dir / "processNested.js").write_text(
+                """
+module.exports = function(data) {
+  let d = {}, keys = Object.keys(data);
+  for (let i = 0; i < keys.length; i++) {
+    let key = keys[i], value = data[key], current = d, keyParts = key.split('.');
+    for (let index = 0; index < keyParts.length; index++) {
+      let k = keyParts[index];
+      if (index >= keyParts.length - 1) {
+        current[k] = value;
+      } else {
+        if (!current[k]) current[k] = {};
+        current = current[k];
+      }
+    }
+  }
+  return d;
+};
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Counterfactual patched version using cross-file prototype key validator + `continue` (no Object.create(null) needed!)
+            (safe_dir / "utilities.js").write_text(
+                """
+const OBJECT_PROTOTYPE_KEYS = Object.getOwnPropertyNames(Object.prototype);
+const isSafeFromPollution = (base, key) => {
+  return !OBJECT_PROTOTYPE_KEYS.includes(key);
+};
+module.exports = { isSafeFromPollution };
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            (safe_dir / "processNested.js").write_text(
+                """
+const { isSafeFromPollution } = require("./utilities");
+module.exports = function(data) {
+  let d = {}, keys = Object.keys(data);
+  for (let i = 0; i < keys.length; i++) {
+    let key = keys[i], value = data[key], current = d, keyParts = key.split('.');
+    for (let index = 0; index < keyParts.length; index++) {
+      let k = keyParts[index];
+      if (!isSafeFromPollution(current, k)) {
+        continue;
+      }
+      if (index >= keyParts.length - 1) {
+        current[k] = value;
+      } else {
+        if (!current[k]) current[k] = {};
+        current = current[k];
+      }
+    }
+  }
+  return d;
+};
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res_vuln = run_preprocess(vuln_dir, use_git_churn=False)
+            vuln_by_file = {n.file_path: n for n in res_vuln["nodes"]}
+            self.assertNotIn("util.js", vuln_by_file)
+            self.assertIn("processNested.js", vuln_by_file)
+            self.assertEqual(vuln_by_file["processNested.js"].logic_verdict["status"], "VIOLATED")
+            self.assertIn(
+                "js_prototype_pollution_cwe1321",
+                vuln_by_file["processNested.js"].logic_verdict["explicit_violations"],
+            )
+
+            res_safe = run_preprocess(safe_dir, use_git_churn=False)
+            safe_by_file = {n.file_path: n for n in res_safe["nodes"]}
+            self.assertIn("processNested.js", safe_by_file)
+            self.assertEqual(safe_by_file["processNested.js"].logic_verdict["status"], "SATISFIED")
+            self.assertEqual(safe_by_file["processNested.js"].logic_verdict["explicit_violations"], [])
+            self.assertGreater(
+                vuln_by_file["processNested.js"].priority_score,
+                safe_by_file["processNested.js"].priority_score + 45.0,
+            )
+
+    def test_python_const_tuple_setattr_closed_world_param_and_class_field_sql(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "const_prop"
+            root.mkdir(parents=True)
+
+            (root / "queue_store.py").write_text(
+                """
+import os
+import sqlite3
+
+class PriorityQueue:
+    def __init__(self, db_path=":memory:", table="scrapy_queue"):
+        self.table = table
+        self.conn = sqlite3.connect(db_path)
+
+    def clear(self):
+        self.conn.execute("delete from %s" % self.table)
+
+    def unsafe_delete_where(self, raw_clause: str):
+        self.conn.execute("delete from queue where " + raw_clause)
+
+class QueueWrapper:
+    def __init__(self, db_path, table="spider_queue"):
+        self.q = PriorityQueue(db_path, table=table)
+
+class ActorHelper:
+    def load_defaults(self):
+        for attr, evar in (("name", "GIT_AUTHOR_NAME"), ("email", "GIT_AUTHOR_EMAIL")):
+            setattr(self, attr, os.environ.get(evar, ""))
+
+    def _set_internal_slot(self, slot_name: str, proc):
+        setattr(self, slot_name, proc)
+
+    def init_slots(self):
+        self._set_internal_slot("cat_file_header", object())
+        self._set_internal_slot("cat_file_all", object())
+
+    def apply_untrusted_dict(self, payload: dict):
+        for k, v in payload.items():
+            setattr(self, k, v)
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            # Constant class field `self.table` -> SATISFIED (no SQL injection FP)
+            self.assertEqual(by_name["clear"].logic_verdict["status"], "SATISFIED")
+            self.assertEqual(by_name["clear"].logic_verdict["explicit_violations"], [])
+
+            # Dynamic SQL string concatenation -> still VIOLATED
+            self.assertEqual(by_name["unsafe_delete_where"].logic_verdict["status"], "VIOLATED")
+            self.assertIn("python_sql_orm_injection", by_name["unsafe_delete_where"].logic_verdict["explicit_violations"])
+
+            # Constant tuple-unpacking loop & closed-world constant-caller internal helper -> NOT VIOLATED
+            self.assertNotEqual(by_name["load_defaults"].logic_verdict["status"], "VIOLATED")
+            self.assertEqual(by_name["_set_internal_slot"].logic_verdict["status"], "SATISFIED")
+
+            # Truly dynamic `for k, v in payload.items(): setattr(self, k, v)` -> VIOLATED
+            self.assertEqual(by_name["apply_untrusted_dict"].logic_verdict["status"], "VIOLATED")
+            self.assertIn("python_dynamic_attr_pollution", by_name["apply_untrusted_dict"].logic_verdict["explicit_violations"])
+
+
 if __name__ == "__main__":
     unittest.main()
