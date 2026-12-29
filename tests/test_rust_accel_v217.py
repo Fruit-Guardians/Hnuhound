@@ -8,11 +8,18 @@ import unittest
 
 from hnuhound.geometry_tensor import compute_matrix_effective_rank, cp_als_3d_decompose
 from hnuhound.math_theory import analyze_intra_procedural_causality
+import tempfile
+from pathlib import Path
+
+from hnuhound.math_theory import evaluate_hoare_k3_logic
+from hnuhound.python_parser import parse_python_file
 from hnuhound.rust_bridge import (
     get_rust_backend_info,
     rust_batch_causality,
+    rust_batch_k3_prescreen,
     rust_cp_als_3d,
     rust_effective_ranks_batch,
+    rust_prefilter_python_files,
 )
 
 
@@ -110,6 +117,48 @@ class TestRustAccelV217Parity(unittest.TestCase):
         for nid, expected in py_map.items():
             self.assertEqual(rs_map[nid], expected)
 
+
+    def test_prefilter_python_files_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "clean.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (root / "risky.py").write_text(
+                "import os, pickle\ndef run(x):\n    os.system(x)\n    return pickle.loads(x)\n",
+                encoding="utf-8",
+            )
+            rels = ["clean.py", "risky.py"]
+            kept = rust_prefilter_python_files(root, rels)
+            if get_rust_backend_info() is None:
+                self.assertIsNone(kept)
+                return
+            self.assertIsNotNone(kept)
+            assert kept is not None
+            self.assertNotIn("clean.py", kept)
+            self.assertIn("risky.py", kept)
+            py_nodes = parse_python_file(root / "risky.py", root, rel_path="risky.py")
+            rs_nodes = parse_python_file(
+                root / "risky.py", root, rel_path="risky.py", active_signal_mask=kept["risky.py"]
+            )
+            self.assertEqual([(n.node_id, n.signals) for n in py_nodes], [(n.node_id, n.signals) for n in rs_nodes])
+
+    def test_batch_k3_prescreen_parity(self) -> None:
+        samples = [
+            ("k1", "void f() { webView.getSettings().setAllowUniversalAccessFromFileURLs(true); }", ["webview_config"], "f"),
+            ("k2", "void g(char *p) { char *b = malloc(64); memcpy(b, p, 64); }", ["unsafe_mem_copy"], "g"),
+            ("k3", "def safe(a, b):\n    return a + b\n", [], "safe"),
+            ("k4", 'void h() { DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(in); }', ["ssrf_xxe_network"], "h"),
+        ]
+        masks = rust_batch_k3_prescreen([{"node_id": nid, "code": code} for nid, code, _, _ in samples])
+        if get_rust_backend_info() is None:
+            self.assertIsNone(masks)
+            return
+        self.assertIsNotNone(masks)
+        assert masks is not None
+        for nid, code, sigs, mname in samples:
+            c = analyze_intra_procedural_causality(code)
+            v_py = evaluate_hoare_k3_logic(code, sigs, c, method_name=mname).to_dict()
+            v_rs = evaluate_hoare_k3_logic(code, sigs, c, method_name=mname, prescreen_mask=masks[nid]).to_dict()
+            self.assertEqual(v_rs, v_py)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1227,16 +1227,25 @@ def evaluate_hoare_k3_logic(
     method_name: str = "",
     is_exposed_entry: bool = False,
     context: dict[str, Any] | None = None,
+    prescreen_mask: int | None = None,
 ) -> LogicVerdict:
     """Evaluate Hoare safety obligations in Kleene's 3-valued logic K3 + RoleCast/Quantifier rules."""
     ctx = context or {}
+    _pm = prescreen_mask
     ssa_verified_guards: set[str] = set(ctx.get("ir_ssa_verified_guards") or ())
-    explicit_violations: list[str] = [
-        name
-        for name, pat in _EXPLICIT_VIOLATION_PATTERNS
-        if pat.search(code)
-        and not (name == "sql_string_concat" and (method_name in _SCHEMA_MIGRATION_METHODS or bool(re.search(r"\b(?:sqlEscapeString|escapeSql)\s*\(", code))))
-    ]
+    explicit_violations: list[str] = []
+    if _pm is None or (_pm & 0x3F):
+        for _ev_idx, (name, pat) in enumerate(_EXPLICIT_VIOLATION_PATTERNS):
+            if _pm is not None and not (_pm & (1 << _ev_idx)):
+                continue
+            if pat.search(code) and not (
+                name == "sql_string_concat"
+                and (
+                    method_name in _SCHEMA_MIGRATION_METHODS
+                    or bool(re.search(r"\b(?:sqlEscapeString|escapeSql)\s*\(", code))
+                )
+            ):
+                explicit_violations.append(name)
 
     # Android ContentProvider dynamic WHERE/selection concatenation or unvalidated SQLiteQueryBuilder forwarding
     if "sql_provider" in signals and method_name not in _SCHEMA_MIGRATION_METHODS:
@@ -1249,7 +1258,7 @@ def evaluate_hoare_k3_logic(
                 explicit_violations.append("content_provider_sql_where_concat")
 
     # Java NIO Path.resolve(entry).normalize().startsWith(base) bypass when entry is absolute or equals base
-    nio_m = _NIO_RESOLVE_NORMALIZE_RE.search(code)
+    nio_m = _NIO_RESOLVE_NORMALIZE_RE.search(code) if (_pm is None or (_pm & (1 << 6))) else None
     if nio_m and f".startsWith({nio_m.group(1)})" in code:
         if not re.search(r"\b(?:isAbsolute|getCanonicalPath|getCanonicalFile|toRealPath)\s*\(", code):
             explicit_violations.append("nio_resolve_missing_is_absolute_guard")
@@ -1264,7 +1273,7 @@ def evaluate_hoare_k3_logic(
                 break
 
     # Glob deny-list bypass (`matchBase: true` fails to match multi-segment directory patterns)
-    if (ctx.get("file_glob_matchbase_true") or re.search(r"\bmatchBase\s*:\s*true\b", code)) and (
+    if (ctx.get("file_glob_matchbase_true") or ((_pm is None or (_pm & (1 << 7))) and re.search(r"\bmatchBase\s*:\s*true\b", code))) and (
         "fs.deny" in code or "isMatch(" in code
     ):
         explicit_violations.append("glob_deny_matchbase_bypass")
@@ -1274,7 +1283,7 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("partial_null_guard_deref")
 
     # PHP MVC IDOR: URL-authorized resource vs raw POST body resource_id in Model mutation
-    if _has_php_mvc_idor_param_mismatch(code):
+    if (_pm is None or (_pm & (1 << 8))) and _has_php_mvc_idor_param_mismatch(code):
         explicit_violations.append("mvc_idor_param_source_mismatch")
 
     # PHP SessionHandler::read missing session expiry (`expire_at` / `ttl` / `lifetime`) check
@@ -1295,7 +1304,7 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append("unsanitized_wrapper_sink_flow")
 
     # Build-script / Groovy code template export without string escaping
-    if _GRADLE_TEMPLATE_EXPORT_RE.search(code) and ".add(" in code and not re.search(r"\b(?:sanitize|escape)\w*\s*\(", code, re.IGNORECASE):
+    if (_pm is None or (_pm & (1 << 9))) and _GRADLE_TEMPLATE_EXPORT_RE.search(code) and ".add(" in code and not re.search(r"\b(?:sanitize|escape)\w*\s*\(", code, re.IGNORECASE):
         explicit_violations.append("template_code_unescaped_export")
 
     # Android/Java Untrusted ObjectInputStream.readObject() without ObjectInputFilter or custom resolveClass subclass
@@ -1304,17 +1313,17 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append("java_unfiltered_object_deserialization")
 
     # Archive/Path validator checking ONLY prefix `startsWith("../")` / `startsWith("..\\")` (bypassed by `dir/../../etc`)
-    if re.search(r'startsWith\s*\(\s*"\.\.[\\/]"', code):
+    if (_pm is None or (_pm & (1 << 10))) and re.search(r'startsWith\s*\(\s*"\.\.[\\/]"', code):
         if not re.search(r'(?:\.contains\s*\(\s*"\.\."|\b(?:getCanonicalPath|getCanonicalFile|toRealPath|normalize)\s*\(|\.split\s*\(\s*"/")', code):
             explicit_violations.append("incomplete_dotdot_prefix_only_guard")
 
     # Android hardcoded `/data/data/` prefix check (bypassed via multi-user `/data/user/0/<pkg>/` alias or symlinks)
-    if re.search(r'(?:startsWith|contains)\s*\(\s*"/data/data/?"\s*\)', code):
+    if (_pm is None or (_pm & (1 << 11))) and re.search(r'(?:startsWith|contains)\s*\(\s*"/data/data/?"\s*\)', code):
         if not re.search(r'(?:/data/user|getDataDir\s*\(|dataDir\b|getCanonicalPath\s*\()', code):
             explicit_violations.append("hardcoded_android_data_dir_bypass")
 
     # Android external `file://` URI scheme upload/forwarding without canonical sandbox dataDir confinement
-    if re.search(r'(?:SCHEME_FILE\s*\.\s*equals|"file"\s*\.\s*equals(?:IgnoreCase)?)\s*\([^;\n)]{1,80}getScheme\s*\(', code):
+    if (_pm is None or (_pm & (1 << 12))) and re.search(r'(?:SCHEME_FILE\s*\.\s*equals|"file"\s*\.\s*equals(?:IgnoreCase)?)\s*\([^;\n)]{1,80}getScheme\s*\(', code):
         if re.search(r"\.getPath\s*\(", code) and not re.search(r"\b(?:getCanonicalPath|getCanonicalFile|toRealPath|getDataDir|dataDir)\b", code):
             explicit_violations.append("unvalidated_file_scheme_uri_upload")
 
@@ -1345,7 +1354,7 @@ def evaluate_hoare_k3_logic(
                     explicit_violations.append("jadx_stringbuilder_command_exec")
 
     # v2.6.0 (2) Android Intent Redirection (`(Intent) getParcelableExtra(...)` / Jadx fallback multi-line cast / `Intent.parseUri(...)` -> `startActivity`/`startService`/`sendBroadcast`)
-    if (
+    if (_pm is None or (_pm & (1 << 13))) and (
         (
             re.search(r"\(\s*(?:android\.content\.)?Intent\s*\)[^;]{0,140}\bgetParcelableExtra\s*\(|\bIntent\.parseUri\s*\(", code)
             or ("getParcelableExtra(" in code and "(android.content.Intent)" in code)
@@ -1366,9 +1375,13 @@ def evaluate_hoare_k3_logic(
                 explicit_violations.append("android_set_result_uri_grant_leak")
 
     # v2.6.0 (4) DeepLink / CookieJar Weak Host Suffix (`endsWith(BASE_DOMAIN)` without `.` boundary) or `.contains("domain")` Bypass
-    weak_host_m = re.search(
-        r"""\b(?:host|authority|domain|domainSpec|getHost\s*\(\s*\))\b[^;\n]{0,60}?\.(endsWith|contains)\s*\(\s*("[^"]+"|[A-Za-z_][\w.]*)\s*\)""",
-        code,
+    weak_host_m = (
+        re.search(
+            r"""\b(?:host|authority|domain|domainSpec|getHost\s*\(\s*\))\b[^;\n]{0,60}?\.(endsWith|contains)\s*\(\s*("[^"]+"|[A-Za-z_][\w.]*)\s*\)""",
+            code,
+        )
+        if (_pm is None or (_pm & (1 << 14)))
+        else None
     )
     if weak_host_m:
         op_kind = weak_host_m.group(1)
@@ -1391,7 +1404,7 @@ def evaluate_hoare_k3_logic(
                 explicit_violations.append("deeplink_weak_host_suffix_or_contains_bypass")
 
     # v2.6.0 (5) WebView `shouldInterceptRequest` / `WebViewClient` Wildcard CORS (`Access-Control-Allow-Origin: *`) SOP Bypass
-    if re.search(r"""["']Access-Control-Allow-Origin["']\s*,\s*["']\*["']""", code):
+    if (_pm is None or (_pm & (1 << 15))) and re.search(r"""["']Access-Control-Allow-Origin["']\s*,\s*["']\*["']""", code):
         explicit_violations.append("webview_cors_wildcard_response")
 
     # v2.6.0 (6) WebView `shouldInterceptRequest` Unvalidated Local `FileInputStream` Disclosure
@@ -1402,11 +1415,11 @@ def evaluate_hoare_k3_logic(
     # v2.6.0 (7) WebView `@JavascriptInterface` Callback / Script Interpolation Injection (`evaluateJavascript` / `callbackScript = "${payload.callback}(..."`)
     if (
         ctx.get("jsbridge_reaches_eval_js")
-        or re.search(r'callbackScript\s*=\s*"\$\{[A-Za-z0-9_.]+callback\}\s*\(', code)
+        or ((_pm is None or (_pm & (1 << 16))) and (re.search(r'callbackScript\s*=\s*"\$\{[A-Za-z0-9_.]+callback\}\s*\(', code)
         or (
             re.search(r"\bevaluateJavascript\s*\(|\bloadUrl\s*\(\s*\"javascript:", code)
             and re.search(r"""(?:"javascript:[^"\n]*\"\s*\+\s*[A-Za-z_$]|evaluateJavascript\s*\(\s*"[^"\n]*\"\s*\+\s*[A-Za-z_$])""", code)
-        )
+        )))
     ):
         if not re.search(r"\b(?:externalAuthSetToken|ALLOWED_CALLBACKS|JSONObject\.quote|escapeEcmaScript)\b", code):
             explicit_violations.append("jsbridge_evaluate_js_injection")
@@ -1422,11 +1435,14 @@ def evaluate_hoare_k3_logic(
     # v2.6.0 (9) Exported / Cross-Component DeepLink -> Untrusted WebView URL/HTML Load or Router Forwarding
     is_routed_target = bool(ctx.get("reachable_via_unvalidated_intent_router"))
     routes_to_wv = bool(ctx.get("routes_unvalidated_uri_to_webview_target"))
-    has_strong_wv_host_guard = "host" in ssa_verified_guards or bool(
+    has_strong_wv_host_guard = "host" in ssa_verified_guards or (
+        (_pm is None or bool(_pm & (1 << 17)))
+        and bool(
         re.search(
             r"""\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|validateHost)\s*\(|\b(?:host|authority)\s*(?:==|!=)\s*"[A-Za-z0-9.-]+"|\b"[A-Za-z0-9.-]+"\s*\.equals(?:IgnoreCase)?\s*\([^;\n]{0,60}\b(?:getHost|getAuthority|host|authority)\b""",
             code,
         )
+    )
     )
     if not has_strong_wv_host_guard:
         if routes_to_wv and (is_exposed_entry or ctx.get("exported") or ctx.get("deeplinks")):
@@ -1469,19 +1485,19 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("quantifier_mismatch_forall_implements_exists")
 
     # RoleCast: fail-open auth branch (`if (!IsSystemApp/VerifyPermission...) { return true; }`)
-    if _FAIL_OPEN_AUTH_RE.search(code):
+    if (_pm is None or (_pm & (1 << 18))) and _FAIL_OPEN_AUTH_RE.search(code):
         explicit_violations.append("fail_open_auth_return_true")
 
     # RoleCast: disjunctive version/legacy escape hatch on privileged API gate
-    if _DISJUNCTIVE_VERSION_GATE_RE.search(code):
+    if (_pm is None or (_pm & (1 << 19))) and _DISJUNCTIVE_VERSION_GATE_RE.search(code):
         explicit_violations.append("relaxed_version_escape_auth_gate")
 
     # CPG / Memory safety: unchecked malloc/new(nothrow) directly copied into
-    if _UNCHECKED_MALLOC_COPY_RE.search(code):
+    if (_pm is None or (_pm & (1 << 20))) and _UNCHECKED_MALLOC_COPY_RE.search(code):
         explicit_violations.append("unchecked_alloc_before_copy")
 
     # Data-mined C++ container safety: `.find(...)` dereferenced without `!= .end()` guard
-    if _UNCHECKED_FIND_DEREF_RE.search(code):
+    if (_pm is None or (_pm & (1 << 21))) and _UNCHECKED_FIND_DEREF_RE.search(code):
         explicit_violations.append("unchecked_find_iterator_deref")
 
     # CPG / Resource exhaustion: unbounded stream/loop growth without cumulative output cap
@@ -1489,7 +1505,7 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("unbounded_archive_inflate_loop")
 
     # Java/Android ZipSlip: data-flow verified ZipEntry.getName() -> File/FileOutputStream without canonical guard
-    if "path" not in ssa_verified_guards and _has_zip_slip_entry_name_flow(code):
+    if (_pm is None or (_pm & (1 << 22))) and "path" not in ssa_verified_guards and _has_zip_slip_entry_name_flow(code):
         explicit_violations.append("zip_slip_unvalidated_entry")
 
     # Java/Android Arbitrary File Write: dynamic String path/filename -> File/FileOutputStream without canonical guard
@@ -1498,14 +1514,14 @@ def evaluate_hoare_k3_logic(
         and not is_routed_target
         and "ir_ssa_cross_component_ipc_taint_to_sink" not in (ctx.get("ir_ssa_explicit_violations") or ())
     )
-    if "path" not in ssa_verified_guards and not _unexp_unpierced and _has_arbitrary_file_write_flow(code):
+    if (_pm is None or (_pm & (1 << 23))) and "path" not in ssa_verified_guards and not _unexp_unpierced and _has_arbitrary_file_write_flow(code):
         explicit_violations.append("java_arbitrary_file_write")
 
     # Android Intent Redirection + FLAG_GRANT_READ/WRITE_URI_PERMISSION without caller verification
     if (
         "uri_grant_cleared" not in ssa_verified_guards
         and "intent_grant_benign_picker" not in ssa_verified_guards
-        and _GRANT_URI_FLAG_RE.search(code)
+        and (_pm is None or (_pm & (1 << 24))) and _GRANT_URI_FLAG_RE.search(code)
         and _INTENT_REDIRECT_SRC_RE.search(code)
         and not _CALLER_VERIFY_RE.search(code)
     ):
@@ -1513,7 +1529,7 @@ def evaluate_hoare_k3_logic(
 
     # Java XXE: XML parser factory without disallow-doctype-decl / FEATURE_SECURE_PROCESSING
     if (
-        _XXE_FACTORY_RE.search(code)
+        (_pm is None or (_pm & (1 << 25))) and _XXE_FACTORY_RE.search(code)
         and not _XXE_GUARD_RE.search(code)
         and not _XXE_LITERAL_ROOT_WRAP_RE.search(code)
         and not is_xxe_dom_create_only(code)
@@ -1521,11 +1537,13 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("java_xxe_insecure_factory")
 
     # Cold-path copy-loop offset / inverted overflow-branch invariant (EDK II CVE-2026-97631 style)
-    from .security_audit_v216 import detect_cold_path_loop_overflow
-    _cold_loop = detect_cold_path_loop_overflow(code)
-    if _cold_loop.get("detected"):
-        explicit_violations.append("cold_path_loop_overflow")
-        ctx["cold_path_loop_overflow"] = _cold_loop
+    if _pm is None or (_pm & (1 << 26)):
+        from .security_audit_v216 import detect_cold_path_loop_overflow
+        _cold_loop = detect_cold_path_loop_overflow(code)
+        if _cold_loop.get("detected"):
+            explicit_violations.append("cold_path_loop_overflow")
+            ctx["cold_path_loop_overflow"] = _cold_loop
+
 
     # v2.17.0 JS/TS 3-Label Prototype Pollution Automaton, Electron weak origin & Python K3 violations
     from .polyglot_v217 import (

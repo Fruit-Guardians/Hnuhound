@@ -16,8 +16,8 @@ mod ast_engine;
 mod ir_ssa;
 
 pub use accel_v217::{
-    hnuhound_batch_causality_json, hnuhound_cp_als_3d_json,
-    hnuhound_effective_ranks_batch_json,
+    hnuhound_batch_causality_json, hnuhound_batch_k3_prescreen_json, hnuhound_cp_als_3d_json,
+    hnuhound_effective_ranks_batch_json, hnuhound_prefilter_python_files_json,
 };
 pub use accel_v250::{
     hnuhound_batch_metrics_json, hnuhound_compress_slices_json,

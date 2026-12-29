@@ -98,6 +98,8 @@ def _load_lib() -> Any | None:
                 "hnuhound_effective_ranks_batch_json",
                 "hnuhound_cp_als_3d_json",
                 "hnuhound_batch_causality_json",
+                "hnuhound_prefilter_python_files_json",
+                "hnuhound_batch_k3_prescreen_json",
             ):
                 opt_fn = getattr(lib, opt_name, None)
                 if opt_fn is not None:
@@ -653,6 +655,49 @@ def rust_batch_causality(
     if not isinstance(res, dict) or "reports" not in res:
         return None
     return res["reports"]
+
+
+def rust_prefilter_python_files(
+    source_root: Path,
+    rel_files: list[str],
+    *,
+    max_file_bytes: int = 512_000,
+) -> dict[str, int] | None:
+    """Rayon RegexSet prefilter skipping clean .py files + returning 9-bit signal mask for kept files."""
+    if not rel_files:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_prefilter_python_files_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_prefilter_python_files_json",
+        {
+            "source_root": str(source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()),
+            "rel_files": list(rel_files),
+            "max_file_bytes": int(max_file_bytes),
+        },
+    )
+    if not isinstance(res, dict) or "kept_masks" not in res:
+        return None
+    return {str(k): int(v) for k, v in (res.get("kept_masks") or {}).items()}
+
+
+def rust_batch_k3_prescreen(
+    nodes: list[dict[str, str]],
+) -> dict[str, int] | None:
+    """Rayon RegexSet single-pass DFA pre-screener returning 27-bit K3 trigger mask per node."""
+    if not nodes:
+        return {}
+    lib = _load_lib()
+    if lib is None or getattr(lib, "hnuhound_batch_k3_prescreen_json", None) is None:
+        return None
+    res = _call_json_ffi(
+        "hnuhound_batch_k3_prescreen_json",
+        {"nodes": nodes},
+    )
+    if not isinstance(res, dict) or "masks" not in res:
+        return None
+    return {str(k): int(v) for k, v in (res.get("masks") or {}).items()}
 
 def build_rust_core(*, release: bool = True) -> Path:
     """Compile `rust_core` with Cargo and install the shared library into `hnuhound/_native/`."""

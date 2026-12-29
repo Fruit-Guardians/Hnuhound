@@ -140,10 +140,12 @@ def _heal_python_source(source: str, max_fixes: int = 12) -> tuple[ast.Module | 
     return None, healed
 
 
-def _filter_python_signals(code: str) -> list[str]:
+def _filter_python_signals(code: str, *, active_signal_mask: int | None = None) -> list[str]:
     """Extract high-SNR Python signals with safe-idiom filtering."""
     signals: list[str] = []
-    for name, _weight, pat in PYTHON_SIGNAL_RULES:
+    for idx, (name, _weight, pat) in enumerate(PYTHON_SIGNAL_RULES):
+        if active_signal_mask is not None and not (active_signal_mask & (1 << idx)):
+            continue
         if not pat.search(code):
             continue
         if name == "deserialization_reflect":
@@ -197,6 +199,7 @@ def parse_python_file(
     source_root: Path,
     *,
     rel_path: str | None = None,
+    active_signal_mask: int | None = None,
 ) -> list[SurfaceNode]:
     """Parse a Python source file into SurfaceNodes using stdlib `ast` + pre-healer."""
     try:
@@ -226,7 +229,7 @@ def parse_python_file(
         end_ln = getattr(fn_node, "end_lineno", None) or start_ln
         snippet_lines = lines[max(0, start_ln - 1) : min(len(lines), end_ln)]
         code = "\n".join(snippet_lines)
-        signals = _filter_python_signals(code)
+        signals = _filter_python_signals(code, active_signal_mask=active_signal_mask)
         if not signals:
             return
 
@@ -293,7 +296,7 @@ def parse_python_file(
     if top_level_lines:
         tl_set = sorted(set(top_level_lines))
         tl_code = "\n".join(lines[i - 1] for i in tl_set if 1 <= i <= len(lines))
-        tl_signals = _filter_python_signals(tl_code)
+        tl_signals = _filter_python_signals(tl_code, active_signal_mask=active_signal_mask)
         if tl_signals:
             s_ln, e_ln = tl_set[0], tl_set[-1]
             formatted = "\n".join(f"{i:5d}: {lines[i - 1]}" for i in tl_set if 1 <= i <= len(lines))

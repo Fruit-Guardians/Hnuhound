@@ -31,7 +31,7 @@ from .security_audit_v216 import (
     triage_sarif_findings,
     verify_patch_counterfactual,
 )
-from .rust_bridge import rust_ast_extract_files, rust_prefilter_c_style
+from .rust_bridge import rust_ast_extract_files, rust_prefilter_c_style, rust_prefilter_python_files
 
 
 def _merge_manifest_with_host(plugin_mf: ManifestInfo, host_mf: ManifestInfo) -> ManifestInfo:
@@ -426,14 +426,23 @@ def run_preprocess(
             )
             all_nodes.extend(parsed)
 
+        py_local_list = [fp.relative_to(idx.source_root).as_posix() for fp in idx.python_files]
         py_global_list = [_rel_global(fp) for fp in idx.python_files]
-        for fpath, r_global in zip(idx.python_files, py_global_list):
+        py_prefilter = rust_prefilter_python_files(idx.source_root, py_local_list) if py_local_list else None
+        for fpath, r_local, r_global in zip(idx.python_files, py_local_list, py_global_list):
             rel_files.append(r_global)
             indexed_file_entries.append((fpath, r_global))
+            if py_prefilter is not None:
+                sig_mask = py_prefilter.get(r_local)
+                if not sig_mask:
+                    continue
+            else:
+                sig_mask = None
             parsed = parse_python_file(
                 fpath,
                 idx.source_root,
                 rel_path=r_global,
+                active_signal_mask=sig_mask,
             )
             all_nodes.extend(parsed)
 

@@ -24,6 +24,7 @@ from .ast_backend import get_available_ast_languages
 from .rust_bridge import (
     get_rust_backend_info,
     rust_batch_causality,
+    rust_batch_k3_prescreen,
     rust_batch_metrics,
     rust_compress_slices,
 )
@@ -584,6 +585,9 @@ def rank_and_enrich_nodes(
             for n in nodes
         ]
     )
+    rust_k3_masks = rust_batch_k3_prescreen(
+        [{"node_id": n.node_id, "code": n.snippet} for n in nodes]
+    )
 
     for n in nodes:
         raw_code = n.snippet
@@ -650,6 +654,7 @@ def rank_and_enrich_nodes(
             method_name=n.method_name,
             is_exposed_entry=exposed,
             context=n.context,
+            prescreen_mask=(rust_k3_masks.get(n.node_id) if rust_k3_masks is not None else None),
         )
         n.logic_verdict = logic.to_dict()
 

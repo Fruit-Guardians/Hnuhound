@@ -10,7 +10,7 @@ use std::os::raw::c_char;
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{from_c_str, to_c_string_ptr};
@@ -790,6 +790,218 @@ pub extern "C" fn hnuhound_batch_causality_json(req_ptr: *const c_char) -> *mut 
 
     let resp = BatchCausalityResp {
         reports: pairs.into_iter().collect(),
+    };
+    to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))
+}
+
+
+// ============================================================================
+// 4. RAYON REGEXSET PYTHON FILE PREFILTER (SKIP CLEAN FILES + SIGNAL BITMASK)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct PyPrefilterReq {
+    source_root: String,
+    rel_files: Vec<String>,
+    #[serde(default = "default_py_max_bytes")]
+    max_file_bytes: usize,
+}
+
+fn default_py_max_bytes() -> usize {
+    512_000
+}
+
+#[derive(Serialize)]
+struct PyPrefilterResp {
+    kept_masks: HashMap<String, u32>,
+}
+
+fn py_signal_regex_set() -> &'static RegexSet {
+    static SET: OnceLock<RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        // Order MUST match PYTHON_SIGNAL_RULES in hnuhound/python_parser.py (bits 0..8)
+        RegexSet::new([
+            // 0: deserialization_reflect
+            r"\b(?:pickle|cPickle|dill|cloudpickle|shelve|marshal)\.(?:loads?|Unpickler)\s*\(|\btorch\.load\s*\(|\byaml\.(?:unsafe_load|full_load|load)\s*\(",
+            // 1: command_exec
+            r"\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\s*\(|\bsubprocess\.(?:Popen|run|call|check_call|check_output|getoutput|getstatusoutput)\s*\(",
+            // 2: code_eval (conservative superset of (?<!\.)\b(?:eval|exec|compile)\s*\()
+            r"\b(?:eval|exec|compile)\s*\(",
+            // 3: template_ssti
+            r"\b(?:render_template_string|jinja2\.Template|Template|Environment\s*\([^)]*\)\.from_string)\s*\(",
+            // 4: sql_query
+            r"\.execute\s*\(|\.(?:raw|extra)\s*\(|\b(?:RawSQL|sqlalchemy\.text|text)\s*\(",
+            // 5: dynamic_attr_pollution
+            r"\bsetattr\s*\(|\.__dict__\s*\[|\bgetattr\s*\(",
+            // 6: path_file_zip
+            r"\b(?:open|os\.remove|os\.unlink|shutil\.(?:copy|move|rmtree|unpack_archive)|zipfile\.ZipFile|tarfile\.open|send_file|FileResponse)\s*\(",
+            // 7: ssrf_xxe_network
+            r"\b(?:requests\.(?:get|post|put|delete|head|request)|urllib\.request\.urlopen|httpx\.(?:get|post|request|AsyncClient)|aiohttp\.ClientSession|xml\.etree\.ElementTree\.(?:parse|fromstring)|lxml\.etree\.(?:parse|fromstring))\b",
+            // 8: access_control_gate
+            r"\b(?:Depends|login_required|permission_required|user_passes_test|require_auth|verify_token|check_permission|is_authenticated|is_admin)\b",
+        ])
+        .expect("valid py_signal_regex_set")
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn hnuhound_prefilter_python_files_json(req_ptr: *const c_char) -> *mut c_char {
+    let req_str = match unsafe { from_c_str(req_ptr) } {
+        Ok(s) => s,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"{e}\"}}")),
+    };
+    let req: PyPrefilterReq = match serde_json::from_str(req_str) {
+        Ok(r) => r,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"json_parse:{e}\"}}")),
+    };
+
+    let root = std::path::Path::new(&req.source_root);
+    let max_bytes = req.max_file_bytes;
+    let rset = py_signal_regex_set();
+
+    let kept: Vec<(String, u32)> = req
+        .rel_files
+        .into_par_iter()
+        .filter_map(|rel| {
+            let full = root.join(&rel);
+            let meta = std::fs::metadata(&full).ok()?;
+            if meta.len() as usize > max_bytes {
+                // Keep large files with full mask so Python handles them normally
+                return Some((rel, (1u32 << 9) - 1));
+            }
+            let bytes = std::fs::read(&full).ok()?;
+            let text = String::from_utf8_lossy(&bytes);
+            if text.trim().is_empty() {
+                return None;
+            }
+            let mut mask: u32 = 0;
+            for idx in rset.matches(&text).into_iter() {
+                mask |= 1u32 << idx;
+            }
+            if mask != 0 {
+                Some((rel, mask))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let resp = PyPrefilterResp {
+        kept_masks: kept.into_iter().collect(),
+    };
+    to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))
+}
+
+// ============================================================================
+// 5. RAYON REGEXSET BATCH K3 LOGIC PRE-SCREENER (SINGLE-PASS DFA BITMASK)
+// ============================================================================
+
+#[derive(Deserialize)]
+struct K3PrescreenNodeIn {
+    node_id: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct BatchK3PrescreenReq {
+    nodes: Vec<K3PrescreenNodeIn>,
+}
+
+#[derive(Serialize)]
+struct BatchK3PrescreenResp {
+    masks: HashMap<String, u64>,
+}
+
+fn k3_prescreen_regex_set() -> &'static RegexSet {
+    static SET: OnceLock<RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        // Conservative necessary-condition triggers (bits 0..26) for evaluate_hoare_k3_logic
+        RegexSet::new([
+            // 0: webview_universal_file_access
+            r"\bsetAllowUniversalAccessFromFileURLs\s*\(\s*true\s*\)",
+            // 1: tls_verification_disabled
+            r"\b(?:ALLOW_ALL_HOSTNAME_VERIFIER|handler\.proceed\s*\(\s*\)|rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\x22]?0|CURLOPT_SSL_VERIFYPEER\s*,\s*(?:false|0)\b)",
+            // 2: world_accessible_storage
+            r"\bMODE_WORLD_(?:READABLE|WRITEABLE)\b",
+            // 3: direct_superglobal_eval_or_include
+            r"\b(?:eval|system|exec|shell_exec|passthru|include|require)\s*\([^;\n]*\$_(?:GET|POST|REQUEST|COOKIE)",
+            // 4: sql_string_concat trigger
+            r"\b(?:rawQuery|execSQL|executeQuery|createNativeQuery|mysqli?_query|->query)\s*\(",
+            // 5: java_jndi_or_spel_injection trigger
+            r"\b(?:InitialContext|ctx)\s*(?:\(\s*\))?\s*\.\s*lookup\s*\(|\bparseExpression\s*\(",
+            // 6: nio_resolve_missing_is_absolute_guard trigger
+            r"\.\s*resolve\s*\(",
+            // 7: glob_deny_matchbase_bypass trigger
+            r"\bmatchBase\s*:\s*true\b",
+            // 8: mvc_idor_param_source_mismatch trigger
+            r"\$this->get[A-Z]",
+            // 9: template_code_unescaped_export trigger
+            r"fromResources?\s*\(",
+            // 10: incomplete_dotdot_prefix_only_guard trigger
+            r#"startsWith\s*\(\s*"\.\.[\\/]"#,
+            // 11: hardcoded_android_data_dir_bypass trigger
+            r#"(?:startsWith|contains)\s*\(\s*"/data/data/?"\s*\)"#,
+            // 12: unvalidated_file_scheme_uri_upload trigger
+            r#"(?:SCHEME_FILE\s*\.\s*equals|"file"\s*\.\s*equals)"#,
+            // 13: android_intent_redirection trigger
+            r"\b(?:getParcelableExtra|Intent\.parseUri)\s*\(",
+            // 14: deeplink_weak_host_suffix_or_contains_bypass trigger
+            r"\b(?:host|authority|domain|domainSpec|getHost\s*\(\s*\))\b[^;\n]{0,60}?\.(?:endsWith|contains)\s*\(",
+            // 15: webview_cors_wildcard_response trigger
+            r#"["']Access-Control-Allow-Origin["']\s*,\s*["']\*["']"#,
+            // 16: jsbridge_evaluate_js_injection trigger
+            r#"callbackScript\s*=|\bevaluateJavascript\s*\(|\bloadUrl\s*\(\s*"javascript:"#,
+            // 17: has_strong_wv_host_guard trigger
+            r#"\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|validateHost)\s*\(|\b(?:host|authority)\s*(?:==|!=)\s*"|\.equals(?:IgnoreCase)?\s*\([^;\n]{0,60}\b(?:getHost|getAuthority|host|authority)\b"#,
+            // 18: fail_open_auth_return_true trigger
+            r"\breturn\s+(?:true|1|ERR_OK|OK)\b",
+            // 19: relaxed_version_escape_auth_gate trigger
+            r"\|\|",
+            // 20: unchecked_alloc_before_copy trigger
+            r"\b(?:malloc|calloc|realloc|new\s*\(\s*(?:std::)?nothrow\s*\))\b",
+            // 21: unchecked_find_iterator_deref trigger
+            r"\.\s*find\s*\(",
+            // 22: zip_slip_unvalidated_entry trigger
+            r"\b(?:ZipInputStream|ZipEntry|TarArchiveInputStream|TarArchiveEntry|ArchiveInputStream|ArchiveEntry|JarEntry|getNext(?:Zip|Tar)?Entry\s*\()",
+            // 23: java_arbitrary_file_write trigger
+            r"\b(?:FileOutputStream|FileWriter|RandomAccessFile|Files\.write|FileUtils\.write|openFileOutput)\b",
+            // 24: android_intent_grant_uri_redirect trigger
+            r"\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b",
+            // 25: java_xxe_insecure_factory trigger
+            r"\b(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\s*\.\s*newInstance\s*\(",
+            // 26: cold_path_loop_overflow trigger
+            r"\b(?:for|while)\s*\(",
+        ])
+        .expect("valid k3_prescreen_regex_set")
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn hnuhound_batch_k3_prescreen_json(req_ptr: *const c_char) -> *mut c_char {
+    let req_str = match unsafe { from_c_str(req_ptr) } {
+        Ok(s) => s,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"{e}\"}}")),
+    };
+    let req: BatchK3PrescreenReq = match serde_json::from_str(req_str) {
+        Ok(r) => r,
+        Err(e) => return to_c_string_ptr(format!("{{\"error\":\"json_parse:{e}\"}}")),
+    };
+
+    let rset = k3_prescreen_regex_set();
+    let pairs: Vec<(String, u64)> = req
+        .nodes
+        .into_par_iter()
+        .map(|n| {
+            let mut mask: u64 = 0;
+            for idx in rset.matches(&n.code).into_iter() {
+                mask |= 1u64 << idx;
+            }
+            (n.node_id, mask)
+        })
+        .collect();
+
+    let resp = BatchK3PrescreenResp {
+        masks: pairs.into_iter().collect(),
     };
     to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))
 }
