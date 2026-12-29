@@ -521,5 +521,176 @@ class ActorHelper:
             self.assertIn("python_dynamic_attr_pollution", by_name["apply_untrusted_dict"].logic_verdict["explicit_violations"])
 
 
+    def test_python_cwe88_argument_injection_delimiter_protocol_and_kwargs_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "py_cwe88"
+            root.mkdir(parents=True)
+
+            (root / "git_guard.py").write_text(
+                """
+import re
+
+RE_PROTO = re.compile(r"(.+)::.+")
+
+def verify_protocol(u: str) -> None:
+    if RE_PROTO.match(u):
+        raise ValueError("unsafe protocol")
+
+def verify_opts(opts: list[str]) -> None:
+    for o in opts:
+        if o.startswith("--upload-pack") or o.lstrip("-") == "c":
+            raise ValueError("unsafe option")
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            (root / "ops.py").write_text(
+                """
+import shlex
+import subprocess
+from git_guard import verify_opts, verify_protocol
+
+def tar_extract_vuln(archive_name: str):
+    return subprocess.run(["tar", "-xf", archive_name], check=True)
+
+def tar_extract_safe(archive_name: str):
+    if archive_name.startswith("-"):
+        raise ValueError("leading dash")
+    return subprocess.run(["tar", "-xf", "--", archive_name], check=True)
+
+class RepoOps:
+    def clone_unpatched(self, git, url: str, dest: str, multi_options=None, **kwargs):
+        return git.clone(multi_options, url, dest, **kwargs)
+
+    def clone_partial_kwargs_bypass(self, git, url: str, dest: str, multi_options=None, **kwargs):
+        multi = shlex.split(" ".join(multi_options)) if multi_options else None
+        verify_protocol(str(url))
+        if multi_options:
+            verify_opts(multi_options)
+        return git.clone(multi, "--", str(url), dest, **kwargs)
+
+    def clone_fully_guarded(self, git, url: str, dest: str, multi_options=None, **kwargs):
+        multi = shlex.split(" ".join(multi_options)) if multi_options else None
+        verify_protocol(str(url))
+        verify_opts(list(kwargs.keys()))
+        if multi_options:
+            verify_opts(multi_options)
+        return git.clone(multi, "--", str(url), dest, **kwargs)
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            self.assertEqual(by_name["tar_extract_vuln"].logic_verdict["status"], "VIOLATED")
+            self.assertIn("cwe88_argument_option_injection", by_name["tar_extract_vuln"].logic_verdict["explicit_violations"])
+            self.assertEqual(by_name["tar_extract_safe"].logic_verdict["status"], "SATISFIED")
+
+            # Unpatched & partial-kwargs-bypass (CVE-2023-40267 style) -> VIOLATED
+            self.assertEqual(by_name["clone_unpatched"].logic_verdict["status"], "VIOLATED")
+            self.assertEqual(by_name["clone_partial_kwargs_bypass"].logic_verdict["status"], "VIOLATED")
+            self.assertIn(
+                "cwe88_argument_option_injection",
+                by_name["clone_partial_kwargs_bypass"].logic_verdict["explicit_violations"],
+            )
+
+            # Fully guarded (`"--"` + protocol validator + multi_options AND kwargs.keys() option validator) -> SATISFIED
+            self.assertEqual(by_name["clone_fully_guarded"].logic_verdict["status"], "SATISFIED")
+            self.assertEqual(by_name["clone_fully_guarded"].logic_verdict["explicit_violations"], [])
+
+    def test_js_cwe88_git_task_partial_guard_vs_spawn_args_plugin_counterfactual(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vuln_dir = Path(td) / "sg_314"
+            safe_dir = Path(td) / "sg_316"
+            vuln_dir.mkdir(parents=True)
+            safe_dir.mkdir(parents=True)
+
+            clone_ts = """
+function disallowedCommand(command: string) {
+  return /^--upload-pack(=|$)/.test(command);
+}
+export function cloneTask(repo: string, directory: string, customArgs: string[]) {
+  const commands = ['clone', ...customArgs];
+  if (repo) commands.push(repo);
+  if (directory) commands.push(directory);
+  if (commands.find(disallowedCommand)) {
+    throw new Error('blocked');
+  }
+  return { commands };
+}
+""".strip() + "\n"
+
+            runner_ts = """
+import { spawn } from 'child_process';
+export class Executor {
+  run(task: any, plugins: any) {
+    const args = plugins.exec('spawn.args', [...task.commands]);
+    return spawn('git', args);
+  }
+}
+""".strip() + "\n"
+
+            (vuln_dir / "clone.ts").write_text(clone_ts, encoding="utf-8")
+            (vuln_dir / "runner.ts").write_text(runner_ts, encoding="utf-8")
+
+            (safe_dir / "clone.ts").write_text(clone_ts, encoding="utf-8")
+            (safe_dir / "runner.ts").write_text(runner_ts, encoding="utf-8")
+            (safe_dir / "block-plugin.ts").write_text(
+                """
+function preventProto(arg: string, next: string) {
+  if (arg.trim().toLowerCase() === '-c' && /^\s*protocol(\.[a-z]+)?\.allow/.test(next)) {
+    throw new Error('unsafe protocol.allow');
+  }
+}
+function preventPack(arg: string) {
+  if (/^\s*--(upload|receive)-pack/.test(arg)) {
+    throw new Error('unsafe pack');
+  }
+}
+export function blockUnsafePlugin() {
+  return {
+    type: 'spawn.args',
+    action(args: string[]) {
+      args.forEach((cur, i) => {
+        preventProto(cur, args[i + 1] || '');
+        preventPack(cur);
+      });
+      return args;
+    }
+  };
+}
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+            (safe_dir / "factory.ts").write_text(
+                """
+import { blockUnsafePlugin } from './block-plugin';
+export function makeClient(plugins: any) {
+  plugins.add(blockUnsafePlugin());
+}
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res_v = run_preprocess(vuln_dir, use_git_churn=False)
+            v_by_name = {n.method_name: n for n in res_v["nodes"]}
+            self.assertEqual(v_by_name["cloneTask"].logic_verdict["status"], "VIOLATED")
+            self.assertIn("cwe88_argument_option_injection", v_by_name["cloneTask"].logic_verdict["explicit_violations"])
+
+            res_s = run_preprocess(safe_dir, use_git_churn=False)
+            s_by_name = {n.method_name: n for n in res_s["nodes"]}
+            self.assertEqual(s_by_name["cloneTask"].logic_verdict["status"], "SATISFIED")
+            self.assertEqual(s_by_name["cloneTask"].logic_verdict["explicit_violations"], [])
+            self.assertGreater(
+                v_by_name["cloneTask"].priority_score,
+                s_by_name["cloneTask"].priority_score + 45.0,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

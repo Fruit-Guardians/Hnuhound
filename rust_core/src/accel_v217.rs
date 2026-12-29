@@ -848,6 +848,8 @@ fn py_signal_regex_set() -> &'static RegexSet {
             r"\b(?:requests\.(?:get|post|put|delete|head|request)|urllib\.request\.urlopen|httpx\.(?:get|post|request|AsyncClient)|aiohttp\.ClientSession|xml\.etree\.ElementTree\.(?:parse|fromstring)|lxml\.etree\.(?:parse|fromstring))\b",
             // 8: access_control_gate
             r"\b(?:Depends|login_required|permission_required|user_passes_test|require_auth|verify_token|check_permission|is_authenticated|is_admin)\b",
+            // 9: argument_injection (CWE-88 non-shell CLI option/argument injection)
+            r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe))\s*\(\s*\[\s*['\x22](?:[^'\x22]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\x22]|\bgit\.(?:clone|fetch|pull|push|ls_remote|archive|remote)\s*\(",
         ])
         .expect("valid py_signal_regex_set")
     })
@@ -876,7 +878,7 @@ pub extern "C" fn hnuhound_prefilter_python_files_json(req_ptr: *const c_char) -
             let meta = std::fs::metadata(&full).ok()?;
             if meta.len() as usize > max_bytes {
                 // Keep large files with full mask so Python handles them normally
-                return Some((rel, (1u32 << 9) - 1));
+                return Some((rel, (1u32 << 10) - 1));
             }
             let bytes = std::fs::read(&full).ok()?;
             let text = String::from_utf8_lossy(&bytes);

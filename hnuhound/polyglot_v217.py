@@ -155,6 +155,85 @@ def detect_js_prototype_pollution(
     return {"detected": False, "guarded": False, "labels": [], "reason": ""}
 
 
+_CWE88_SENSITIVE_BINS_SET: frozenset[str] = frozenset(
+    {"git", "tar", "rsync", "scp", "ssh", "curl", "wget", "zip", "7z", "find"}
+)
+_JS_DIRECT_SPAWN_BIN_RE = re.compile(
+    r"\b(?:(?:cp|child_process|execa)\.)?(?:spawn|spawnSync|execFile|execFileSync|execa)\s*\(\s*"
+    r"['\"](?:[^'\"]*[/\\])?(git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]\s*,\s*\[([^\]]{1,320})\]"
+)
+_JS_GIT_TASK_SPREAD_RE = re.compile(
+    r"\[\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*,\s*\.\.\.([A-Za-z_$][\w$]*)|"
+    r"\[\s*['\"]remote['\"]\s*,\s*['\"](?:add|set-url)['\"]\s*,\s*\.\.\.([A-Za-z_$][\w$]*)|"
+    r"\[\s*\.\.\.([A-Za-z_$][\w$]*)\s*\][\s\S]{0,180}?\.unshift\s*\(\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*\)"
+)
+
+
+def _js_has_complete_git_opt_guard(code: str) -> bool:
+    has_pack_guard = bool(re.search(r"--(?:\(upload\|receive\)|upload)-pack", code))
+    has_cfg_guard = bool(
+        re.search(r"['\"]-c['\"]|--config|protocol[^;\n]{0,30}allow", code)
+    )
+    has_no_dash_guard = bool(
+        re.search(r"!\s*[A-Za-z_$][\w$]*\.startsWith\s*\(\s*['\"]-['\"]\s*\)|/\^\[\^-\]", code)
+    )
+    return has_no_dash_guard or (has_pack_guard and has_cfg_guard)
+
+
+def detect_js_cwe88_argument_injection(
+    code: str,
+    *,
+    verified_guards: set[str] | None = None,
+) -> bool:
+    """Detect non-shell JS/TS CWE-88 argument/option injection (`spawn`/`execFile` & git task builders)."""
+    vg = verified_guards or set()
+    if "opt_safe" in vg:
+        return False
+    if "opt_violated" in vg:
+        return True
+
+    # 1. Git remote-transport task-command array builders (`['clone', ...customArgs]`, etc.)
+    if _JS_GIT_TASK_SPREAD_RE.search(code):
+        if not _js_has_complete_git_opt_guard(code):
+            return True
+
+    # 2. Direct `spawn('git'|'tar'|..., [args...])` without `'--'` before dynamic arguments
+    for m in _JS_DIRECT_SPAWN_BIN_RE.finditer(code):
+        bin_name, raw_arr = m.group(1), m.group(2)
+        parts = [p.strip() for p in raw_arr.split(",") if p.strip()]
+        seen_delim = False
+        has_unseparated_dyn = False
+        has_spread_before_delim = False
+        subcmd = ""
+        for idx, part in enumerate(parts):
+            if part in {"'--'", '"--"'}:
+                seen_delim = True
+                continue
+            is_str_lit = bool(re.fullmatch(r"""['"][^'"`${}]*['"]""", part))
+            if idx == 0 and is_str_lit:
+                subcmd = part.strip("'\"")
+            if not is_str_lit and not seen_delim:
+                has_unseparated_dyn = True
+                if part.startswith("..."):
+                    has_spread_before_delim = True
+        if bin_name == "git" and subcmd and subcmd not in {"clone", "fetch", "pull", "push", "ls-remote", "archive", "remote"}:
+            continue
+        has_no_dash = bool(
+            re.search(r"!\s*[A-Za-z_$][\w$]*\.startsWith\s*\(\s*['\"]-['\"]\s*\)|/\^\[\^-\]", code)
+        )
+        if has_spread_before_delim and not _js_has_complete_git_opt_guard(code):
+            return True
+        if has_unseparated_dyn and not has_no_dash:
+            return True
+        if bin_name == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"}:
+            has_proto_guard = bool(
+                re.search(r"startsWith\s*\(\s*['\"]https?://|/\^https?:\/\/|protocol[^;\n]{0,30}allow|::", code)
+            )
+            if not has_proto_guard:
+                return True
+    return False
+
+
 def detect_electron_weak_postmessage(code: str) -> bool:
     """Detect Electron / DOM `message` listener/handler using weak `e.origin.indexOf/includes` instead of strict equality."""
     has_msg_ctx = bool(
@@ -415,6 +494,108 @@ def _sql_expr_has_non_const_interpolation(
     return False
 
 
+def _detect_python_cwe88_ast(
+    tree: ast.Module | None,
+    code: str,
+    const_vars: set[str],
+    const_self_fields: set[str],
+) -> bool:
+    """Intra-procedural AST fallback for Python CWE-88 non-shell argument/option injection."""
+    if tree is None:
+        return False
+    has_no_dash = bool(re.search(r"startswith\s*\(\s*['\"]-['\"]\s*\)", code))
+    has_local_proto_guard = bool(
+        re.search(r"check_unsafe_protocols|startswith\s*\(\s*\(?\s*['\"]https?://|::", code)
+    )
+    has_local_opt_guard = bool(re.search(r"check_unsafe_options|--upload-pack", code))
+
+    fn_has_kwarg = any(
+        isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.args.kwarg is not None
+        for n in ast.walk(tree)
+    )
+
+    for sub in ast.walk(tree):
+        if not isinstance(sub, ast.Call):
+            continue
+        fn_dn = _py_ast_dotted(sub.func)
+        bare = fn_dn.rsplit(".", 1)[-1]
+        kw_map = {kw.arg: kw.value for kw in sub.keywords if kw.arg}
+
+        # Case A: `subprocess.run(["git"|"tar"|..., ...])` (non-shell)
+        if (
+            fn_dn.startswith("subprocess.") and bare in {"Popen", "run", "call", "check_call", "check_output"}
+        ) or (
+            fn_dn.startswith("os.") and bare in {"execv", "execve", "execvp", "execvpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"}
+        ):
+            sh = kw_map.get("shell")
+            if isinstance(sh, ast.Constant) and sh.value is True:
+                continue
+            a0 = sub.args[0] if sub.args else kw_map.get("args")
+            if not isinstance(a0, (ast.List, ast.Tuple)) or not a0.elts:
+                continue
+            e0 = a0.elts[0]
+            if not (isinstance(e0, ast.Constant) and isinstance(e0.value, str)):
+                continue
+            bin_base = e0.value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+            if bin_base not in _CWE88_SENSITIVE_BINS_SET:
+                continue
+            elts = a0.elts[1:]
+            subcmd = elts[0].value if (elts and isinstance(elts[0], ast.Constant) and isinstance(elts[0].value, str)) else ""
+            if bin_base == "git" and subcmd and subcmd not in {"clone", "fetch", "pull", "push", "ls-remote", "archive", "remote"}:
+                continue
+            seen_delim = False
+            for idx_e, elt in enumerate(elts):
+                if isinstance(elt, ast.Constant) and elt.value == "--":
+                    seen_delim = True
+                    continue
+                if idx_e == 0 and subcmd:
+                    continue
+                is_c = not isinstance(elt, ast.Starred) and _py_ast_is_const_in_env(elt, const_vars, const_self_fields)
+                if not is_c and not seen_delim:
+                    if isinstance(elt, ast.Starred):
+                        if not has_local_opt_guard:
+                            return True
+                    elif not has_no_dash and not has_local_opt_guard:
+                        return True
+            if bin_base == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"} and not has_local_proto_guard:
+                return True
+
+        # Case B: `<git_obj>.<subcmd>(*args, **kwargs)` CLI proxy
+        if isinstance(sub.func, ast.Attribute) and bare in {"clone", "fetch", "pull", "push", "ls_remote", "archive", "remote"}:
+            recv_dn = _py_ast_dotted(sub.func.value)
+            if not (recv_dn == "git" or recv_dn.endswith(".git")):
+                continue
+            if bare == "remote":
+                if not sub.args:
+                    continue
+                a0 = sub.args[0]
+                is_url_sub = (
+                    (isinstance(a0, ast.Constant) and a0.value in {"add", "set-url"})
+                    or (isinstance(a0, ast.Name) and re.search(rf"\b{re.escape(a0.id)}\s*=\s*['\"](?:add|set-url)['\"]", code))
+                )
+                if not is_url_sub:
+                    continue
+            seen_delim = False
+            for arg_n in sub.args:
+                if isinstance(arg_n, ast.Constant) and arg_n.value == "--":
+                    seen_delim = True
+                    continue
+                is_c = not isinstance(arg_n, ast.Starred) and _py_ast_is_const_in_env(arg_n, const_vars, const_self_fields)
+                if isinstance(arg_n, ast.Name) and arg_n.id in {"self", "cls"}:
+                    continue
+                if not is_c and not seen_delim and not has_local_opt_guard:
+                    return True
+            if not seen_delim:
+                return True
+            if bare in {"clone", "fetch", "pull", "push", "ls_remote", "remote"} and not has_local_proto_guard:
+                return True
+            if bare in {"clone", "fetch", "pull", "push"} and fn_has_kwarg:
+                forwards_kwargs = any(kw.arg is None for kw in sub.keywords)
+                if forwards_kwargs and not re.search(r"check_unsafe_options\s*\([^)]*kwargs", code):
+                    return True
+    return False
+
+
 def detect_python_k3_violations(
     code: str,
     signals: list[str],
@@ -579,6 +760,11 @@ def detect_python_k3_violations(
                 viols.append("python_code_eval")
         elif has_real_python_eval_call(code, include_compile=False, require_non_literal=True):
             viols.append("python_code_eval")
+
+    # 7. CWE-88 Non-Shell Process Argument / Option Injection
+    if "argument_injection" in signals and "opt_safe" not in vg:
+        if "opt_violated" in vg or _detect_python_cwe88_ast(tree, code, const_vars, const_self_fields):
+            viols.append("cwe88_argument_option_injection")
 
     return viols
 

@@ -126,12 +126,21 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"require_auth|verify_token|check_permission|is_authenticated|is_admin)\b"
         ),
     ),
+    (
+        "argument_injection",
+        24.0,
+        re.compile(
+            r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe))\s*\(\s*\[\s*['\"](?:[^'\"]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]|"
+            r"\bgit\.(?:clone|fetch|pull|push|ls_remote|archive|remote)\s*\("
+        ),
+    ),
 )
 
 PYTHON_GUARD_CHECK_RE = re.compile(
     r"\b(?:isinstance\s*\([^)]*(?:int|float|bool|UUID)|"
     r"SafeLoader|CSafeLoader|weights_only\s*=\s*True|"
     r"ImmutableSandboxedEnvironment|SandboxedEnvironment|"
+    r"check_unsafe_options|check_unsafe_protocols|"
     r"shlex\.quote|markupsafe\.escape|html\.escape|"
     r"os\.path\.realpath|os\.path\.commonpath|Path\([^)]*\)\.resolve|"
     r"BaseModel|Field\s*\(|verify_token|login_required|permission_required|check_permission)\b"
@@ -220,6 +229,24 @@ def _filter_python_signals(code: str, *, active_signal_mask: int | None = None) 
                 code,
                 re.IGNORECASE,
             ):
+                continue
+        elif name == "argument_injection":
+            # Exclude read-only / non-URL `git.remote("get-url"|"show"|"prune"|"rm"|"rename"|"update", ...)`
+            has_non_remote_sink = bool(
+                re.search(
+                    r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:execv|execve|execvp|execvpe|spawnv|spawnve|spawnvp|spawnvpe))\s*\(\s*\[\s*['\"](?:[^'\"]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]|"
+                    r"\bgit\.(?:clone|fetch|pull|push|ls_remote|archive)\s*\(",
+                    code,
+                )
+            )
+            has_url_remote = bool(
+                re.search(r"\bgit\.remote\s*\(", code)
+                and (
+                    re.search(r"\bgit\.remote\s*\(\s*['\"](?:add|set-url)['\"]", code)
+                    or re.search(r"\bscmd\s*=\s*['\"](?:add|set-url)['\"]", code)
+                )
+            )
+            if not (has_non_remote_sink or has_url_remote):
                 continue
         signals.append(name)
     return signals

@@ -161,6 +161,21 @@ class _RaiseStmt:
 _Stmt = _AssignStmt | _GuardStmt | _CallStmt | _SinkStmt | _ReturnStmt | _RaiseStmt
 
 
+_CWE88_SENSITIVE_BINS: frozenset[str] = frozenset(
+    {"git", "tar", "rsync", "scp", "ssh", "curl", "wget", "zip", "7z", "find"}
+)
+
+
+@dataclass(slots=True)
+class _Cwe88Sink:
+    line: int
+    binary: str
+    subcmd: str
+    unseparated_pos_vars: list[set[str]] = field(default_factory=list)
+    protocol_arg_vars: list[set[str]] = field(default_factory=list)
+    option_bag_vars: list[set[str]] = field(default_factory=list)
+
+
 @dataclass(slots=True)
 class _IrFunc:
     func_id: str
@@ -183,6 +198,11 @@ class _IrFunc:
     imports_map: dict[str, tuple[str, str]] = field(default_factory=dict)  # local_alias -> (target_module_key, exported_symbol_or_*)
     local_var_types: dict[str, str] = field(default_factory=dict)
     stmts: list[_Stmt] = field(default_factory=list)
+    vararg_name: str = ""
+    kwarg_name: str = ""
+    elem_to_collection: dict[str, str] = field(default_factory=dict)
+    cwe88_sinks: list[_Cwe88Sink] = field(default_factory=list)
+    has_js_git_task_spread: bool = False
 
 
 @dataclass(slots=True)
@@ -603,6 +623,189 @@ def _py_classify_sink_call(
     return None
 
 
+def _py_extract_cwe88_sink(
+    call_node: ast.Call,
+    *,
+    local_str_consts: dict[str, str],
+    local_const_names: set[str],
+    fn_kwarg_name: str,
+) -> _Cwe88Sink | None:
+    """Extract structured CWE-88 obligations for non-shell CLI invocations and `.git.<subcmd>` wrappers."""
+    fn = _py_dotted_name(call_node.func)
+    if not fn:
+        return None
+    bare = fn.rsplit(".", 1)[-1]
+    ln = getattr(call_node, "lineno", 1)
+    kw_map = {kw.arg: kw.value for kw in call_node.keywords if kw.arg}
+
+    def _is_const_expr(n: ast.AST | None) -> bool:
+        if _py_is_const_node(n):
+            return True
+        return isinstance(n, ast.Name) and (n.id in local_const_names or n.id in local_str_consts)
+
+    # Form A: Non-shell `subprocess.run(["git"|"tar"|..., ...])` / `os.execv*` / `os.spawnv*`
+    if (
+        fn.startswith("subprocess.") and bare in {"Popen", "run", "call", "check_call", "check_output"}
+    ) or (
+        fn.startswith("os.") and bare in {"execv", "execve", "execvp", "execvpe", "spawnv", "spawnve", "spawnvp", "spawnvpe"}
+    ):
+        sh = kw_map.get("shell")
+        if isinstance(sh, ast.Constant) and sh.value is True:
+            return None
+        a0 = call_node.args[0] if call_node.args else kw_map.get("args")
+        if not isinstance(a0, (ast.List, ast.Tuple)) or not a0.elts:
+            return None
+        e0 = a0.elts[0]
+        if not (isinstance(e0, ast.Constant) and isinstance(e0.value, str)):
+            return None
+        bin_base = e0.value.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+        if bin_base not in _CWE88_SENSITIVE_BINS:
+            return None
+        elts = a0.elts[1:]
+        subcmd = ""
+        if elts:
+            if isinstance(elts[0], ast.Constant) and isinstance(elts[0].value, str):
+                subcmd = elts[0].value
+            elif isinstance(elts[0], ast.Name) and elts[0].id in local_str_consts:
+                subcmd = local_str_consts[elts[0].id]
+        if bin_base == "git" and subcmd and subcmd not in {"clone", "fetch", "pull", "push", "ls-remote", "archive", "remote"}:
+            return None
+
+        unsep: list[set[str]] = []
+        opt_bags: list[set[str]] = []
+        post_delim_pos: list[set[str]] = []
+        all_dyn_pos: list[set[str]] = []
+        seen_delim = False
+        for idx_e, elt in enumerate(elts):
+            if isinstance(elt, ast.Constant) and elt.value == "--":
+                seen_delim = True
+                continue
+            if idx_e == 0 and subcmd:
+                continue
+            if isinstance(elt, ast.Starred):
+                vs = _py_collect_names(elt.value)
+                if vs:
+                    if not seen_delim:
+                        unsep.append(vs)
+                        opt_bags.append(vs)
+                    else:
+                        post_delim_pos.append(vs)
+                    all_dyn_pos.append(vs)
+            elif not _is_const_expr(elt):
+                vs = _py_collect_names(elt)
+                if vs:
+                    if not seen_delim:
+                        unsep.append(vs)
+                    else:
+                        post_delim_pos.append(vs)
+                    all_dyn_pos.append(vs)
+
+        proto_vars: list[set[str]] = []
+        if bin_base == "git" and subcmd in {"clone", "fetch", "pull", "push", "ls-remote"}:
+            cand_pos = post_delim_pos if seen_delim else all_dyn_pos
+            if cand_pos:
+                proto_vars.append(cand_pos[0])
+
+        if not (unsep or proto_vars or opt_bags):
+            return None
+        return _Cwe88Sink(
+            line=ln,
+            binary=bin_base,
+            subcmd=subcmd,
+            unseparated_pos_vars=unsep,
+            protocol_arg_vars=proto_vars,
+            option_bag_vars=opt_bags,
+        )
+
+    # Form B: `<git_obj>.<subcmd>(*args, **kwargs)` CLI proxy
+    if isinstance(call_node.func, ast.Attribute) and bare in {"clone", "fetch", "pull", "push", "ls_remote", "archive", "remote"}:
+        recv_dn = _py_dotted_name(call_node.func.value)
+        if not (recv_dn == "git" or recv_dn.endswith(".git")):
+            return None
+        remote_sub = ""
+        if bare == "remote":
+            if not call_node.args:
+                return None
+            ra0 = call_node.args[0]
+            if isinstance(ra0, ast.Constant) and isinstance(ra0.value, str):
+                remote_sub = ra0.value
+            elif isinstance(ra0, ast.Name):
+                remote_sub = local_str_consts.get(ra0.id, "")
+            if remote_sub not in {"add", "set-url"}:
+                return None
+
+        unsep_b: list[set[str]] = []
+        opt_bags_b: list[set[str]] = []
+        post_delim_b: list[set[str]] = []
+        all_dyn_b: list[set[str]] = []
+        seen_delim_b = False
+
+        for idx_a, arg_n in enumerate(call_node.args):
+            if idx_a == 0 and bare == "remote":
+                continue
+            if isinstance(arg_n, ast.Constant) and arg_n.value == "--":
+                seen_delim_b = True
+                continue
+            if isinstance(arg_n, ast.Name) and arg_n.id in {"self", "cls"}:
+                continue
+            is_star = isinstance(arg_n, ast.Starred)
+            inner = arg_n.value if is_star else arg_n
+            if not is_star and _is_const_expr(inner):
+                continue
+            vs = _py_collect_names(inner) - {"Git", "str", "list", "osp", "os"}
+            if not vs:
+                continue
+            all_dyn_b.append(vs)
+            if not seen_delim_b:
+                unsep_b.append(vs)
+                if bare in {"clone", "fetch", "pull", "push"} and (is_star or idx_a == 0):
+                    opt_bags_b.append(vs)
+            else:
+                post_delim_b.append(vs)
+
+        # Forwarded `**kwargs` (e.g. `**kwargs` or `**add_progress(kwargs, ...)`) bypasses `"--"` on exec subcommands!
+        if bare in {"clone", "fetch", "pull", "push"} and fn_kwarg_name:
+            for kw in call_node.keywords:
+                if kw.arg is None and kw.value is not None:
+                    kw_vs = _py_collect_names(kw.value)
+                    if fn_kwarg_name in kw_vs:
+                        opt_bags_b.append({fn_kwarg_name})
+
+        proto_b: list[set[str]] = []
+        cand_b = post_delim_b if seen_delim_b else all_dyn_b
+        if bare == "clone":
+            # In `git.clone([multi,] ["--",] url, clone_path)`: first post-delim arg (or non-multi url arg) is the remote URL
+            if post_delim_b:
+                proto_b.append(post_delim_b[0])
+            elif len(all_dyn_b) >= 2:
+                proto_b.append(all_dyn_b[1])
+            elif all_dyn_b:
+                proto_b.append(all_dyn_b[0])
+        elif bare == "remote" and remote_sub in {"add", "set-url"}:
+            # In `git.remote("add"|"set-url", ["--",] remote_name, new_url, [old_url])`: 2nd arg after subcmd/delim is URL
+            if len(cand_b) >= 2:
+                proto_b.append(cand_b[1])
+            elif cand_b:
+                proto_b.append(cand_b[0])
+        elif bare in {"fetch", "pull", "push", "ls_remote"}:
+            if cand_b:
+                proto_b.append(cand_b[0])
+
+        # Note: if `"--"` was omitted completely when dynamic positional args exist, `unsep_b` is non-empty!
+        if not (unsep_b or proto_b or opt_bags_b):
+            return None
+        return _Cwe88Sink(
+            line=ln,
+            binary="git",
+            subcmd=bare,
+            unseparated_pos_vars=unsep_b,
+            protocol_arg_vars=proto_b,
+            option_bag_vars=opt_bags_b,
+        )
+
+    return None
+
+
 def _py_body_Always_Exits(stmts: list[ast.stmt]) -> bool:
     return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
 
@@ -636,6 +839,16 @@ def _py_extract_cond_guards(
                 pred_calls.extend(pc)
             return guarded_vars, domains, pred_calls
 
+    if negated and isinstance(test, ast.Call):
+        fn_n = _py_dotted_name(test.func)
+        bare_n = fn_n.rsplit(".", 1)[-1]
+        if bare_n == "startswith" and isinstance(test.func, ast.Attribute) and test.args:
+            a0 = test.args[0]
+            if isinstance(a0, ast.Constant) and a0.value == "-":
+                guarded_vars |= _expand_origins(_py_collect_names(test.func.value))
+                domains.add("opt_flags")
+                return guarded_vars, domains, pred_calls
+
     if not negated:
         if isinstance(test, ast.Call):
             fn = _py_dotted_name(test.func)
@@ -648,7 +861,11 @@ def _py_extract_cond_guards(
                     return guarded_vars, domains, pred_calls
             if bare in {"startswith", "is_relative_to"} and isinstance(test.func, ast.Attribute):
                 guarded_vars |= _expand_origins(_py_collect_names(test.func.value))
-                domains.add("path")
+                arg0_src = (ast.unparse(test.args[0]) if (test.args and hasattr(ast, "unparse")) else "")
+                if any(sc in arg0_src for sc in ("https://", "http://", "ssh://", "git://")):
+                    domains |= {"host", "opt_proto", "opt_flags"}
+                else:
+                    domains.add("path")
                 return guarded_vars, domains, pred_calls
             if bare in {"fullmatch", "match"}:
                 target_arg = test.args[-1] if test.args else None
@@ -725,6 +942,9 @@ def _lower_python_file(
         raw_args = [a.arg for a in all_pos_args]
         is_method = bool(cls_name and raw_args and raw_args[0] in {"self", "cls"})
         params = raw_args[1:] if is_method else raw_args
+        vararg_name = fn_node.args.vararg.arg if fn_node.args.vararg else ""
+        kwarg_name = fn_node.args.kwarg.arg if fn_node.args.kwarg else ""
+
 
         is_web_entry = False
         entry_guards: set[str] = set()
@@ -768,6 +988,10 @@ def _lower_python_file(
         alias_origins: dict[str, set[str]] = {}
         sandboxed_vars: set[str] = set()
         sandboxed_self_fields: set[str] = set()
+        elem_to_collection: dict[str, str] = {}
+        cwe88_sinks: list[_Cwe88Sink] = []
+        local_str_consts: dict[str, str] = {}
+        local_const_names: set[str] = set()
 
         def _walk_block(block: list[ast.stmt]) -> None:
             for st in block:
@@ -796,6 +1020,17 @@ def _lower_python_file(
                                     if tn.startswith("self."):
                                         sandboxed_self_fields.add(tn)
 
+                        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                            for tn in tgt_names:
+                                local_str_consts[tn] = val.value
+                        if _py_is_const_node(val):
+                            for tn in tgt_names:
+                                local_const_names.add(tn)
+                        else:
+                            for tn in tgt_names:
+                                local_const_names.discard(tn)
+                                local_str_consts.pop(tn, None)
+
                         for sub_c in [n for n in ast.walk(val) if isinstance(n, ast.Call)]:
                             if isinstance(sub_c, ast.Call):
                                 sb = _py_dotted_name(sub_c.func).rsplit(".", 1)[-1]
@@ -803,6 +1038,14 @@ def _lower_python_file(
                                     for tn in tgt_names:
                                         if tn.startswith("self."):
                                             sandboxed_self_fields.add(tn)
+                            c88 = _py_extract_cwe88_sink(
+                                sub_c,
+                                local_str_consts=local_str_consts,
+                                local_const_names=local_const_names,
+                                fn_kwarg_name=kwarg_name,
+                            )
+                            if c88 is not None:
+                                cwe88_sinks.append(c88)
                             sk = _py_classify_sink_call(sub_c, sandboxed_vars=sandboxed_vars)
                             if sk is not None:
                                 ir_stmts.append(sk)
@@ -855,6 +1098,14 @@ def _lower_python_file(
 
                 elif isinstance(st, ast.Expr):
                     if isinstance(st.value, ast.Call):
+                        c88 = _py_extract_cwe88_sink(
+                            st.value,
+                            local_str_consts=local_str_consts,
+                            local_const_names=local_const_names,
+                            fn_kwarg_name=kwarg_name,
+                        )
+                        if c88 is not None:
+                            cwe88_sinks.append(c88)
                         sk = _py_classify_sink_call(st.value, sandboxed_vars=sandboxed_vars)
                         if sk is not None:
                             ir_stmts.append(sk)
@@ -885,6 +1136,14 @@ def _lower_python_file(
                 elif isinstance(st, ast.Return):
                     if st.value is not None:
                         for sub_c in [n for n in ast.walk(st.value) if isinstance(n, ast.Call)]:
+                            c88 = _py_extract_cwe88_sink(
+                                sub_c,
+                                local_str_consts=local_str_consts,
+                                local_const_names=local_const_names,
+                                fn_kwarg_name=kwarg_name,
+                            )
+                            if c88 is not None:
+                                cwe88_sinks.append(c88)
                             sk = _py_classify_sink_call(sub_c, sandboxed_vars=sandboxed_vars)
                             if sk is not None:
                                 ir_stmts.append(sk)
@@ -907,9 +1166,13 @@ def _lower_python_file(
                     ir_stmts.append(_RaiseStmt(line=ln))
 
                 elif isinstance(st, (ast.For, ast.AsyncFor)):
-                    # Emit constant assignment for literal loop iterables (including tuple-of-tuples constant columns!)
+                    # Emit constant assignment for literal loop iterables, or element->collection alias for list validation loops
                     it, tgt = st.iter, st.target
+                    if isinstance(tgt, ast.Name) and isinstance(it, ast.Name):
+                        elem_to_collection[tgt.id] = it.id
+                        alias_origins[tgt.id] = {it.id}
                     if isinstance(tgt, ast.Name) and _py_is_const_node(it):
+                        local_const_names.add(tgt.id)
                         ir_stmts.append(_AssignStmt(target=tgt.id, line=ln, is_const=True))
                     elif (
                         isinstance(tgt, (ast.Tuple, ast.List))
@@ -934,6 +1197,18 @@ def _lower_python_file(
 
         _walk_block(fn_node.body)
 
+        # Nameless CWE-88 throwing validator discovery (`opt_proto` & `opt_flags`)
+        if any(isinstance(s, _RaiseStmt) for s in ir_stmts) and params:
+            fn_unparsed = ast.unparse(fn_node) if hasattr(ast, "unparse") else ""
+            # 1. Protocol validator: matches a `::` / `protocol` regex or scheme check against param and raises
+            if re.search(r"protocol|::|scheme", fn_unparsed, re.IGNORECASE) and re.search(r"\.(?:match|search|startswith)\s*\(", fn_unparsed):
+                for p in params:
+                    if re.search(rf"\b(?:match|search|startswith)\s*\([^)]*\b{re.escape(p)}\b", fn_unparsed):
+                        ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={p}, guards={"opt_proto"}))
+            # 2. Option-flag validator: iterates parameter options checking `.startswith(...)` / `.lstrip("-")` / `--upload-pack` and raises
+            if re.search(r"\.startswith\s*\(", fn_unparsed) and re.search(r"lstrip\s*\(\s*['\"]-['\"]|--upload-pack|unsafe_option", fn_unparsed):
+                ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={params[0]}, guards={"opt_flags"}))
+
         funcs.append(
             _IrFunc(
                 func_id=fid,
@@ -956,6 +1231,10 @@ def _lower_python_file(
                 imports_map=dict(imports_map),
                 local_var_types=local_types,
                 stmts=ir_stmts,
+                vararg_name=vararg_name,
+                kwarg_name=kwarg_name,
+                elem_to_collection=elem_to_collection,
+                cwe88_sinks=cwe88_sinks,
             )
         )
 
@@ -988,7 +1267,7 @@ _JS_CJS_REQUIRE_RE = re.compile(
     r"""\b(?:const|let|var)\s+(?:\{\s*([^}]+)\s*\}|([A-Za-z_$][\w$]*))\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)"""
 )
 _JS_FN_HEADER_RE = re.compile(
-    r"""^[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*[^{=\n]+)?\s*\{"""
+    r"""^[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*(?:[^{=;]|<[^{};]*>)+)?\s*\{"""
     r"""|^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*(?::\s*[^=]+)?=>\s*\{"""
     r"""|^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\s*\(([^)]*)\)\s*\{"""
     r"""|^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{"""
@@ -1622,6 +1901,15 @@ def _lower_js_ts_file(
         )
         hdr_line = cleaned[fm.start() : open_b]
         is_exp = is_route or ("export " in hdr_line) or ("exports" in hdr_line) or (fname in cleaned[close_b:])
+        body_slice = cleaned[open_b + 1 : close_b]
+        has_task_spread = bool(
+            re.search(
+                r"\[\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*,\s*\.\.\.|"
+                r"\[\s*['\"]remote['\"]\s*,\s*['\"](?:add|set-url)['\"]\s*,\s*\.\.\.|"
+                r"\[\s*\.\.\.[A-Za-z_$][\w$]*\s*\][\s\S]{0,180}?\.unshift\s*\(\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*\)",
+                body_slice,
+            )
+        )
         funcs.append(
             _IrFunc(
                 func_id=f"{lang}:{rel_path}:{mod_stem}:{fname}:{s_ln}",
@@ -1640,6 +1928,7 @@ def _lower_js_ts_file(
                 imports_map=dict(imports_map),
                 local_var_types=ltypes,
                 stmts=stmts,
+                has_js_git_task_spread=has_task_spread,
             )
         )
 
@@ -2273,6 +2562,42 @@ def _compute_constant_params_and_fields(
     return const_params_by_fn, const_fields_by_cls, sandbox_cls_env
 
 
+def _has_verified_js_spawn_args_guard(raw_js_by_rel: dict[str, str]) -> bool:
+    """Namelessly verify whether a JS/TS repo wires a complete `'spawn.args'` CWE-88 guard plugin before `spawn(...)`.
+
+    Requires 3 interprocedural links:
+      1. A module defines a `'spawn.args'` plugin (`type: 'spawn.args'`) whose body/helpers throw on BOTH
+         config-switch protocol overrides (`'-c'` + `protocol...allow`) AND pack/exec flags (`upload...pack`).
+      2. Another module registers that exported plugin factory via `.add(<factory>(...))`.
+      3. The `spawn(...)` executor module runs `.exec('spawn.args', ...)` before `spawn(...)`.
+    """
+    if not raw_js_by_rel:
+        return False
+
+    guard_factories: set[str] = set()
+    has_spawn_args_exec_before_spawn = False
+
+    for _rel, txt in raw_js_by_rel.items():
+        if re.search(r"\.exec\s*\(\s*['\"]spawn\.args['\"]", txt) and re.search(r"\bspawn\s*\(", txt):
+            has_spawn_args_exec_before_spawn = True
+
+        if re.search(r"type\s*:\s*['\"]spawn\.args['\"]", txt) and "throw " in txt:
+            has_cfg_block = bool(re.search(r"['\"]-c['\"]", txt) and re.search(r"protocol[^;\n]{0,40}allow", txt))
+            has_pack_block = bool(re.search(r"upload[^;\n]{0,30}pack", txt))
+            if has_cfg_block and has_pack_block:
+                for m_exp in re.finditer(r"\bexport\s+(?:function|const)\s+([A-Za-z_$][\w$]*)\b", txt):
+                    guard_factories.add(m_exp.group(1))
+
+    if not (guard_factories and has_spawn_args_exec_before_spawn):
+        return False
+
+    for _rel, txt in raw_js_by_rel.items():
+        for fac in guard_factories:
+            if re.search(rf"\.add\s*\(\s*{re.escape(fac)}\s*\(", txt):
+                return True
+    return False
+
+
 def _evaluate_entry_and_disproofs(
     funcs: list[_IrFunc],
     resolver: _CallResolver,
@@ -2280,6 +2605,7 @@ def _evaluate_entry_and_disproofs(
     ext_summaries: dict[str, dict[str, Any]],
     *,
     max_hops: int,
+    js_spawn_args_guarded: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
     """Evaluate active entry/source -> multi-hop sink findings, verified guards, and SSA constant disproofs."""
     findings: list[dict[str, Any]] = []
@@ -2301,6 +2627,11 @@ def _evaluate_entry_and_disproofs(
             fn.params[idx] for idx in fn.tainted_entry_params if idx < len(fn.params)
         }
         var_guards: dict[str, set[str]] = {p: set(fn.entry_guards) for p in fn.params}
+        if fn.vararg_name:
+            var_guards.setdefault(fn.vararg_name, set(fn.entry_guards))
+        if fn.kwarg_name:
+            var_guards.setdefault(fn.kwarg_name, set(fn.entry_guards))
+        derived_from_vars: dict[str, set[str]] = {}
         var_const_overwritten: set[str] = set()
         var_ever_tainted: set[str] = set(tainted_vars)
         var_concat: dict[str, bool] = {}
@@ -2476,8 +2807,16 @@ def _evaluate_entry_and_disproofs(
                     cg = gmap.get(arg_i, set())
                     inter_g = set(cg) if inter_g is None else (inter_g & cg)
                 if inter_g:
-                    for av in union_avs:
+                    for av in list(union_avs):
                         var_guards.setdefault(av, set()).update(inter_g)
+                        # Propagate element-wise loop validation `for ref in args: validate(ref)` to `args`
+                        coll = fn.elem_to_collection.get(av)
+                        if coll:
+                            var_guards.setdefault(coll, set()).update(inter_g)
+                        # Propagate to local variables derived earlier from `av` (e.g. `multi = shlex.split(...multi_options...)`)
+                        for dv, dsrcs in derived_from_vars.items():
+                            if av in dsrcs:
+                                var_guards.setdefault(dv, set()).update(inter_g)
                     fn_verified_guards.update(inter_g)
 
         for st in fn.stmts:
@@ -2525,7 +2864,14 @@ def _evaluate_entry_and_disproofs(
                 for ev in st.expr_vars & tainted_vars:
                     eg = var_guards.get(ev, set())
                     carried = set(eg) if carried is None else (carried & eg)
-                eff_g = (carried or set()) | set(st.sanitized_guards) | call_san
+                if st.expr_vars:
+                    derived_from_vars[st.target] = set(st.expr_vars)
+                carried_all: set[str] | None = None
+                for ev in st.expr_vars:
+                    if ev in var_guards and var_guards[ev]:
+                        eg_all = var_guards[ev]
+                        carried_all = set(eg_all) if carried_all is None else (carried_all & eg_all)
+                eff_g = (carried or set()) | (carried_all or set()) | set(st.sanitized_guards) | call_san
                 var_guards[st.target] = eff_g
                 if st.sanitized_guards:
                     fn_verified_guards.update(st.sanitized_guards)
@@ -2572,6 +2918,41 @@ def _evaluate_entry_and_disproofs(
             fn_verified_guards -= unguarded_sink_domains
             if "escape" in unguarded_sink_domains:
                 fn_verified_guards.discard("ssti_sandbox")
+
+        # Evaluate Python CWE-88 obligations across all `_Cwe88Sink`s in `fn`
+        if fn.cwe88_sinks:
+            all_cwe88_safe = True
+            for cs88 in fn.cwe88_sinks:
+                # 1. Dynamic positional args before `"--"` must each have `"opt_flags"` (or be proven constant)
+                for uvs in cs88.unseparated_pos_vars:
+                    if not all(("opt_flags" in var_guards.get(v, set()) or v in var_const_overwritten) for v in uvs):
+                        all_cwe88_safe = False
+                        break
+                if not all_cwe88_safe:
+                    break
+                # 2. Remote URL / refspec args on git transport commands must have `"opt_proto"` (or be proven constant)
+                for pvs in cs88.protocol_arg_vars:
+                    if not all(("opt_proto" in var_guards.get(v, set()) or v in var_const_overwritten) for v in pvs):
+                        all_cwe88_safe = False
+                        break
+                if not all_cwe88_safe:
+                    break
+                # 3. Pre-delimiter option lists AND forwarded `**kwargs` on exec commands must have `"opt_flags"`
+                for ovs in cs88.option_bag_vars:
+                    if not all(("opt_flags" in var_guards.get(v, set()) or v in var_const_overwritten) for v in ovs):
+                        all_cwe88_safe = False
+                        break
+                if not all_cwe88_safe:
+                    break
+            if all_cwe88_safe:
+                fn_verified_guards.add("opt_safe")
+            else:
+                fn_verified_guards.discard("opt_safe")
+                fn_verified_guards.add("opt_violated")
+
+        # Evaluate JS/TS git task-command spread pipeline (`simple-git` `spawn.args` plugin verification)
+        if fn.has_js_git_task_spread and js_spawn_args_guarded:
+            fn_verified_guards.add("opt_safe")
 
         if fn_verified_guards:
             verified_guards_out.append(
@@ -2642,7 +3023,7 @@ _PY_ACTIVE_PARTICIPANT_RE = re.compile(
     r"from_string|Template|SandboxedEnvironment|ImmutableSandboxedEnvironment|execute|RawSQL|"
     r"open|send_file|FileResponse|rmtree|unlink|remove|"
     r"requests|urlopen|httpx|setattr|__dict__|realpath|commonpath|shlex|escape|secure_filename|"
-    r"SafeLoader|urlparse)\b)"
+    r"SafeLoader|urlparse|git|tar|rsync|curl|wget|check_unsafe)\b)"
 )
 
 
@@ -2714,10 +3095,17 @@ def analyze_py_js_ir_ssa(
         fp = source_root / rel
         if fp.is_file():
             funcs.extend(_lower_python_file(fp, rel, class_bases))
+    raw_js_by_rel: dict[str, str] = {}
     for rel in js_only:
         fp = source_root / rel
         if fp.is_file():
+            try:
+                if fp.stat().st_size <= 400_000:
+                    raw_js_by_rel[rel] = fp.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                pass
             funcs.extend(_lower_js_ts_file(fp, rel, class_bases))
+    js_spawn_args_guarded = _has_verified_js_spawn_args_guard(raw_js_by_rel)
 
     if not funcs:
         return {
@@ -2782,7 +3170,7 @@ def analyze_py_js_ir_ssa(
     active_ext: dict[str, dict[str, Any]] = dict(external_summaries or {})
     summaries = _run_scc_pass(active_ext)
     findings, verified_guards, const_disproofs, unresolved_hits = _evaluate_entry_and_disproofs(
-        funcs, resolver, summaries, active_ext, max_hops=max_hops
+        funcs, resolver, summaries, active_ext, max_hops=max_hops, js_spawn_args_guarded=js_spawn_args_guarded
     )
 
     auto_verified: dict[str, dict[str, Any]] = {}
@@ -2802,7 +3190,7 @@ def analyze_py_js_ir_ssa(
         merged_ext = {**active_ext, **auto_verified}
         summaries = _run_scc_pass(merged_ext)
         findings, verified_guards, const_disproofs, _ = _evaluate_entry_and_disproofs(
-            funcs, resolver, summaries, merged_ext, max_hops=max_hops
+            funcs, resolver, summaries, merged_ext, max_hops=max_hops, js_spawn_args_guarded=js_spawn_args_guarded
         )
 
     return {

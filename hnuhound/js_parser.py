@@ -189,6 +189,16 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"(?:app|router)\.(?:get|post|put|delete|patch|all)\s*\()"
         ),
     ),
+    (
+        "argument_injection",
+        23.0,
+        re.compile(
+            r"\b(?:(?:cp|child_process|execa)\.)?(?:spawn|spawnSync|execFile|execFileSync|execa)\s*\(\s*['\"](?:[^'\"]*[/\\])?(?:git|tar|rsync|scp|ssh|curl|wget|zip|7z|find)['\"]\s*,\s*\[|"
+            r"\[\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*,\s*\.\.\.|"
+            r"\[\s*['\"]remote['\"]\s*,\s*['\"](?:add|set-url)['\"]\s*,\s*\.\.\.|"
+            r"\[\s*\.\.\.[A-Za-z_$][\w$]*\s*\][\s\S]{0,180}?\.unshift\s*\(\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*\)"
+        ),
+    ),
 )
 
 JS_GUARD_CHECK_RE = re.compile(
