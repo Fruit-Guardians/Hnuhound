@@ -1,4 +1,4 @@
-//! v2.9.0 Single-Language Deep Micro-IR/CFG-SSA, Exception-Dominated Guard Summary Inference & Symbolic Interval Engine
+//! v2.10.0 Single-Language Deep Micro-IR/CFG-SSA, CHA/RTA Polymorphic Dispatch, Exception-Dominated Guard Summaries & Symbolic Interval Engine
 //! (`hnuhound_analyze_ir_ssa_json`).
 //!
 //! Designed specifically for real-world post-unpacking Android & native binary security auditing:
@@ -18,7 +18,7 @@ use crate::{from_c_str, strip_comments_preserve_lines, to_c_string_ptr};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::raw::c_char;
 use std::path::Path;
@@ -318,6 +318,8 @@ pub struct IrSsaStats {
     pub findings_count: usize,
     pub ssa_const_disproofs_count: usize,
     pub verified_guard_functions_count: usize,
+    pub polymorphic_types_indexed: usize,
+    pub cha_rta_call_edges: usize,
 }
 
 #[derive(Serialize)]
@@ -525,6 +527,8 @@ struct LoweredFunction {
     normal_exit_param_vids: Vec<(Option<bool>, Vec<(usize, ValueId)>)>,
     positive_return_vals: Vec<ValueId>,
     has_throw_exit: bool,
+    declared_return_type: String,
+    is_disabled_noop_stub: bool,
 }
 
 // ============================================================================
@@ -652,6 +656,7 @@ struct SsaBuilder<'a> {
     next_val: ValueId,
     num_phis: usize,
     local_var_types: HashMap<String, String>,
+    class_fields: HashMap<String, String>,
     param_idx_map: HashMap<String, usize>,
     ptr_targets: HashMap<String, BTreeSet<String>>,
     fixed_buf_caps: HashMap<String, u64>,
@@ -692,6 +697,7 @@ impl<'a> SsaBuilder<'a> {
             next_val: 0,
             num_phis: 0,
             local_var_types: HashMap::new(),
+            class_fields: HashMap::new(),
             param_idx_map: HashMap::new(),
             ptr_targets: HashMap::new(),
             fixed_buf_caps: HashMap::new(),
@@ -709,6 +715,101 @@ impl<'a> SsaBuilder<'a> {
             has_throw_exit: false,
             is_const_val: Vec::new(),
         }
+    }
+
+    fn infer_receiver_type_hint(&self, raw_recv: &str, depth: usize) -> String {
+        if depth > 4 {
+            return String::new();
+        }
+        let mut rt = raw_recv.trim().trim_end_matches('?');
+        while rt.starts_with('(') && rt.ends_with(')') && matching_outer_parens(rt) {
+            rt = rt[1..rt.len() - 1].trim();
+        }
+        if self.is_java && rt.starts_with('(') {
+            if let Some(rp) = rt.find(')') {
+                let cast_ty = clean_java_type_ref(&rt[1..rp]);
+                let after = rt[rp + 1..].trim();
+                if !cast_ty.is_empty() && !after.is_empty() && !cast_ty.contains('(') {
+                    return cast_ty;
+                }
+            }
+        }
+        if rt.is_empty() || rt == "this" || rt.ends_with(".this") {
+            return self.class_name.to_string();
+        }
+        if rt == "super" || rt.ends_with(".super") {
+            return format!("__SUPER_OF__({})", self.class_name);
+        }
+        if let Some(ty) = self.local_var_types.get(rt) {
+            return ty.clone();
+        }
+        if let Some(fty) = self.class_fields.get(rt) {
+            return fty.clone();
+        }
+        if let Some(fld) = rt.strip_prefix("this.") {
+            let ftrim = fld.trim();
+            if is_valid_ident(ftrim) {
+                if let Some(fty) = self.class_fields.get(ftrim) {
+                    return fty.clone();
+                }
+                return format!("__FLD_OF__({}.{ftrim})", self.class_name);
+            }
+        }
+        if let Some(rest) = rt.strip_prefix("new ") {
+            let c = rest
+                .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '$' && ch != '.')
+                .next()
+                .unwrap_or("");
+            if !c.is_empty() {
+                return c.to_string();
+            }
+        }
+        if rt.ends_with(')') {
+            if let Some((sub_recv, sub_meth, _)) = parse_top_level_call(rt) {
+                let base_h = match sub_recv {
+                    Some(sr) => self.infer_receiver_type_hint(&sr, depth + 1),
+                    None => self.class_name.to_string(),
+                };
+                if !base_h.is_empty() {
+                    return format!("__RET_OF__({base_h}.{sub_meth})");
+                }
+            }
+        }
+        if !rt.contains('(') && rt.contains('.') {
+            if let Some((base_s, fld_s)) = rt.rsplit_once('.') {
+                let b_trim = base_s.trim().trim_end_matches('?');
+                let f_trim = fld_s.trim();
+                if f_trim == "INSTANCE" && !b_trim.is_empty() {
+                    return b_trim.to_string();
+                }
+                if b_trim == "this"
+                    || b_trim.ends_with(".this")
+                    || self.local_var_types.contains_key(b_trim)
+                    || self.class_fields.contains_key(b_trim)
+                    || b_trim.ends_with(')')
+                {
+                    let base_h = self.infer_receiver_type_hint(b_trim, depth + 1);
+                    if !base_h.is_empty() {
+                        return format!("__FLD_OF__({base_h}.{f_trim})");
+                    }
+                }
+                if f_trim.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                    return rt.to_string();
+                }
+                let base_h = self.infer_receiver_type_hint(b_trim, depth + 1);
+                if !base_h.is_empty() {
+                    return format!("__FLD_OF__({base_h}.{f_trim})");
+                }
+            }
+        }
+        if self.is_java
+            && is_valid_ident(rt)
+            && rt.chars().next().map(|c| c.is_ascii_lowercase() || c == '_').unwrap_or(false)
+            && !self.class_name.is_empty()
+        {
+            return format!("__FLD_OF__({}.{rt})", self.class_name);
+        }
+        rt.rsplit('.').next().unwrap_or(rt).to_string()
     }
 
     fn snapshot_param_env(&self, env: &HashMap<String, ValueId>) -> Vec<(usize, ValueId)> {
@@ -1367,7 +1468,7 @@ impl<'a> SsaBuilder<'a> {
                         }
                     }
                 }
-                if let Some((recv_hint, callee_name, arg_pairs, is_neg)) = cond_call_guard_vars {
+                if let Some((recv_vid, recv_hint, callee_name, arg_pairs, is_neg)) = cond_call_guard_vars {
                     let target_bb = if is_neg { else_bb } else { then_bb };
                     let target_env = if is_neg { &mut else_env } else { &mut then_env };
                     for (arg_idx, arg_var) in arg_pairs {
@@ -1375,7 +1476,7 @@ impl<'a> SsaBuilder<'a> {
                             let rv = self.alloc_val(self.is_const_val[old_v]);
                             self.blocks[target_bb].insts.push(IrInst::Call {
                                 dst: Some(rv),
-                                receiver: None,
+                                receiver: recv_vid,
                                 receiver_type_hint: format!("__GUARD_REFINE__:{recv_hint}::{callee_name}::{arg_idx}"),
                                 callee_name: callee_name.clone(),
                                 indirect_callee: None,
@@ -1643,44 +1744,34 @@ impl<'a> SsaBuilder<'a> {
         cur_bb: BlockId,
         env: &mut HashMap<String, ValueId>,
         line: usize,
-    ) -> Option<(String, String, Vec<(usize, String)>, bool)> {
+    ) -> Option<(Option<ValueId>, String, String, Vec<(usize, String)>, bool)> {
         let mut t = cond_txt.trim();
         while t.starts_with('(') && t.ends_with(')') && matching_outer_parens(t) {
             t = t[1..t.len() - 1].trim();
         }
         let is_neg = t.starts_with('!') || t.ends_with("== 0") || t.ends_with("== false");
-        let core = t
+        let mut core = t
             .trim_start_matches('!')
             .trim_end_matches("== 0")
             .trim_end_matches("== false")
             .trim_end_matches("!= 0")
             .trim_end_matches("== true")
             .trim();
-        let lp = core.find('(')?;
-        let rp = core.rfind(')')?;
-        if rp <= lp {
+        while core.starts_with('(') && core.ends_with(')') && matching_outer_parens(core) {
+            core = core[1..core.len() - 1].trim();
+        }
+        let (recv_opt, callee, args_slice) = parse_top_level_call(core)?;
+        if callee.is_empty() || matches!(callee.as_str(), "if" | "while" | "sizeof") {
             return None;
         }
-        let head = core[..lp].trim();
-        let (raw_recv, callee) = if let Some((r, m)) = head.rsplit_once("::") {
-            (r.trim(), m.trim())
-        } else if let Some((r, m)) = head.rsplit_once('.') {
-            (r.trim(), m.trim())
-        } else {
-            ("", head)
+        let recv_hint = match recv_opt.as_deref() {
+            Some(raw_recv) => {
+                let h = self.infer_receiver_type_hint(raw_recv, 0);
+                if h == self.class_name { String::new() } else { h }
+            }
+            None => String::new(),
         };
-        if callee.is_empty() || matches!(callee, "if" | "while" | "sizeof") {
-            return None;
-        }
-        let recv_hint = if raw_recv.is_empty() || raw_recv == "this" {
-            String::new()
-        } else {
-            self.local_var_types
-                .get(raw_recv)
-                .cloned()
-                .unwrap_or_else(|| raw_recv.to_string())
-        };
-        let args = split_top_level_args(&core[lp + 1..rp]);
+        let args = split_top_level_args(args_slice);
         let mut matched_args = Vec::new();
         for (idx_a, a) in args.iter().enumerate() {
             let at = a.trim();
@@ -1689,8 +1780,11 @@ impl<'a> SsaBuilder<'a> {
             }
         }
         if !matched_args.is_empty() {
+            let recv_vid = recv_opt
+                .as_deref()
+                .map(|r| self.lower_expr_text(r, cur_bb, env, line));
             let _ = self.lower_expr_text(core, cur_bb, env, line);
-            return Some((recv_hint, callee.to_string(), matched_args, is_neg));
+            return Some((recv_vid, recv_hint, callee, matched_args, is_neg));
         }
         None
     }
@@ -1872,7 +1966,12 @@ impl<'a> SsaBuilder<'a> {
                     || lhs.contains("unsigned int")
                     || lhs.contains("uint32_t");
                 if let Some(ty) = opt_type {
-                    if !ty.is_empty() {
+                    if matches!(ty.as_str(), "var" | "val") && self.is_java {
+                        let inf_ty = self.infer_receiver_type_hint(rhs, 0);
+                        if !inf_ty.is_empty() {
+                            self.local_var_types.insert(var_name.clone(), inf_ty);
+                        }
+                    } else if !ty.is_empty() {
                         self.local_var_types.insert(var_name.clone(), ty);
                     }
                 }
@@ -2177,7 +2276,38 @@ impl<'a> SsaBuilder<'a> {
                 }
             }
             if let Some(lp) = rest.find('(') {
-                if let Some(rp) = rest.rfind(')') {
+                let mut match_rp: Option<usize> = None;
+                let mut d_p = 0i32;
+                let mut in_q = 0u8;
+                let rbytes = rest.as_bytes();
+                let mut idx_b = lp;
+                while idx_b < rbytes.len() {
+                    let ch_b = rbytes[idx_b];
+                    if in_q != 0 {
+                        if ch_b == b'\\' {
+                            idx_b += 2;
+                            continue;
+                        }
+                        if ch_b == in_q {
+                            in_q = 0;
+                        }
+                    } else {
+                        match ch_b {
+                            b'"' | b'\'' => in_q = ch_b,
+                            b'(' => d_p += 1,
+                            b')' => {
+                                d_p -= 1;
+                                if d_p == 0 {
+                                    match_rp = Some(idx_b);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    idx_b += 1;
+                }
+                if let Some(rp) = match_rp {
                     if rp >= lp {
                         let raw_cls = rest[..lp].trim();
                         let short_cls = raw_cls
@@ -2553,14 +2683,18 @@ impl<'a> SsaBuilder<'a> {
             let recv_type_hint = recv_opt
                 .as_deref()
                 .map(|r| {
-                    let rt = r.trim();
-                    if rt == "this" || rt.ends_with(".this") {
-                        self.class_name.to_string()
+                    if self.is_java {
+                        self.infer_receiver_type_hint(r, 0)
                     } else {
-                        self.local_var_types
-                            .get(rt)
-                            .cloned()
-                            .unwrap_or_else(|| rt.rsplit('.').next().unwrap_or(rt).to_string())
+                        let rt = r.trim();
+                        if rt == "this" || rt.ends_with(".this") {
+                            self.class_name.to_string()
+                        } else {
+                            self.local_var_types
+                                .get(rt)
+                                .cloned()
+                                .unwrap_or_else(|| rt.rsplit('.').next().unwrap_or(rt).to_string())
+                        }
                     }
                 })
                 .unwrap_or_else(|| self.class_name.to_string());
@@ -3277,7 +3411,7 @@ fn parse_top_level_call(expr: &str) -> Option<(Option<String>, String, &str)> {
     let lp = open_lp?;
     let head = t[..lp].trim();
     let args_slice = &t[lp + 1..t.len() - 1];
-    if head.is_empty() || head.starts_with('(') {
+    if head.is_empty() || (head.starts_with('(') && (!head.contains('.') || head.contains("->") || head.contains('*'))) {
         return None;
     }
     if let Some((recv, meth)) = head.rsplit_once("->") {
@@ -3544,11 +3678,132 @@ fn parse_indirect_c_call(expr: &str) -> Option<(String, &str)> {
 // 8. Per-File AST / Fallback Function Lowering (`Java`, `Kotlin`, `C/C++/IDA`)
 // ============================================================================
 
+#[derive(Clone, Debug, Default)]
+struct JavaTypeDecl {
+    fqcn: String,
+    short_name: String,
+    package_name: String,
+    is_interface_or_abstract: bool,
+    raw_supertypes: Vec<String>,
+    imports: HashMap<String, String>,
+    fields: HashMap<String, (String, Vec<String>)>, // field_name -> (declared_type, concrete_init_types)
+}
+
 #[derive(Default)]
 struct PerFileIrExtract {
     functions: Vec<LoweredFunction>,
+    type_decls: Vec<JavaTypeDecl>,
+    rta_raw_instantiations: Vec<(String, HashMap<String, String>, String)>, // (raw_type, imports, pkg)
     native_decls: Vec<(String, String, String, String)>, // (fqcn, short_cls, method_name, rel_path)
     reg_natives: Vec<(String, String, String, String, usize)>, // (jni_class_slash, java_method, c_func, rel_path, line)
+}
+
+fn clean_java_type_ref(raw: &str) -> String {
+    let mut base = String::with_capacity(raw.len());
+    let mut angle_depth = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '<' => angle_depth += 1,
+            '>' => angle_depth = (angle_depth - 1).max(0),
+            _ if angle_depth == 0 => base.push(ch),
+            _ => {}
+        }
+    }
+    let cleaned = base
+        .replace("[]", " ")
+        .replace("...", " ")
+        .replace('?', " ");
+    cleaned
+        .split_whitespace()
+        .filter(|tok| {
+            !tok.starts_with('@')
+                && !matches!(
+                    *tok,
+                    "extends"
+                        | "implements"
+                        | "public"
+                        | "private"
+                        | "protected"
+                        | "static"
+                        | "final"
+                        | "abstract"
+                        | "volatile"
+                        | "transient"
+                        | "sealed"
+                        | "non-sealed"
+                        | "open"
+                        | "internal"
+                        | "val"
+                        | "var"
+                )
+        })
+        .last()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '$' && c != '.')
+        .to_string()
+}
+
+fn extract_init_concrete_types(init_txt: &str) -> Vec<String> {
+    static INIT_NEW_RE: OnceLock<Regex> = OnceLock::new();
+    static INIT_INST_RE: OnceLock<Regex> = OnceLock::new();
+    let new_re = INIT_NEW_RE.get_or_init(|| Regex::new(r"\bnew\s+([A-Za-z_$][\w$.]*)").unwrap());
+    let inst_re = INIT_INST_RE.get_or_init(|| Regex::new(r"\b([A-Za-z_$][\w$.]*)\.INSTANCE\b").unwrap());
+    let mut out = Vec::new();
+    for cap in new_re.captures_iter(init_txt) {
+        let ty = clean_java_type_ref(&cap[1]);
+        if !ty.is_empty() && !out.contains(&ty) {
+            out.push(ty);
+        }
+    }
+    for cap in inst_re.captures_iter(init_txt) {
+        let ty = clean_java_type_ref(&cap[1]);
+        if !ty.is_empty() && !out.contains(&ty) {
+            out.push(ty);
+        }
+    }
+    out
+}
+
+fn compute_is_disabled_noop_stub(short_cls: &str, blocks: &[BasicBlock], has_throw_exit: bool) -> bool {
+    let leaf = short_cls.rsplit('$').next().unwrap_or(short_cls);
+    let is_stub_cls = leaf.starts_with("Disabled")
+        || leaf.starts_with("NoOp")
+        || leaf.starts_with("Noop")
+        || leaf.starts_with("Mock")
+        || leaf.starts_with("Fake")
+        || leaf.starts_with("Dummy");
+    if !is_stub_cls || has_throw_exit {
+        return false;
+    }
+    for bb in blocks {
+        for inst in &bb.insts {
+            if matches!(
+                inst,
+                IrInst::Call { .. } | IrInst::DirectSink { .. } | IrInst::DirectSource { .. }
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_supertypes_from_ast_node(node: Node, src: &str, out: &mut Vec<String>) {
+    let mut cur = node.walk();
+    for ch in node.named_children(&mut cur) {
+        match ch.kind() {
+            "superclass" | "super_interfaces" | "extends_interfaces" | "type_list" => {
+                collect_supertypes_from_ast_node(ch, src, out);
+            }
+            "type_identifier" | "scoped_type_identifier" | "generic_type" => {
+                let t = clean_java_type_ref(ntext(src, ch));
+                if !t.is_empty() && !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_params_with_types(raw_params: &str, is_kt: bool) -> (Vec<String>, Vec<String>) {
@@ -3702,6 +3957,7 @@ fn extract_file_ir(rel_path: &str, raw_text: &str) -> PerFileIrExtract {
                         }
                     }
                 }
+                let empty_fields = HashMap::new();
                 collect_ast_functions_recursive(
                     root,
                     &norm,
@@ -3711,7 +3967,10 @@ fn extract_file_ir(rel_path: &str, raw_text: &str) -> PerFileIrExtract {
                     "",
                     &file_stem,
                     &imports,
+                    &empty_fields,
                     &mut out.functions,
+                    &mut out.type_decls,
+                    &mut out.rta_raw_instantiations,
                 );
                 return out;
             }
@@ -3727,12 +3986,59 @@ fn extract_file_ir(rel_path: &str, raw_text: &str) -> PerFileIrExtract {
                 imports.insert(short.to_string(), imp);
             }
         }
-        lower_kotlin_or_fallback_file(&norm, rel_path, &pkg, &file_stem, ext == "kt", &imports, &mut out.functions);
+        lower_kotlin_or_fallback_file(
+            &norm,
+            rel_path,
+            &pkg,
+            &file_stem,
+            ext == "kt",
+            &imports,
+            &mut out.functions,
+            &mut out.type_decls,
+            &mut out.rta_raw_instantiations,
+        );
     }
 
     out
 }
 
+fn extract_java_class_body_fields(
+    body_node: Node,
+    src: &str,
+) -> HashMap<String, (String, Vec<String>)> {
+    let mut fields = HashMap::new();
+    let mut bcur = body_node.walk();
+    for ch in body_node.named_children(&mut bcur) {
+        if ch.kind() == "field_declaration" {
+            let fty = ch
+                .child_by_field_name("type")
+                .map(|tn| clean_java_type_ref(ntext(src, tn)))
+                .unwrap_or_default();
+            if fty.is_empty() {
+                continue;
+            }
+            let mut fcur = ch.walk();
+            for fch in ch.named_children(&mut fcur) {
+                if fch.kind() == "variable_declarator" {
+                    let fname = fch
+                        .child_by_field_name("name")
+                        .map(|nn| ntext(src, nn).trim().to_string())
+                        .unwrap_or_default();
+                    if !fname.is_empty() {
+                        let inits = fch
+                            .child_by_field_name("value")
+                            .map(|vn| extract_init_concrete_types(ntext(src, vn)))
+                            .unwrap_or_default();
+                        fields.insert(fname, (fty.clone(), inits));
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_ast_functions_recursive(
     node: Node,
     src: &str,
@@ -3742,10 +4048,16 @@ fn collect_ast_functions_recursive(
     cls_chain: &str,
     fallback_cls: &str,
     imports: &HashMap<String, String>,
+    enclosing_fields: &HashMap<String, String>,
     out: &mut Vec<LoweredFunction>,
+    type_decls: &mut Vec<JavaTypeDecl>,
+    rta_insts: &mut Vec<(String, HashMap<String, String>, String)>,
 ) {
     let kind = node.kind();
-    if matches!(kind, "class_declaration" | "interface_declaration" | "enum_declaration" | "struct_specifier") {
+    if matches!(
+        kind,
+        "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration" | "struct_specifier"
+    ) {
         let cname = node
             .child_by_field_name("name")
             .map(|n| ntext(src, n).trim().to_string())
@@ -3756,22 +4068,173 @@ fn collect_ast_functions_recursive(
         } else {
             format!("{cls_chain}${cname}")
         };
+        let mut merged_fields = enclosing_fields.clone();
+        if lang == "java" {
+            let fqcn = if pkg.is_empty() {
+                next_chain.clone()
+            } else {
+                format!("{pkg}.{next_chain}")
+            };
+            let body_opt = node.child_by_field_name("body");
+            let hdr_end = body_opt.map(|b| b.start_byte()).unwrap_or_else(|| node.end_byte());
+            let hdr_txt = &src[node.start_byte()..hdr_end.min(src.len())];
+            let is_iface_or_abs = kind == "interface_declaration"
+                || hdr_txt.split_whitespace().any(|w| w == "abstract" || w == "interface");
+            let mut supertypes = Vec::new();
+            collect_supertypes_from_ast_node(node, src, &mut supertypes);
+            let decl_fields = body_opt
+                .map(|b| extract_java_class_body_fields(b, src))
+                .unwrap_or_default();
+            for (fn_k, (fty_v, inits_v)) in &decl_fields {
+                merged_fields.insert(fn_k.clone(), fty_v.clone());
+                for it in inits_v {
+                    rta_insts.push((it.clone(), imports.clone(), pkg.to_string()));
+                }
+                if fn_k == "INSTANCE" {
+                    rta_insts.push((fqcn.clone(), imports.clone(), pkg.to_string()));
+                }
+            }
+            if kind == "enum_declaration" {
+                rta_insts.push((fqcn.clone(), imports.clone(), pkg.to_string()));
+            }
+            type_decls.push(JavaTypeDecl {
+                fqcn,
+                short_name: next_chain.clone(),
+                package_name: pkg.to_string(),
+                is_interface_or_abstract: is_iface_or_abs,
+                raw_supertypes: supertypes,
+                imports: imports.clone(),
+                fields: decl_fields,
+            });
+        }
         let mut cursor = node.walk();
         for ch in node.named_children(&mut cursor) {
-            collect_ast_functions_recursive(ch, src, lang, rel_path, pkg, &next_chain, &cname, imports, out);
+            collect_ast_functions_recursive(
+                ch,
+                src,
+                lang,
+                rel_path,
+                pkg,
+                &next_chain,
+                &cname,
+                imports,
+                &merged_fields,
+                out,
+                type_decls,
+                rta_insts,
+            );
+        }
+        return;
+    }
+
+    if lang == "java" && kind == "object_creation_expression" {
+        let raw_ty = node
+            .child_by_field_name("type")
+            .map(|tn| clean_java_type_ref(ntext(src, tn)))
+            .unwrap_or_default();
+        if !raw_ty.is_empty() {
+            rta_insts.push((raw_ty.clone(), imports.clone(), pkg.to_string()));
+        }
+        let mut anon_body: Option<Node> = None;
+        let mut acur = node.walk();
+        for ch in node.named_children(&mut acur) {
+            if ch.kind() == "class_body" {
+                anon_body = Some(ch);
+            } else {
+                collect_ast_functions_recursive(
+                    ch,
+                    src,
+                    lang,
+                    rel_path,
+                    pkg,
+                    cls_chain,
+                    fallback_cls,
+                    imports,
+                    enclosing_fields,
+                    out,
+                    type_decls,
+                    rta_insts,
+                );
+            }
+        }
+        if let Some(ab) = anon_body {
+            let active_cls = if cls_chain.is_empty() { fallback_cls } else { cls_chain };
+            let anon_short = format!("{active_cls}$Anon{}", node.start_byte());
+            let anon_fqcn = if pkg.is_empty() {
+                anon_short.clone()
+            } else {
+                format!("{pkg}.{anon_short}")
+            };
+            let mut merged_fields = enclosing_fields.clone();
+            let decl_fields = extract_java_class_body_fields(ab, src);
+            for (fn_k, (fty_v, inits_v)) in &decl_fields {
+                merged_fields.insert(fn_k.clone(), fty_v.clone());
+                for it in inits_v {
+                    rta_insts.push((it.clone(), imports.clone(), pkg.to_string()));
+                }
+            }
+            rta_insts.push((anon_fqcn.clone(), imports.clone(), pkg.to_string()));
+            type_decls.push(JavaTypeDecl {
+                fqcn: anon_fqcn,
+                short_name: anon_short.clone(),
+                package_name: pkg.to_string(),
+                is_interface_or_abstract: false,
+                raw_supertypes: if raw_ty.is_empty() { Vec::new() } else { vec![raw_ty] },
+                imports: imports.clone(),
+                fields: decl_fields,
+            });
+            let mut bcur = ab.walk();
+            for bch in ab.named_children(&mut bcur) {
+                collect_ast_functions_recursive(
+                    bch,
+                    src,
+                    lang,
+                    rel_path,
+                    pkg,
+                    &anon_short,
+                    &anon_short,
+                    imports,
+                    &merged_fields,
+                    out,
+                    type_decls,
+                    rta_insts,
+                );
+            }
         }
         return;
     }
 
     let active_cls = if cls_chain.is_empty() { fallback_cls } else { cls_chain };
     if matches!(kind, "method_declaration" | "constructor_declaration" | "function_definition") {
-        if let Some(lf) = lower_single_ast_function(node, src, lang, rel_path, pkg, active_cls, imports) {
+        if let Some(lf) = lower_single_ast_function(
+            node,
+            src,
+            lang,
+            rel_path,
+            pkg,
+            active_cls,
+            imports,
+            enclosing_fields,
+        ) {
             out.push(lf);
         }
         if let Some(body) = node.child_by_field_name("body") {
             let mut cursor = body.walk();
             for ch in body.named_children(&mut cursor) {
-                collect_ast_functions_recursive(ch, src, lang, rel_path, pkg, active_cls, fallback_cls, imports, out);
+                collect_ast_functions_recursive(
+                    ch,
+                    src,
+                    lang,
+                    rel_path,
+                    pkg,
+                    active_cls,
+                    fallback_cls,
+                    imports,
+                    enclosing_fields,
+                    out,
+                    type_decls,
+                    rta_insts,
+                );
             }
         }
         return;
@@ -3779,7 +4242,20 @@ fn collect_ast_functions_recursive(
 
     let mut cursor = node.walk();
     for ch in node.named_children(&mut cursor) {
-        collect_ast_functions_recursive(ch, src, lang, rel_path, pkg, cls_chain, fallback_cls, imports, out);
+        collect_ast_functions_recursive(
+            ch,
+            src,
+            lang,
+            rel_path,
+            pkg,
+            cls_chain,
+            fallback_cls,
+            imports,
+            enclosing_fields,
+            out,
+            type_decls,
+            rta_insts,
+        );
     }
 }
 
@@ -3818,6 +4294,7 @@ fn extract_c_declarator_name_and_params<'a>(src: &'a str, decl: Node<'a>) -> Opt
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_single_ast_function(
     node: Node,
     src: &str,
@@ -3826,13 +4303,23 @@ fn lower_single_ast_function(
     pkg: &str,
     current_cls: &str,
     imports: &HashMap<String, String>,
+    enclosing_fields: &HashMap<String, String>,
 ) -> Option<LoweredFunction> {
     let kind = node.kind();
+    let mut declared_return_type = String::new();
     let (method_name, params_raw, annotations) = if kind == "function_definition" {
         let decl = node.child_by_field_name("declarator")?;
         let (fname, ptxt) = extract_c_declarator_name_and_params(src, decl)?;
         (fname, ptxt, Vec::new())
     } else {
+        if kind == "method_declaration" {
+            if let Some(tn) = node.child_by_field_name("type") {
+                let rt = clean_java_type_ref(ntext(src, tn));
+                if !matches!(rt.as_str(), "" | "void" | "boolean" | "int" | "long" | "short" | "byte" | "float" | "double" | "char") {
+                    declared_return_type = rt;
+                }
+            }
+        }
         let mname = if kind == "constructor_declaration" {
             "<init>".to_string()
         } else {
@@ -3879,6 +4366,7 @@ fn lower_single_ast_function(
         current_cls.to_string()
     };
     let mut builder = SsaBuilder::new(src, &fqcn, lang == "java");
+    builder.class_fields = enclosing_fields.clone();
     let mut env = HashMap::new();
     for (idx, (pname, pty)) in params.iter().zip(param_types.iter()).enumerate() {
         let vid = builder.alloc_val(false);
@@ -3907,6 +4395,8 @@ fn lower_single_ast_function(
         format!("{current_cls}::{method_name}")
     };
     let is_jni_export = method_name.starts_with("Java_");
+    let is_noop_stub = lang == "java"
+        && compute_is_disabled_noop_stub(current_cls, &builder.blocks, builder.has_throw_exit);
 
     Some(LoweredFunction {
         func_id: 0,
@@ -3932,9 +4422,12 @@ fn lower_single_ast_function(
         normal_exit_param_vids: builder.normal_exit_param_vids,
         positive_return_vals: builder.positive_return_vals,
         has_throw_exit: builder.has_throw_exit,
+        declared_return_type,
+        is_disabled_noop_stub: is_noop_stub,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_kotlin_or_fallback_file(
     src: &str,
     rel_path: &str,
@@ -3943,6 +4436,8 @@ fn lower_kotlin_or_fallback_file(
     is_kt: bool,
     imports: &HashMap<String, String>,
     out: &mut Vec<LoweredFunction>,
+    type_decls: &mut Vec<JavaTypeDecl>,
+    rta_insts: &mut Vec<(String, HashMap<String, String>, String)>,
 ) {
     let p = ir_patterns();
     let clean = strip_comments_preserve_lines(src);
@@ -3951,6 +4446,88 @@ fn lower_kotlin_or_fallback_file(
         .captures(&clean)
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| file_stem.to_string());
+
+    static KT_TYPE_HDR_RE: OnceLock<Regex> = OnceLock::new();
+    static KT_PROP_RE: OnceLock<Regex> = OnceLock::new();
+    static KT_NEW_RE: OnceLock<Regex> = OnceLock::new();
+    let kt_hdr_re = KT_TYPE_HDR_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^[ \t]*(?:(?:public|protected|private|internal|abstract|open|sealed|data|final)\s+)*(class|interface|object)\s+([A-Za-z_$][\w$]*)(?:\s*<[^<>{}\n]+>)?(?:\s*\(([^){}\n]*)\))?(?:\s*(?::|extends|implements)\s*([^{\n;]+))?",
+        )
+        .unwrap()
+    });
+    let kt_prop_re = KT_PROP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^[ \t]*(?:(?:private|protected|public|internal|override|lateinit|final|static)\s+)*(?:val|var)\s+([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$.<>?]*)(?:\s*=\s*([^\n;]+))?",
+        )
+        .unwrap()
+    });
+    let kt_new_re = KT_NEW_RE.get_or_init(|| {
+        Regex::new(r"\bnew\s+([A-Za-z_$][\w$.]*)\s*\(|\b([A-Z][A-Za-z0-9_$]*)\s*\(").unwrap()
+    });
+
+    let mut file_fields: HashMap<String, String> = HashMap::new();
+    let mut rich_fields: HashMap<String, (String, Vec<String>)> = HashMap::new();
+    for pc in kt_prop_re.captures_iter(&clean) {
+        let fn_k = pc[1].to_string();
+        let fty_v = clean_java_type_ref(&pc[2]);
+        let inits = pc.get(3).map(|m| extract_init_concrete_types(m.as_str())).unwrap_or_default();
+        if !fty_v.is_empty() {
+            file_fields.insert(fn_k.clone(), fty_v.clone());
+            rich_fields.insert(fn_k, (fty_v, inits));
+        }
+    }
+    for kc in kt_hdr_re.captures_iter(&clean) {
+        let kw = &kc[1];
+        let cname = kc[2].to_string();
+        let hdr_all = kc.get(0).unwrap().as_str();
+        let is_abs = kw == "interface" || hdr_all.contains("abstract ");
+        let fq = if pkg.is_empty() { cname.clone() } else { format!("{pkg}.{cname}") };
+        if kw == "object" {
+            rta_insts.push((fq.clone(), imports.clone(), pkg.to_string()));
+        }
+        if let Some(ctor_ps) = kc.get(3) {
+            for seg in split_top_level_args(ctor_ps.as_str()) {
+                if (seg.contains("val ") || seg.contains("var ")) && seg.contains(':') {
+                    if let Some((lhs_p, rhs_p)) = seg.split_once(':') {
+                        let pn = lhs_p.split_whitespace().last().unwrap_or("").trim();
+                        let pt = clean_java_type_ref(rhs_p.split('=').next().unwrap_or(rhs_p));
+                        if is_valid_ident(pn) && !pt.is_empty() {
+                            file_fields.insert(pn.to_string(), pt.clone());
+                            rich_fields.insert(pn.to_string(), (pt, Vec::new()));
+                        }
+                    }
+                }
+            }
+        }
+        let mut supers = Vec::new();
+        if let Some(sup_m) = kc.get(4) {
+            for sseg in split_top_level_args(&sup_m.as_str().replace(" implements ", ",").replace(" extends ", ",")) {
+                let s_before_call = sseg.split('(').next().unwrap_or(&sseg);
+                let sty = clean_java_type_ref(s_before_call);
+                if !sty.is_empty() && !supers.contains(&sty) {
+                    supers.push(sty);
+                }
+            }
+        }
+        type_decls.push(JavaTypeDecl {
+            fqcn: fq,
+            short_name: cname,
+            package_name: pkg.to_string(),
+            is_interface_or_abstract: is_abs,
+            raw_supertypes: supers,
+            imports: imports.clone(),
+            fields: rich_fields.clone(),
+        });
+    }
+    for nc in kt_new_re.captures_iter(&clean) {
+        if let Some(m) = nc.get(1).or_else(|| nc.get(2)) {
+            let ty = clean_java_type_ref(m.as_str());
+            if !ty.is_empty() && !matches!(ty.as_str(), "Intent" | "File" | "String" | "StringBuilder") {
+                rta_insts.push((ty, imports.clone(), pkg.to_string()));
+            }
+        }
+    }
 
     let hdr_re = if is_kt {
         &p.kt_fun_decl
@@ -3984,8 +4561,20 @@ fn lower_kotlin_or_fallback_file(
             anns.push(am[1].to_string());
         }
 
+        let mut decl_ret_ty = String::new();
+        if is_kt {
+            if let Some(after_params) = m0.as_str().rsplit_once(')').map(|(_, r)| r) {
+                if let Some((_, rty_raw)) = after_params.trim_end_matches('{').split_once(':') {
+                    let rt = clean_java_type_ref(rty_raw);
+                    if !matches!(rt.as_str(), "" | "Unit" | "Boolean" | "Int" | "Long") {
+                        decl_ret_ty = rt;
+                    }
+                }
+            }
+        }
         let fqcn = if pkg.is_empty() { cls_name.clone() } else { format!("{pkg}.{cls_name}") };
         let mut builder = SsaBuilder::new(&clean, &fqcn, true);
+        builder.class_fields = file_fields.clone();
         let mut env = HashMap::new();
         for (idx, (pname, pty)) in params.iter().zip(param_types.iter()).enumerate() {
             let vid = builder.alloc_val(false);
@@ -4057,6 +4646,33 @@ fn lower_kotlin_or_fallback_file(
                                     }
                                 }
                             }
+                            if let Some((r_vid, r_hint, c_name, arg_pairs, is_neg_c)) =
+                                builder.find_call_arg_vars_in_cond(cond_s, cur_bb, &mut env, ln_no)
+                            {
+                                if is_neg_c {
+                                    for (arg_idx, arg_var) in arg_pairs {
+                                        if let Some(&old_v) = env.get(&arg_var) {
+                                            let next_bb = builder.new_block();
+                                            builder.blocks[cur_bb].term = Terminator::Jump(next_bb);
+                                            builder.add_edge(cur_bb, next_bb);
+                                            cur_bb = next_bb;
+                                            let rv = builder.alloc_val(builder.is_const_val[old_v]);
+                                            builder.blocks[cur_bb].insts.push(IrInst::Call {
+                                                dst: Some(rv),
+                                                receiver: r_vid,
+                                                receiver_type_hint: format!("__GUARD_REFINE__:{r_hint}::{c_name}::{arg_idx}"),
+                                                callee_name: c_name.clone(),
+                                                indirect_callee: None,
+                                                args: vec![old_v],
+                                                out_writes: Vec::new(),
+                                                line: ln_no,
+                                                is_constructor: false,
+                                            });
+                                            env.insert(arg_var, rv);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     if trimmed.contains("return") || trimmed.contains("throw ") {
@@ -4098,6 +4714,7 @@ fn lower_kotlin_or_fallback_file(
             builder.normal_exit_param_vids.push((None, builder.snapshot_param_env(&env)));
         }
 
+        let is_noop_stub_kt = compute_is_disabled_noop_stub(&cls_name, &builder.blocks, builder.has_throw_exit);
         out.push(LoweredFunction {
             func_id: 0,
             lang: "java".to_string(),
@@ -4122,6 +4739,8 @@ fn lower_kotlin_or_fallback_file(
             normal_exit_param_vids: builder.normal_exit_param_vids,
             positive_return_vals: builder.positive_return_vals,
             has_throw_exit: builder.has_throw_exit,
+            declared_return_type: decl_ret_ty,
+            is_disabled_noop_stub: is_noop_stub_kt,
         });
     }
 }
@@ -4339,12 +4958,126 @@ fn is_minified_third_party_pkg(pkg: &str, app_pkg: &str) -> bool {
     pkg.split('.').all(|seg| seg.len() <= 2)
 }
 
+fn is_generic_jdk_polymorphic_noise(short_type: &str, method_name: &str) -> bool {
+    if matches!(
+        method_name,
+        "toString" | "hashCode" | "equals" | "compareTo" | "compare" | "clone" | "close" | "iterator"
+    ) {
+        return true;
+    }
+    let leaf = short_type.rsplit('$').next().unwrap_or(short_type);
+    matches!(
+        leaf,
+        "Object"
+            | "Runnable"
+            | "Callable"
+            | "Comparator"
+            | "Comparable"
+            | "Iterable"
+            | "Iterator"
+            | "Collection"
+            | "List"
+            | "Set"
+            | "Map"
+            | "Entry"
+            | "Stream"
+            | "Consumer"
+            | "BiConsumer"
+            | "Function"
+            | "BiFunction"
+            | "Predicate"
+            | "BiPredicate"
+            | "Supplier"
+            | "Closeable"
+            | "AutoCloseable"
+            | "Serializable"
+            | "Externalizable"
+            | "Cloneable"
+            | "CharSequence"
+            | "Appendable"
+            | "OnClickListener"
+            | "OnLongClickListener"
+            | "Parcelable"
+            | "Creator"
+    )
+}
+
+fn resolve_type_in_context(
+    raw_ty: &str,
+    pkg: &str,
+    outer_fqcn: &str,
+    imports: &HashMap<String, String>,
+    known_fqcns: &HashSet<String>,
+    fqcns_by_short: &HashMap<String, Vec<String>>,
+) -> String {
+    let clean = clean_java_type_ref(raw_ty);
+    if clean.is_empty() {
+        return String::new();
+    }
+    if clean.contains('.') {
+        if known_fqcns.contains(&clean) {
+            return clean;
+        }
+        if let Some((outer_p, inner_p)) = clean.split_once('.') {
+            if let Some(imp_outer) = imports.get(outer_p) {
+                let dollar_cand = format!("{imp_outer}${}", inner_p.replace('.', "$"));
+                if known_fqcns.contains(&dollar_cand) {
+                    return dollar_cand;
+                }
+            }
+        }
+        return clean;
+    }
+    if !outer_fqcn.is_empty() {
+        let root_outer = outer_fqcn.split('$').next().unwrap_or(outer_fqcn);
+        let c1 = format!("{outer_fqcn}${clean}");
+        if known_fqcns.contains(&c1) {
+            return c1;
+        }
+        let c2 = format!("{root_outer}${clean}");
+        if known_fqcns.contains(&c2) {
+            return c2;
+        }
+    }
+    if let Some(imp) = imports.get(&clean) {
+        return imp.clone();
+    }
+    if !pkg.is_empty() {
+        let same_pkg = format!("{pkg}.{clean}");
+        if known_fqcns.contains(&same_pkg) {
+            return same_pkg;
+        }
+    }
+    // Wildcard import support for non-minified project types (`len >= 4`, never 1-2 char R8 `a`/`b`/`c`!)
+    if clean.len() >= 4 {
+        if let Some(list) = fqcns_by_short.get(&clean) {
+            if list.len() == 1 {
+                return list[0].clone();
+            }
+        }
+    }
+    if !pkg.is_empty() {
+        format!("{pkg}.{clean}")
+    } else {
+        clean
+    }
+}
+
 struct GlobalIrIndex {
     funcs: Vec<LoweredFunction>,
     app_package: String,
     by_fqcn_and_name: HashMap<(String, String), Vec<usize>>,
     by_cls_and_name: HashMap<(String, String), Vec<usize>>,
     by_bare_name: HashMap<String, Vec<usize>>,
+    // CHA + RTA + XTA Class Hierarchy & Field/Return-Type Graph (`v2.10.0`)
+    known_type_fqcns: HashSet<String>,
+    type_fqcns_by_short: HashMap<String, Vec<String>>,
+    direct_parents: HashMap<String, Vec<String>>,
+    transitive_subtypes: HashMap<String, Vec<String>>,
+    abstract_or_interface_fqcns: HashSet<String>,
+    class_field_types: HashMap<(String, String), String>,
+    xta_field_concrete_types: HashMap<(String, String), Vec<String>>,
+    rta_instantiated_fqcns: HashSet<String>,
     // Maps `(java_short_cls, java_method)` -> `(c_func_id, binding_kind)`
     jni_map: HashMap<(String, String), (usize, String)>,
     jni_registered_c_funcs: HashSet<usize>,
@@ -4355,30 +5088,220 @@ struct GlobalIrIndex {
 
 impl GlobalIrIndex {
     fn resolve_java_target_fqcns(&self, caller: &LoweredFunction, hint: &str) -> Vec<String> {
-        let mut cands = Vec::new();
-        if hint.is_empty() || hint == "this" || hint == caller.class_name || hint == caller.fqcn {
-            cands.push(caller.fqcn.clone());
-            return cands;
+        self.unwrap_symbolic_type_fqcns(caller, hint, 0)
+    }
+
+    fn lookup_field_type_on_hierarchy(&self, owner_fqcn: &str, field_name: &str) -> Option<String> {
+        let mut q = VecDeque::new();
+        let mut seen = HashSet::new();
+        q.push_back(owner_fqcn.to_string());
+        seen.insert(owner_fqcn.to_string());
+        while let Some(cur) = q.pop_front() {
+            if let Some(fty) = self.class_field_types.get(&(cur.clone(), field_name.to_string())) {
+                return Some(fty.clone());
+            }
+            if let Some(parents) = self.direct_parents.get(&cur) {
+                for p in parents {
+                    if seen.insert(p.clone()) && seen.len() <= 16 {
+                        q.push_back(p.clone());
+                    }
+                }
+            }
         }
+        None
+    }
+
+    fn find_method_fids_for_fqcn(&self, fqcn: &str, method_name: &str, caller_fid: Option<usize>) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(ids) = self.by_fqcn_and_name.get(&(fqcn.to_string(), method_name.to_string())) {
+            for &id in ids {
+                if Some(id) != caller_fid && seen.insert(id) {
+                    out.push(id);
+                }
+            }
+        }
+        // Upward superclass/interface default-method lookup if not directly declared on `fqcn`
+        if out.is_empty() && method_name != "<init>" {
+            let mut q = VecDeque::new();
+            let mut visited_t = HashSet::new();
+            if let Some(ps) = self.direct_parents.get(fqcn) {
+                for p in ps {
+                    if visited_t.insert(p.clone()) {
+                        q.push_back(p.clone());
+                    }
+                }
+            }
+            while let Some(anc) = q.pop_front() {
+                if let Some(ids) = self.by_fqcn_and_name.get(&(anc.clone(), method_name.to_string())) {
+                    for &id in ids {
+                        if Some(id) != caller_fid && seen.insert(id) {
+                            out.push(id);
+                        }
+                    }
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+                if let Some(ps) = self.direct_parents.get(&anc) {
+                    for p in ps {
+                        if visited_t.len() < 16 && visited_t.insert(p.clone()) {
+                            q.push_back(p.clone());
+                        }
+                    }
+                }
+            }
+        }
+        // Downward CHA + RTA virtual dispatch across transitive subtypes!
+        let short_ty = fqcn.rsplit('.').next().unwrap_or(fqcn);
+        let should_try_subtypes = method_name != "<init>"
+            && !is_generic_jdk_polymorphic_noise(short_ty, method_name)
+            && (out.is_empty()
+                || self.abstract_or_interface_fqcns.contains(fqcn)
+                || self.transitive_subtypes.contains_key(fqcn));
+        if should_try_subtypes {
+            if let Some(subs) = self.transitive_subtypes.get(fqcn) {
+                let mut rta_live_fids = Vec::new();
+                let mut all_concrete_fids = Vec::new();
+                for sub_fq in subs {
+                    if let Some(ids) = self.by_fqcn_and_name.get(&(sub_fq.clone(), method_name.to_string())) {
+                        let is_rta = self.rta_instantiated_fqcns.contains(sub_fq);
+                        let is_abs = self.abstract_or_interface_fqcns.contains(sub_fq);
+                        for &id in ids {
+                            if Some(id) == caller_fid {
+                                continue;
+                            }
+                            if is_rta && !rta_live_fids.contains(&id) {
+                                rta_live_fids.push(id);
+                            }
+                            if !is_abs && !all_concrete_fids.contains(&id) {
+                                all_concrete_fids.push(id);
+                            }
+                        }
+                    }
+                }
+                let chosen = if !rta_live_fids.is_empty() {
+                    rta_live_fids
+                } else {
+                    all_concrete_fids
+                };
+                // Megamorphic cutoff (`<= 8` concrete targets) prevents AST-visitor explosion
+                if !chosen.is_empty() && chosen.len() <= 8 {
+                    if self.abstract_or_interface_fqcns.contains(fqcn) {
+                        out.clear();
+                        seen.clear();
+                    }
+                    for id in chosen {
+                        if seen.insert(id) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn unwrap_symbolic_type_fqcns(&self, caller: &LoweredFunction, hint: &str, depth: usize) -> Vec<String> {
+        if depth > 5 {
+            return Vec::new();
+        }
+        if hint.is_empty() || hint == "this" || hint == caller.class_name || hint == caller.fqcn {
+            return vec![caller.fqcn.clone()];
+        }
+        if let Some(inner) = hint.strip_prefix("__SUPER_OF__(").and_then(|s| s.strip_suffix(')')) {
+            let mut out = Vec::new();
+            for bfq in self.unwrap_symbolic_type_fqcns(caller, inner, depth + 1) {
+                if let Some(ps) = self.direct_parents.get(&bfq) {
+                    for p in ps {
+                        if !out.contains(p) {
+                            out.push(p.clone());
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        if let Some(inner) = hint.strip_prefix("__FLD_OF__(").and_then(|s| s.strip_suffix(')')) {
+            if let Some((base_h, fld_n)) = inner.rsplit_once('.') {
+                let mut out = Vec::new();
+                for bfq in self.unwrap_symbolic_type_fqcns(caller, base_h, depth + 1) {
+                    if let Some(fty) = self.lookup_field_type_on_hierarchy(&bfq, fld_n) {
+                        if !out.contains(&fty) {
+                            out.push(fty);
+                        }
+                    }
+                }
+                if out.is_empty() && (base_h == caller.fqcn || base_h == caller.class_name) {
+                    return self.unwrap_symbolic_type_fqcns(caller, fld_n, depth + 1);
+                }
+                return out;
+            }
+            return Vec::new();
+        }
+        if let Some(inner) = hint.strip_prefix("__RET_OF__(").and_then(|s| s.strip_suffix(')')) {
+            if let Some((base_h, meth_n)) = inner.rsplit_once('.') {
+                let mut out = Vec::new();
+                for bfq in self.unwrap_symbolic_type_fqcns(caller, base_h, depth + 1) {
+                    for mfid in self.find_method_fids_for_fqcn(&bfq, meth_n, None) {
+                        let mf = &self.funcs[mfid];
+                        if !mf.declared_return_type.is_empty() {
+                            let resolved_ret = resolve_type_in_context(
+                                &mf.declared_return_type,
+                                &mf.package_name,
+                                &mf.fqcn,
+                                &mf.imports,
+                                &self.known_type_fqcns,
+                                &self.type_fqcns_by_short,
+                            );
+                            if !resolved_ret.is_empty() && !out.contains(&resolved_ret) {
+                                out.push(resolved_ret);
+                            }
+                        }
+                    }
+                }
+                return out;
+            }
+            return Vec::new();
+        }
+
+        let mut cands = Vec::new();
         if hint.contains('.') {
             cands.push(hint.to_string());
+            if let Some((outer_p, inner_p)) = hint.split_once('.') {
+                if let Some(imp_outer) = caller.imports.get(outer_p) {
+                    let dc = format!("{imp_outer}${}", inner_p.replace('.', "$"));
+                    if !cands.contains(&dc) {
+                        cands.push(dc);
+                    }
+                }
+            }
             return cands;
         }
-        // 1. Nested inner class inside caller (`CSPBypassActivity` -> `new d(...)` => `pkg.CSPBypassActivity$d`)
         let outer_fqcn = caller.fqcn.split('$').next().unwrap_or(&caller.fqcn);
         cands.push(format!("{outer_fqcn}${hint}"));
         if caller.fqcn != outer_fqcn {
             cands.push(format!("{}${hint}", caller.fqcn));
         }
-        // 2. Explicit import in caller's file (`import b.a.a.m;`)
         if let Some(imp_fqcn) = caller.imports.get(hint) {
-            cands.push(imp_fqcn.clone());
+            if !cands.contains(imp_fqcn) {
+                cands.push(imp_fqcn.clone());
+            }
         }
-        // 3. Same-package sibling class (`pkg.Helper`)
         if !caller.package_name.is_empty() {
-            cands.push(format!("{}.{hint}", caller.package_name));
-        } else {
+            let sp = format!("{}.{hint}", caller.package_name);
+            if !cands.contains(&sp) {
+                cands.push(sp);
+            }
+        } else if !cands.contains(&hint.to_string()) {
             cands.push(hint.to_string());
+        }
+        if hint.len() >= 4 {
+            if let Some(list) = self.type_fqcns_by_short.get(hint) {
+                if list.len() == 1 && !cands.contains(&list[0]) {
+                    cands.push(list[0].clone());
+                }
+            }
         }
         cands
     }
@@ -4402,31 +5325,49 @@ impl GlobalIrIndex {
         }
 
         let target_m = if is_ctor { "<init>" } else { callee_name };
-        let short_hint = recv_hint.rsplit('.').next().unwrap_or(recv_hint);
-        let eff_short = if short_hint.is_empty() || short_hint == "this" {
+        let is_symbolic = recv_hint.starts_with("__");
+        let short_hint = if is_symbolic {
+            ""
+        } else {
+            recv_hint.rsplit('.').next().unwrap_or(recv_hint)
+        };
+        let eff_short = if !is_symbolic && (short_hint.is_empty() || short_hint == "this") {
             caller.class_name.rsplit('$').next().unwrap_or(&caller.class_name)
         } else {
             short_hint
         };
 
         // 1. Check JNI cross-language bridge (`Java native` -> `C Java_*` or `RegisterNatives sub_XXXX`)
-        if !is_ctor {
+        if !is_ctor && !eff_short.is_empty() {
             if let Some(&(cfid, _)) = self.jni_map.get(&(eff_short.to_string(), target_m.to_string())) {
                 return vec![(cfid, true)];
             }
         }
 
-        // 2. FQCN-exact resolution (inner class -> explicit import -> same package -> same class)
-        for fq_cand in self.resolve_java_target_fqcns(caller, recv_hint) {
-            if let Some(ids) = self.by_fqcn_and_name.get(&(fq_cand, target_m.to_string())) {
-                return ids.iter().map(|&id| (id, false)).collect();
+        // 2. FQCN + Superclass + CHA/RTA Polymorphic Subtype Resolution!
+        let mut out_pairs = Vec::new();
+        for fq_cand in self.unwrap_symbolic_type_fqcns(caller, recv_hint, 0) {
+            if is_ctor {
+                if let Some(ids) = self.by_fqcn_and_name.get(&(fq_cand, "<init>".to_string())) {
+                    return ids.iter().map(|&id| (id, false)).collect();
+                }
+                continue;
+            }
+            for id in self.find_method_fids_for_fqcn(&fq_cand, target_m, Some(caller_fid)) {
+                if !out_pairs.contains(&(id, false)) {
+                    out_pairs.push((id, false));
+                }
+            }
+            if !out_pairs.is_empty() {
+                return out_pairs;
             }
         }
 
-        // 3. Same-class fallback for unqualified intra-class calls (`F(...)`, `K(...)`)
-        if !is_ctor {
-            if let Some(ids) = self.by_fqcn_and_name.get(&(caller.fqcn.clone(), target_m.to_string())) {
-                return ids.iter().map(|&id| (id, false)).collect();
+        // 3. Same-class (and superclass / abstract template-method subtype) fallback for unqualified intra-class calls
+        if !is_ctor && (recv_hint.is_empty() || recv_hint == "this" || recv_hint == caller.fqcn || recv_hint == caller.class_name) {
+            let self_ids = self.find_method_fids_for_fqcn(&caller.fqcn, target_m, Some(caller_fid));
+            if !self_ids.is_empty() {
+                return self_ids.into_iter().map(|id| (id, false)).collect();
             }
         }
 
@@ -4809,6 +5750,7 @@ fn evaluate_function_ssa(
                         let mut origs = BTreeSet::new();
                         let mut g = GUARD_NONE;
                         let mut fn_targs = BTreeSet::new();
+                        let mut load_ctypes = BTreeSet::new();
                         let is_local_slot = base.is_some()
                             && (field.starts_with("key:") || field.starts_with("idx:") || field.starts_with("off_"));
 
@@ -4840,18 +5782,30 @@ fn evaluate_function_ssa(
                             };
                             if !eff_cls.is_empty() {
                                 origs.insert(Origin::ClassField(eff_cls.clone(), field.clone()));
+                                if let Some(xta_tys) = idx.xta_field_concrete_types.get(&(eff_cls.clone(), field.clone())) {
+                                    load_ctypes.extend(xta_tys.iter().cloned());
+                                }
                                 if f.is_serializable_cls && matches!(f.method_name.as_str(), "finalize" | "readObject" | "readResolve") {
                                     origs.insert(Origin::DirectSource(format!("serializable_field:{field}"), f.start_line));
                                 }
-                                if let Some((src_lbl, _wfid, wline, wg)) = global_tainted_fields.get(&(eff_cls, field.clone())) {
+                                if let Some((src_lbl, _wfid, wline, wg)) = global_tainted_fields.get(&(eff_cls.clone(), field.clone())) {
                                     origs.insert(Origin::DirectSource(src_lbl.clone(), *wline));
                                     g |= *wg;
+                                } else if let Some(parents) = idx.direct_parents.get(&eff_cls) {
+                                    for p_fq in parents {
+                                        if let Some((src_lbl, _wfid, wline, wg)) = global_tainted_fields.get(&(p_fq.clone(), field.clone())) {
+                                            origs.insert(Origin::DirectSource(src_lbl.clone(), *wline));
+                                            g |= *wg;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
                         facts[*dst] = SsaValFact {
                             origins: origs,
                             guards: g,
+                            concrete_types: load_ctypes,
                             fn_targets: fn_targs,
                             ..Default::default()
                         };
@@ -4912,22 +5866,40 @@ fn evaluate_function_ssa(
                         is_constructor,
                     } => {
                         if let Some(real_spec) = receiver_type_hint.strip_prefix("__GUARD_REFINE__:") {
-                            let mut sp = real_spec.split("::");
-                            let g_recv = sp.next().unwrap_or("");
-                            let g_callee = sp.next().unwrap_or(real_spec);
-                            let target_arg_idx = sp.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                            let mut rparts = real_spec.rsplitn(3, "::");
+                            let target_arg_idx = rparts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                            let g_callee = rparts.next().unwrap_or(callee_name.as_str());
+                            let g_recv = rparts.next().unwrap_or("");
                             if let (Some(d), Some(&av)) = (dst, args.first()) {
                                 let mut out_f = facts[av].clone();
-                                let cands = idx.resolve_callees(fid, g_recv, g_callee, false);
+                                let mut cands: Vec<(usize, bool)> = Vec::new();
+                                if f.lang == "java" {
+                                    if let Some(rv) = receiver {
+                                        for ct in &facts[*rv].concrete_types {
+                                            for pair in idx.resolve_callees(fid, ct, g_callee, false) {
+                                                if !cands.contains(&pair) {
+                                                    cands.push(pair);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if cands.is_empty() {
+                                    cands = idx.resolve_callees(fid, g_recv, g_callee, false);
+                                }
+                                let has_real = cands.iter().any(|&(cfid, _)| !idx.funcs[cfid].is_disabled_noop_stub);
                                 let mut must_gm: Option<GuardMask> = None;
-                                for (cfid, _) in &cands {
+                                for &(cfid, _) in &cands {
+                                    if has_real && idx.funcs[cfid].is_disabled_noop_stub {
+                                        continue;
+                                    }
                                     let mut cg_here = GUARD_NONE;
-                                    for &(gp_idx, gm) in &summaries[*cfid].param_guards {
+                                    for &(gp_idx, gm) in &summaries[cfid].param_guards {
                                         if gp_idx == target_arg_idx {
                                             cg_here |= gm;
                                         }
                                     }
-                                    for &(gp_idx, gm) in &summaries[*cfid].normal_exit_param_guards {
+                                    for &(gp_idx, gm) in &summaries[cfid].normal_exit_param_guards {
                                         if gp_idx == target_arg_idx {
                                             cg_here |= gm;
                                         }
@@ -4980,9 +5952,18 @@ fn evaluate_function_ssa(
                             ret_fact.concrete_types.insert(receiver_type_hint.clone());
                         }
                         let mut out_accum: Vec<(SsaValFact, bool)> = vec![(SsaValFact::default(), false); out_writes.len()];
-                        let mut post_call_param_guards: Option<HashMap<usize, GuardMask>> = None;
+                        let has_real_callee = callees.iter().any(|&(cfid, _)| !idx.funcs[cfid].is_disabled_noop_stub);
+                        let active_guard_callees: Vec<(usize, bool)> = callees
+                            .iter()
+                            .copied()
+                            .filter(|&(cfid, _)| !has_real_callee || !idx.funcs[cfid].is_disabled_noop_stub)
+                            .collect();
 
-                        for &(cfid_chk, is_jni_chk) in &callees {
+                        let mut post_call_param_guards: Option<HashMap<usize, GuardMask>> = None;
+                        let mut must_bool_param_guards: Option<HashMap<usize, GuardMask>> = None;
+                        let mut must_ret_callee_guard: Option<GuardMask> = None;
+
+                        for &(cfid_chk, is_jni_chk) in &active_guard_callees {
                             let csum_chk = &summaries[cfid_chk];
                             let ashift = if is_jni_chk { 2usize } else { 0usize };
                             let mut cur_map: HashMap<usize, GuardMask> = HashMap::new();
@@ -4998,6 +5979,34 @@ fn evaluate_function_ssa(
                                     .filter_map(|(k, v)| cur_map.get(&k).map(|&cv| (k, v & cv)))
                                     .filter(|&(_, m)| m != GUARD_NONE)
                                     .collect(),
+                            });
+
+                            let mut cur_bool_map: HashMap<usize, GuardMask> = HashMap::new();
+                            for &(gp_idx, gm) in &csum_chk.param_guards {
+                                if gp_idx >= ashift && gm != GUARD_NONE {
+                                    *cur_bool_map.entry(gp_idx - ashift).or_insert(GUARD_NONE) |= gm;
+                                }
+                            }
+                            must_bool_param_guards = Some(match must_bool_param_guards {
+                                None => cur_bool_map,
+                                Some(prev) => prev
+                                    .into_iter()
+                                    .filter_map(|(k, v)| cur_bool_map.get(&k).map(|&cv| (k, v & cv)))
+                                    .filter(|&(_, m)| m != GUARD_NONE)
+                                    .collect(),
+                            });
+
+                            let mut callee_ret_cg = GUARD_NONE;
+                            for &(p_idx, cg) in &csum_chk.param_to_ret {
+                                if p_idx >= ashift {
+                                    if let Some(&caller_arg_v) = args.get(p_idx - ashift) {
+                                        callee_ret_cg |= facts[caller_arg_v].guards | cg;
+                                    }
+                                }
+                            }
+                            must_ret_callee_guard = Some(match must_ret_callee_guard {
+                                None => callee_ret_cg,
+                                Some(prev) => prev & callee_ret_cg,
                             });
                         }
 
@@ -5027,32 +6036,38 @@ fn evaluate_function_ssa(
                             }
                         }
 
+                        if let Some(must_bmap) = must_bool_param_guards {
+                            for (caller_arg_idx, gm) in must_bmap {
+                                if let Some(&caller_arg_v) = args.get(caller_arg_idx) {
+                                    let af = &facts[caller_arg_v];
+                                    if !af.origins.is_empty() {
+                                        ret_fact.bool_guard_on_origins.push((af.origins.clone(), gm));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(must_rcg) = must_ret_callee_guard {
+                            if must_rcg != GUARD_NONE {
+                                ret_fact.guards |= must_rcg;
+                                let any_nonconst_arg = args.iter().any(|&av| !facts[av].is_const);
+                                if any_nonconst_arg && bb_is_feasible && bb.path_atoms.is_empty() && !any_sink_saw_unguarded_taint {
+                                    verified_fn_guards |= must_rcg;
+                                }
+                            }
+                        }
+
                         for (cfid, is_jni_hop) in callees {
                             let csum = &summaries[cfid];
                             let arg_shift = if is_jni_hop { 2usize } else { 0usize };
 
-                            // 1. Compose return summaries & 0-CFA concrete return types
+                            // 1. Compose return summaries & 0-CFA concrete return types (May-Union for origins!)
                             ret_fact.concrete_types.extend(csum.ret_concrete_types.iter().cloned());
-                            for &(p_idx, cg) in &csum.param_to_ret {
+                            for &(p_idx, _cg) in &csum.param_to_ret {
                                 if p_idx >= arg_shift {
                                     if let Some(&caller_arg_v) = args.get(p_idx - arg_shift) {
                                         let af = &facts[caller_arg_v];
                                         ret_fact.origins.extend(af.origins.iter().cloned());
-                                        ret_fact.guards |= af.guards | cg;
                                         ret_fact.taint_atoms.extend(af.taint_atoms.iter().cloned());
-                                        if cg != GUARD_NONE && !af.is_const && bb_is_feasible && bb.path_atoms.is_empty() && !any_sink_saw_unguarded_taint {
-                                            verified_fn_guards |= cg;
-                                        }
-                                    }
-                                }
-                            }
-                            for &(gp_idx, gm) in &csum.param_guards {
-                                if gp_idx >= arg_shift && gm != GUARD_NONE {
-                                    if let Some(&caller_arg_v) = args.get(gp_idx - arg_shift) {
-                                        let af = &facts[caller_arg_v];
-                                        if !af.origins.is_empty() {
-                                            ret_fact.bool_guard_on_origins.push((af.origins.clone(), gm));
-                                        }
                                     }
                                 }
                             }
@@ -6043,6 +7058,8 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         .collect();
 
     let mut funcs = Vec::new();
+    let mut all_type_decls: Vec<JavaTypeDecl> = Vec::new();
+    let mut raw_rta_insts: Vec<(String, HashMap<String, String>, String)> = Vec::new();
     let mut native_decls = Vec::new();
     let mut reg_natives = Vec::new();
     let mut has_any_java = false;
@@ -6055,6 +7072,8 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
             lf.func_id = funcs.len();
             funcs.push(lf);
         }
+        all_type_decls.extend(pf.type_decls);
+        raw_rta_insts.extend(pf.rta_raw_instantiations);
         if !pf.native_decls.is_empty() {
             has_any_java = true;
             native_decls.extend(pf.native_decls);
@@ -6186,12 +7205,284 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
     let total_ssa: usize = funcs.iter().map(|f| f.num_ssa_values).sum();
     let total_phis: usize = funcs.iter().map(|f| f.num_phis).sum();
 
+    // Build global Java/Kotlin CHA + RTA + XTA Field/Return-Type Tables (`v2.10.0`)
+    let mut known_type_fqcns: HashSet<String> = HashSet::new();
+    let mut type_fqcns_by_short: HashMap<String, Vec<String>> = HashMap::new();
+    for td in &all_type_decls {
+        if !td.fqcn.is_empty() {
+            known_type_fqcns.insert(td.fqcn.clone());
+            let leaf_short = td.short_name.rsplit('$').next().unwrap_or(&td.short_name).to_string();
+            let entry = type_fqcns_by_short.entry(leaf_short).or_default();
+            if !entry.contains(&td.fqcn) {
+                entry.push(td.fqcn.clone());
+            }
+            if td.short_name.contains('$') {
+                let entry2 = type_fqcns_by_short.entry(td.short_name.clone()).or_default();
+                if !entry2.contains(&td.fqcn) {
+                    entry2.push(td.fqcn.clone());
+                }
+            }
+        }
+    }
+    for f in &funcs {
+        if f.lang == "java" && !f.fqcn.is_empty() {
+            known_type_fqcns.insert(f.fqcn.clone());
+            let leaf_short = f.class_name.rsplit('$').next().unwrap_or(&f.class_name).to_string();
+            let entry = type_fqcns_by_short.entry(leaf_short).or_default();
+            if !entry.contains(&f.fqcn) {
+                entry.push(f.fqcn.clone());
+            }
+        }
+    }
+
+    let mut direct_parents: HashMap<String, Vec<String>> = HashMap::new();
+    let mut direct_children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut abstract_or_interface_fqcns: HashSet<String> = HashSet::new();
+    let mut class_field_types: HashMap<(String, String), String> = HashMap::new();
+    let mut raw_field_inits: HashMap<(String, String), Vec<String>> = HashMap::new();
+
+    for td in &all_type_decls {
+        if td.is_interface_or_abstract {
+            abstract_or_interface_fqcns.insert(td.fqcn.clone());
+        }
+        for sup_raw in &td.raw_supertypes {
+            let sup_fq = resolve_type_in_context(
+                sup_raw,
+                &td.package_name,
+                &td.fqcn,
+                &td.imports,
+                &known_type_fqcns,
+                &type_fqcns_by_short,
+            );
+            if !sup_fq.is_empty() && sup_fq != td.fqcn {
+                let p_list = direct_parents.entry(td.fqcn.clone()).or_default();
+                if !p_list.contains(&sup_fq) {
+                    p_list.push(sup_fq.clone());
+                }
+                let c_list = direct_children.entry(sup_fq).or_default();
+                if !c_list.contains(&td.fqcn) {
+                    c_list.push(td.fqcn.clone());
+                }
+            }
+        }
+        for (fld_n, (fty_raw, inits_raw)) in &td.fields {
+            let res_fty = resolve_type_in_context(
+                fty_raw,
+                &td.package_name,
+                &td.fqcn,
+                &td.imports,
+                &known_type_fqcns,
+                &type_fqcns_by_short,
+            );
+            if !res_fty.is_empty() {
+                class_field_types.insert((td.fqcn.clone(), fld_n.clone()), res_fty);
+            }
+            for init_raw in inits_raw {
+                let res_init = resolve_type_in_context(
+                    init_raw,
+                    &td.package_name,
+                    &td.fqcn,
+                    &td.imports,
+                    &known_type_fqcns,
+                    &type_fqcns_by_short,
+                );
+                if !res_init.is_empty() {
+                    let e = raw_field_inits.entry((td.fqcn.clone(), fld_n.clone())).or_default();
+                    if !e.contains(&res_init) {
+                        e.push(res_init);
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute transitive subtypes for every supertype in `direct_children`
+    let mut transitive_subtypes: HashMap<String, Vec<String>> = HashMap::new();
+    for base_fq in direct_children.keys() {
+        let mut subs = Vec::new();
+        let mut seen_s = HashSet::new();
+        let mut q = VecDeque::new();
+        seen_s.insert(base_fq.clone());
+        if let Some(ch_list) = direct_children.get(base_fq) {
+            for ch in ch_list {
+                if seen_s.insert(ch.clone()) {
+                    q.push_back(ch.clone());
+                }
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            subs.push(cur.clone());
+            if subs.len() >= 64 {
+                break;
+            }
+            if let Some(ch_list) = direct_children.get(&cur) {
+                for ch in ch_list {
+                    if seen_s.insert(ch.clone()) {
+                        q.push_back(ch.clone());
+                    }
+                }
+            }
+        }
+        if !subs.is_empty() {
+            transitive_subtypes.insert(base_fq.clone(), subs);
+        }
+    }
+
+    // Resolve RTA instantiated classes (`new Cls(...)`, anonymous classes, enums, Kotlin `object`, `.INSTANCE`)
+    let mut rta_instantiated_fqcns: HashSet<String> = HashSet::new();
+    for (raw_ty, imps, pkg_s) in &raw_rta_insts {
+        let resolved = resolve_type_in_context(
+            raw_ty,
+            pkg_s,
+            "",
+            imps,
+            &known_type_fqcns,
+            &type_fqcns_by_short,
+        );
+        if !resolved.is_empty() {
+            rta_instantiated_fqcns.insert(resolved);
+        }
+    }
+    // Also inspect lowered IR constructor calls + XTA `StoreField` concrete vs non-concrete writes!
+    let mut field_assigned_non_concrete: HashSet<(String, String)> = HashSet::new();
+    for f in &funcs {
+        if f.lang != "java" {
+            continue;
+        }
+        let mut val_new_types: HashMap<ValueId, Vec<String>> = HashMap::new();
+        let mut val_is_const: HashSet<ValueId> = HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::Const { dst } => {
+                        val_is_const.insert(*dst);
+                    }
+                    IrInst::Call {
+                        dst,
+                        receiver_type_hint,
+                        is_constructor: true,
+                        ..
+                    } => {
+                        let c_fq = resolve_type_in_context(
+                            receiver_type_hint,
+                            &f.package_name,
+                            &f.fqcn,
+                            &f.imports,
+                            &known_type_fqcns,
+                            &type_fqcns_by_short,
+                        );
+                        if !c_fq.is_empty() {
+                            rta_instantiated_fqcns.insert(c_fq.clone());
+                            if let Some(d) = dst {
+                                val_new_types.insert(*d, vec![c_fq]);
+                            }
+                        }
+                    }
+                    IrInst::LoadField {
+                        dst,
+                        owner_hint,
+                        field,
+                        ..
+                    } if field == "INSTANCE" && !owner_hint.is_empty() => {
+                        let c_fq = resolve_type_in_context(
+                            owner_hint,
+                            &f.package_name,
+                            &f.fqcn,
+                            &f.imports,
+                            &known_type_fqcns,
+                            &type_fqcns_by_short,
+                        );
+                        if !c_fq.is_empty() {
+                            rta_instantiated_fqcns.insert(c_fq.clone());
+                            val_new_types.insert(*dst, vec![c_fq]);
+                        }
+                    }
+                    IrInst::Copy { dst, srcs, .. } => {
+                        if !srcs.is_empty() && srcs.iter().all(|s| val_is_const.contains(s)) {
+                            val_is_const.insert(*dst);
+                        }
+                        let mut acc = Vec::new();
+                        let mut all_known = !srcs.is_empty();
+                        for s in srcs {
+                            if let Some(ts) = val_new_types.get(s) {
+                                for t in ts {
+                                    if !acc.contains(t) {
+                                        acc.push(t.clone());
+                                    }
+                                }
+                            } else if !val_is_const.contains(s) {
+                                all_known = false;
+                            }
+                        }
+                        if all_known && !acc.is_empty() {
+                            val_new_types.insert(*dst, acc);
+                        }
+                    }
+                    IrInst::StoreField {
+                        base,
+                        owner_hint,
+                        field,
+                        val,
+                        ..
+                    } => {
+                        let is_slot = base.is_some()
+                            && (field.starts_with("key:") || field.starts_with("idx:") || field.starts_with("off_"));
+                        if !is_slot {
+                            let target_fq = if base.is_none() || owner_hint.is_empty() || *owner_hint == f.class_name || *owner_hint == f.fqcn {
+                                f.fqcn.clone()
+                            } else {
+                                resolve_type_in_context(
+                                    owner_hint,
+                                    &f.package_name,
+                                    &f.fqcn,
+                                    &f.imports,
+                                    &known_type_fqcns,
+                                    &type_fqcns_by_short,
+                                )
+                            };
+                            if !target_fq.is_empty() {
+                                if let Some(ts) = val_new_types.get(val) {
+                                    let e = raw_field_inits.entry((target_fq, field.clone())).or_default();
+                                    for t in ts {
+                                        if !e.contains(t) {
+                                            e.push(t.clone());
+                                        }
+                                    }
+                                } else if !val_is_const.contains(val) {
+                                    field_assigned_non_concrete.insert((target_fq, field.clone()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut xta_field_concrete_types: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (k, v) in raw_field_inits {
+        if !field_assigned_non_concrete.contains(&k) && !v.is_empty() && v.len() <= 6 {
+            xta_field_concrete_types.insert(k, v);
+        }
+    }
+
+    let polymorphic_types_indexed = transitive_subtypes.len();
+
     let gidx = GlobalIrIndex {
         funcs,
         app_package: req.app_package.clone(),
         by_fqcn_and_name,
         by_cls_and_name,
         by_bare_name,
+        known_type_fqcns,
+        type_fqcns_by_short,
+        direct_parents,
+        transitive_subtypes,
+        abstract_or_interface_fqcns,
+        class_field_types,
+        xta_field_concrete_types,
+        rta_instantiated_fqcns,
         jni_map,
         jni_registered_c_funcs,
         has_any_java_files: has_any_java,
@@ -6202,10 +7493,18 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
     // Build global call adjacency for Tarjan SCC condensation
     let n_funcs = gidx.funcs.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_funcs];
+    let mut cha_rta_call_edges: usize = 0;
     for fid in 0..n_funcs {
         let mut seen_c = HashSet::new();
         let mut local_concrete_cls: Vec<String> = Vec::new();
         let mut called_methods: Vec<String> = Vec::new();
+        for (_, xta_vec) in &gidx.xta_field_concrete_types {
+            for xt in xta_vec {
+                if xt.starts_with(&gidx.funcs[fid].package_name) && !local_concrete_cls.contains(xt) && local_concrete_cls.len() < 12 {
+                    local_concrete_cls.push(xt.clone());
+                }
+            }
+        }
         for bb in &gidx.funcs[fid].blocks {
             for inst in &bb.insts {
                 match inst {
@@ -6230,12 +7529,26 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
                             called_methods.push(callee_name.clone());
                         }
                         let (eff_hint, eff_callee) = if let Some(spec) = receiver_type_hint.strip_prefix("__GUARD_REFINE__:") {
-                            spec.split_once("::").unwrap_or(("", spec))
+                            let mut rp = spec.rsplitn(3, "::");
+                            let _arg_i = rp.next();
+                            let cal = rp.next().unwrap_or(callee_name.as_str());
+                            let rcv = rp.next().unwrap_or("");
+                            (rcv, cal)
                         } else {
                             (receiver_type_hint.as_str(), callee_name.as_str())
                         };
-                        for (cfid, _) in gidx.resolve_callees(fid, eff_hint, eff_callee, *is_constructor) {
+                        let resolved = gidx.resolve_callees(fid, eff_hint, eff_callee, *is_constructor);
+                        let is_poly_site = !*is_constructor
+                            && (eff_hint.starts_with("__")
+                                || gidx
+                                    .unwrap_symbolic_type_fqcns(&gidx.funcs[fid], eff_hint, 0)
+                                    .iter()
+                                    .any(|fq| gidx.transitive_subtypes.contains_key(fq)));
+                        for (cfid, _) in resolved {
                             if cfid != fid && seen_c.insert(cfid) {
+                                if is_poly_site {
+                                    cha_rta_call_edges += 1;
+                                }
                                 adj[fid].push(cfid);
                             }
                         }
@@ -6341,6 +7654,8 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         findings_count: all_findings.len(),
         ssa_const_disproofs_count: all_disproofs.len(),
         verified_guard_functions_count: all_verified_guards.len(),
+        polymorphic_types_indexed,
+        cha_rta_call_edges,
     };
 
     let resp = IrSsaResp {
