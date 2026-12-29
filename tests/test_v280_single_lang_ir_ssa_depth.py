@@ -24,10 +24,10 @@ from hnuhound.rust_bridge import get_rust_backend_info
 
 class TestV280SingleLangIrSsaDepth(unittest.TestCase):
     def test_version_and_path_symbolic_capability(self) -> None:
-        self.assertIn(__version__, ("2.8.0", "2.9.0", "2.10.0", "2.11.0"))
+        self.assertIn(__version__, ("2.8.0", "2.9.0", "2.10.0", "2.12.0"))
         info = get_rust_backend_info()
         if info and info.get("available"):
-            self.assertIn(info.get("version"), ("2.8.0", "2.9.0", "2.10.0", "2.11.0"))
+            self.assertIn(info.get("version"), ("2.8.0", "2.9.0", "2.10.0", "2.12.0"))
             self.assertTrue(info.get("ir_ssa"))
             self.assertTrue(info.get("path_symbolic"))
 

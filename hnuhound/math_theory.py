@@ -1169,7 +1169,7 @@ def evaluate_hoare_k3_logic(
         name
         for name, pat in _EXPLICIT_VIOLATION_PATTERNS
         if pat.search(code)
-        and not (name == "sql_string_concat" and method_name in _SCHEMA_MIGRATION_METHODS)
+        and not (name == "sql_string_concat" and (method_name in _SCHEMA_MIGRATION_METHODS or bool(re.search(r"\b(?:sqlEscapeString|escapeSql)\s*\(", code))))
     ]
 
     # Android ContentProvider dynamic WHERE/selection concatenation or unvalidated SQLiteQueryBuilder forwarding
@@ -1267,7 +1267,12 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append(sv)
 
     # v2.6.0 (1) Jadx decompiled StringBuilder + Runtime.exec / ProcessBuilder OS command execution
-    if "command_exec" in signals and "escape" not in ssa_verified_guards and "StringBuilder" in code and ".append(" in code:
+    _unexp_unpierced_top = bool(
+        ctx.get("manifest_explicitly_unexported")
+        and not ctx.get("reachable_via_unvalidated_intent_router")
+        and "ir_ssa_cross_component_ipc_taint_to_sink" not in (ctx.get("ir_ssa_explicit_violations") or ())
+    )
+    if "command_exec" in signals and not _unexp_unpierced_top and "escape" not in ssa_verified_guards and "StringBuilder" in code and ".append(" in code:
         if re.search(r"\b(?:exec\s*\([^;\n]{0,80}toString\s*\(|ProcessBuilder\s*\()", code):
             if re.search(r"\b(?:getQueryParameter|getStringExtra|getData|getIntent|readLine)\b", code):
                 if not re.search(r"\b(?:sanitize|escape|allowlist|whitelist|Pattern\.matches)\b", code, re.IGNORECASE):
@@ -1362,7 +1367,11 @@ def evaluate_hoare_k3_logic(
                 or re.search(r"\b(?:getIntent|getData|getStringExtra|getQueryParameter|intent\s*\??\.\s*data|getText\s*\(\s*\))\b", code)
             )
             # Exclude constant literal `loadUrl("https://...")` or `loadUrl("file:///android_asset/...")`
-            has_non_literal_load = bool(
+            has_html_sanitizer = bool(
+                not re.search(r"\b(?:loadUrl|postUrl)\s*\(", code)
+                and re.search(r"\b(?:Jsoup\.clean|escapeHtml|escapeHtml4|htmlEncode)\s*\(", code)
+            )
+            has_non_literal_load = not has_html_sanitizer and bool(
                 re.search(r"""\b(?:loadUrl|loadData|loadDataWithBaseURL|postUrl)\s*\(\s*(?!["'])[A-Za-z_$]""", code)
             )
             is_explicitly_unexported_unrouted = bool(
@@ -1414,7 +1423,12 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("zip_slip_unvalidated_entry")
 
     # Java/Android Arbitrary File Write: dynamic String path/filename -> File/FileOutputStream without canonical guard
-    if "path" not in ssa_verified_guards and _has_arbitrary_file_write_flow(code):
+    _unexp_unpierced = bool(
+        ctx.get("manifest_explicitly_unexported")
+        and not is_routed_target
+        and "ir_ssa_cross_component_ipc_taint_to_sink" not in (ctx.get("ir_ssa_explicit_violations") or ())
+    )
+    if "path" not in ssa_verified_guards and not _unexp_unpierced and _has_arbitrary_file_write_flow(code):
         explicit_violations.append("java_arbitrary_file_write")
 
     # Android Intent Redirection + FLAG_GRANT_READ/WRITE_URI_PERMISSION without caller verification

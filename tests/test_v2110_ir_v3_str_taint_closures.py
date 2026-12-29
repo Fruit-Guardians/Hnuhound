@@ -12,7 +12,7 @@ from hnuhound.rust_bridge import get_rust_backend_info
 
 
 class TestV2110IrV3StrTaintClosures(unittest.TestCase):
-    """v2.11.0 IR v3 verification: StrAbstractVal, TaintProfile selective masking, and MakeClosure/CallbackEffect."""
+    """v2.12.0 IR v3 verification: StrAbstractVal, TaintProfile selective masking, and MakeClosure/CallbackEffect."""
 
     def _run_both_backends(self, root: Path) -> tuple[dict, dict]:
         res_rust = run_preprocess(root)
@@ -21,10 +21,10 @@ class TestV2110IrV3StrTaintClosures(unittest.TestCase):
         return res_rust, res_py
 
     def test_version_is_2_11_0(self) -> None:
-        self.assertEqual(hnuhound.__version__, "2.11.0")
+        self.assertEqual(hnuhound.__version__, "2.12.0")
         info = get_rust_backend_info()
         if info and info.get("available"):
-            self.assertEqual(info.get("version"), "2.11.0")
+            self.assertEqual(info.get("version"), "2.12.0")
 
     def test_str_abstract_val_url_host_lock_vs_subdomain_hijack_and_js_eval(self) -> None:
         with tempfile.TemporaryDirectory() as td:

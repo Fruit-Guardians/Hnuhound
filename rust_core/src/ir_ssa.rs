@@ -1,4 +1,4 @@
-//! v2.11.0 Single-Language Deep Micro-IR/CFG-SSA, StrAbstractVal, TaintProfile Selective Masking & MakeClosure/CallbackEffect Engine
+//! v2.12.0 Unified Cross-Component & Cross-JNI BoundaryContract + Third-Party External Library EIG Summary Inference Engine
 //! (`hnuhound_analyze_ir_ssa_json`).
 //!
 //! Designed specifically for real-world post-unpacking Android & native binary security auditing:
@@ -18,7 +18,7 @@ use crate::{from_c_str, strip_comments_preserve_lines, to_c_string_ptr};
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::raw::c_char;
 use std::path::Path;
@@ -225,8 +225,7 @@ pub type VulnClassMask = u32;
 pub type CharDangerMask = u32;
 
 const VULN_MASK_ALL: VulnClassMask = (1u32 << 11) - 1;
-const VULN_MASK_NUMERIC_ONLY: VulnClassMask =
-    (1u32 << (SinkKind::MemCopyLength as u32)) | (1u32 << (SinkKind::MemCopyUnboundedSrc as u32));
+const VULN_MASK_NUMERIC_ONLY: VulnClassMask = 1u32 << (SinkKind::MemCopyLength as u32);
 
 const CHAR_DANGER_NONE: CharDangerMask = 0;
 const CHAR_DANGER_PATH_SEP: CharDangerMask = 1 << 0;
@@ -236,12 +235,42 @@ const CHAR_DANGER_URL_SCHEME_HOST: CharDangerMask = 1 << 3;
 const CHAR_DANGER_HTML_JS: CharDangerMask = 1 << 4;
 const CHAR_DANGER_ALL: CharDangerMask = 0x1F;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct IntentExtraSlotFact {
+    origins: BTreeSet<Origin>,
+    guards: GuardMask,
+    vuln_mask: VulnClassMask,
+    char_mask: CharDangerMask,
+    url_host_locked: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StrAbstractVal {
     prefix: String,
     url_host_locked: bool,
     intent_component_locked: bool,
     intent_has_uri_grant: bool,
+    intent_target_cls: String,
+    intent_extra_slots: BTreeMap<String, IntentExtraSlotFact>,
+}
+
+fn extract_explicit_class_target(raw_arg: &str) -> Option<String> {
+    let t = raw_arg.trim();
+    let core = if let Some(c) = t.strip_suffix(".class") {
+        c.trim()
+    } else if let Some(c) = t.strip_suffix("::class.java") {
+        c.trim()
+    } else if let Some(c) = t.strip_suffix("::class") {
+        c.trim()
+    } else {
+        return None;
+    };
+    let short = core.rsplit('.').next().unwrap_or(core).rsplit('$').next().unwrap_or(core).trim();
+    if !short.is_empty() && short.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+        Some(short.to_string())
+    } else {
+        None
+    }
 }
 
 fn is_locked_http_url_prefix(s: &str) -> bool {
@@ -306,6 +335,20 @@ fn is_url_navigation_sink_api(sink_api: &str) -> bool {
 // 3. FFI Request / Response Schema
 // ============================================================================
 
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct ExternalSummarySpec {
+    #[serde(default)]
+    pub role: String, // "passthrough" | "sanitizer" | "validator" | "numeric_coercion" | "sink" | "kill"
+    #[serde(default)]
+    pub guards: Vec<String>,
+    #[serde(default)]
+    pub clear_chars: Vec<String>,
+    #[serde(default)]
+    pub sink_kind: String,
+    #[serde(default)]
+    pub sink_arg: usize,
+}
+
 #[derive(Deserialize)]
 struct IrSsaReq {
     source_root: String,
@@ -320,6 +363,35 @@ struct IrSsaReq {
     max_file_bytes: usize,
     #[serde(default = "default_max_hops")]
     max_hops: usize,
+    #[serde(default)]
+    external_summaries: HashMap<String, ExternalSummarySpec>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct BoundaryContractRecord {
+    pub contract_kind: String, // "android_intent_ipc" | "jni_java_to_native" | "jni_native_to_java_upcall" | "external_library_summary"
+    pub source_symbol: String,
+    pub target_symbol: String,
+    pub channel_keys: Vec<String>,
+    pub taint_profile: String,
+    pub guards_applied: Vec<String>,
+    pub status: String, // "violated" | "guarded_by_contract" | "discharged_by_profile" | "linked"
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ExternalEigSummaryRecord {
+    pub rank: usize,
+    pub external_symbol: String,
+    pub owner_type: String,
+    pub method_name: String,
+    pub arity: usize,
+    pub eig_bits: f64,
+    pub call_sites_count: usize,
+    pub affected_sink_paths: usize,
+    pub downstream_sinks: Vec<String>,
+    pub inferred_role: String,
+    pub prior_probs: [f64; 3],
+    pub suggested_contract: serde_json::Value,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -411,6 +483,74 @@ fn guard_mask_to_names(m: GuardMask) -> Vec<String> {
     out
 }
 
+fn guard_names_to_mask(names: &[String]) -> GuardMask {
+    let mut m = GUARD_NONE;
+    for n in names {
+        match n.as_str() {
+            "host" => m |= GUARD_HOST_DOMAIN,
+            "path" => m |= GUARD_PATH_CANONICAL,
+            "escape" => m |= GUARD_SHELL_SQL_ESCAPE,
+            "lower" => m |= GUARD_LOWER_BOUND,
+            "upper" => m |= GUARD_UPPER_BOUND,
+            "auth" => m |= GUARD_CALLER_AUTH,
+            _ => {}
+        }
+    }
+    m
+}
+
+fn char_names_to_mask(names: &[String]) -> CharDangerMask {
+    let mut m = CHAR_DANGER_NONE;
+    for n in names {
+        match n.as_str() {
+            "path_sep" => m |= CHAR_DANGER_PATH_SEP,
+            "shell_meta" => m |= CHAR_DANGER_SHELL_META,
+            "sql_quote" => m |= CHAR_DANGER_SQL_QUOTE,
+            "url_scheme_host" => m |= CHAR_DANGER_URL_SCHEME_HOST,
+            "html_js" => m |= CHAR_DANGER_HTML_JS,
+            "all" => m |= CHAR_DANGER_ALL,
+            _ => {}
+        }
+    }
+    m
+}
+
+fn parse_sink_kind_name(s: &str) -> Option<SinkKind> {
+    match s {
+        "command_exec" => Some(SinkKind::CommandExec),
+        "web_view_load" => Some(SinkKind::WebViewLoad),
+        "sql_raw" => Some(SinkKind::SqlRaw),
+        "path_file_io" => Some(SinkKind::PathFileIo),
+        "intent_redirect" => Some(SinkKind::IntentRedirect),
+        "deserialization" => Some(SinkKind::Deserialization),
+        "mem_copy_length" => Some(SinkKind::MemCopyLength),
+        "mem_copy_unbounded_src" => Some(SinkKind::MemCopyUnboundedSrc),
+        "dlopen_load" => Some(SinkKind::DlopenLoad),
+        "arbitrary_free" => Some(SinkKind::ArbitraryFree),
+        _ => None,
+    }
+}
+
+fn describe_taint_profile(vm: VulnClassMask, cm: CharDangerMask, host_locked: bool) -> String {
+    if host_locked {
+        "url_host_locked".to_string()
+    } else if vm == 0 {
+        "discharged_zero_vuln".to_string()
+    } else if (vm & !VULN_MASK_NUMERIC_ONLY) == 0 {
+        "numeric_only".to_string()
+    } else if cm == CHAR_DANGER_NONE {
+        "alnum_char_safe".to_string()
+    } else if (cm & CHAR_DANGER_HTML_JS) == 0 {
+        "html_escaped".to_string()
+    } else if (cm & CHAR_DANGER_SQL_QUOTE) == 0 {
+        "sql_escaped".to_string()
+    } else if (cm & CHAR_DANGER_PATH_SEP) == 0 {
+        "basename_only".to_string()
+    } else {
+        "full_untrusted_string".to_string()
+    }
+}
+
 #[derive(Serialize, Default, Clone, Debug)]
 pub struct IrSsaStats {
     pub functions_lowered: usize,
@@ -427,6 +567,10 @@ pub struct IrSsaStats {
     pub cha_rta_call_edges: usize,
     pub closures_lowered: usize,
     pub callback_summaries_inferred: usize,
+    pub boundary_contracts_verified: usize,
+    pub ipc_extra_pairs_matched: usize,
+    pub jni_upcalls_linked: usize,
+    pub external_eig_candidates_count: usize,
 }
 
 #[derive(Serialize)]
@@ -436,6 +580,8 @@ struct IrSsaResp {
     ssa_const_disproofs: Vec<SsaConstDisproof>,
     verified_guards: Vec<VerifiedFunctionGuards>,
     jni_links: Vec<JniLinkRecord>,
+    boundary_contracts: Vec<BoundaryContractRecord>,
+    external_eig_summaries: Vec<ExternalEigSummaryRecord>,
 }
 
 // ============================================================================
@@ -451,6 +597,7 @@ enum Origin {
     DirectSource(String, usize), // (source_api_label, line)
     ClassField(String, String),  // (class_name, field_name)
     ArgOffset(usize, String),    // (base_param_idx, field_or_byte_offset)
+    IntentExtra(String),         // exact Intent extra key or "__DATA_URI__"
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -524,13 +671,23 @@ enum IrInst {
         dst: ValueId,
         srcs: Vec<ValueId>,
         component_locked: bool,
+        target_cls: String,
+        data_uri_val: Option<ValueId>,
     },
     IntentMutate {
         dst: ValueId,
         base: ValueId,
+        extra_key: Option<String>,
         extra_val: Option<ValueId>,
         set_locked: Option<bool>,
+        set_target_cls: Option<String>,
         add_uri_grant: bool,
+    },
+    IntentExtraSource {
+        dst: ValueId,
+        raw_key: String,
+        label: String,
+        line: usize,
     },
     Param {
         dst: ValueId,
@@ -702,14 +859,14 @@ fn ir_patterns() -> &'static IrPatterns {
         )
         .unwrap(),
         kt_fun_decl: Regex::new(
-            r"(?m)^[ \t]*(?:@[A-Za-z_][\w.]*(?:\([^)\n]{0,120}\))?\s+)*(?:(?:public|protected|private|internal|open|override|final|suspend|inline)\s+)*fun\s+(?:<[^<>;{}\r\n]{1,80}>\s+)?([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)[^{;]{0,80}\{",
+            r"(?m)^[ \t]*(?:@[A-Za-z_]\w*(?:\([^)\n]*\))?\s*)*(?:(?:public|protected|private|internal|override|open|final|suspend|inline|operator|infix)\s+)*fun\s+(?:<[^>\n]+>\s*)?(?:[A-Za-z_$][\w$.<>?]*\.)?([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)\s*(?::\s*[A-Za-z_$][\w$.<>?,\s]{0,80}?)?\s*(?:\{|=\s*([^\n{]+))",
         )
         .unwrap(),
         kt_class_decl: Regex::new(r"\b(?:class|object|interface)\s+([A-Za-z_$][\w$]*)\b").unwrap(),
         // Matches IDA Hex-Rays JNIEnv vtable dereference:
         // `(*(__int64 (__fastcall **)(...))(*(_QWORD *)a1 + 1352LL))(a1, a3, 0LL)` or `(*(_DWORD *)(*a1 + 676))(...)`
         jni_vtable_call: Regex::new(
-            r"\(\s*\*\s*(?:\([^()]{0,140}\([^()]{0,140}\)\s*\([^()]{0,180}\)\s*\)|\(\s*(?:_QWORD|_DWORD|long|int|void)\s*\*\s*\*\s*\))?\s*\(\s*\*\s*(?:\(\s*(_QWORD|_DWORD|long|int|uint64_t|uint32_t)\s*\*\s*\))?\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)(?:[uUlL]{0,3})\s*\)\s*\)\s*\(([^;\n]{0,240})\)",
+            r#"\(\s*\*\s*(?:\([^()]{0,140}\([^()]{0,140}\)\s*\([^()]{0,180}\)\s*\)|\(\s*(?:_QWORD|_DWORD|long|int|void)\s*\*\s*\*\s*\))?\s*\(\s*\*\s*(?:\(\s*(_QWORD|_DWORD|long|int|uint64_t|uint32_t)\s*\*\s*\))?\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)(?:[uUlL]{0,3})\s*\)\s*\)\s*\(((?:"(?:\\.|[^"\\])*"|[^;\n"]){0,320})\)"#,
         )
         .unwrap(),
         fixed_array_decl: Regex::new(
@@ -815,8 +972,67 @@ struct SsaBuilder<'a> {
     normal_exit_param_vids: Vec<(Option<bool>, Vec<(usize, ValueId)>)>,
     positive_return_vals: Vec<ValueId>,
     has_throw_exit: bool,
+    jni_class_by_val: HashMap<ValueId, String>,
+    jni_mid_by_val: HashMap<ValueId, (String, String)>,
     // Maps SSA ValueId -> true if definitely a constant literal
     is_const_val: Vec<bool>,
+}
+
+fn strip_inline_code_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut in_q: u8 = 0;
+    while i < n {
+        let b = bytes[i];
+        if in_q != 0 {
+            if b == b'\\' && i + 1 < n {
+                let ch_len = s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                out.push_str(&s[i..i + ch_len]);
+                i += ch_len;
+                if i < n {
+                    let ch2_len = s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    out.push_str(&s[i..i + ch2_len]);
+                    i += ch2_len;
+                }
+                continue;
+            }
+            if b == in_q {
+                in_q = 0;
+            }
+            let ch_len = s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            out.push(' ');
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_q = b;
+        }
+        let ch_len = s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 impl<'a> SsaBuilder<'a> {
@@ -863,6 +1079,8 @@ impl<'a> SsaBuilder<'a> {
             normal_exit_param_vids: Vec::new(),
             positive_return_vals: Vec::new(),
             has_throw_exit: false,
+            jni_class_by_val: HashMap::new(),
+            jni_mid_by_val: HashMap::new(),
             is_const_val: Vec::new(),
         }
     }
@@ -1531,6 +1749,18 @@ impl<'a> SsaBuilder<'a> {
             break;
         }
 
+        static MUL_ADD_RE: OnceLock<Regex> = OnceLock::new();
+        let mul_add_re = MUL_ADD_RE.get_or_init(|| {
+            Regex::new(r"^([A-Za-z_]\w*)\s*\*\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*\s*\+\s*(0x[0-9A-Fa-f]+|\d+)[uUlL]*$").unwrap()
+        });
+        if let Some(ca) = mul_add_re.captures(s) {
+            let &vid = env.get(&ca[1])?;
+            let k = parse_int_any(&ca[2])? as u64;
+            let off = parse_int_any(&ca[3])? as i64;
+            if k >= 2 {
+                return Some((vid, k, off, true));
+            }
+        }
         if let Some(c) = mul_re.captures(s) {
             let (vname, k_str) = if let (Some(km), Some(vm)) = (c.get(1), c.get(2)) {
                 (vm.as_str(), km.as_str())
@@ -1646,6 +1876,21 @@ impl<'a> SsaBuilder<'a> {
                     let v = self.lower_expr_text(inner, cur_bb, &mut env, line);
                     if !inner.starts_with('!') {
                         self.positive_return_vals.push(v);
+                    }
+                    if !self.canonical_path_vars.is_empty()
+                        && !inner.starts_with('!')
+                        && inner.contains(".exists(")
+                        && inner.contains(".isFile(")
+                    {
+                        for cvar in &self.canonical_path_vars {
+                            if let Some(deps) = self.derived_from_vars.get(cvar) {
+                                for dv in deps {
+                                    if let Some(&gvid) = env.get(dv) {
+                                        self.returned_guard_checks.push((gvid, GUARD_PATH_CANONICAL));
+                                    }
+                                }
+                            }
+                        }
                     }
                     // Record if return expression itself tests a security guard on a parameter/variable
                     for (gvar, gt, gf) in self.extract_cond_guards(inner, &env) {
@@ -2107,6 +2352,16 @@ impl<'a> SsaBuilder<'a> {
         while core.starts_with('(') && core.ends_with(')') && matching_outer_parens(core) {
             core = core[1..core.len() - 1].trim();
         }
+        if t.contains("||") {
+            for disj in t.split("||") {
+                let dt = disj.trim();
+                if dt.starts_with('!') || dt.ends_with("== false") || dt.ends_with("== 0") {
+                    if let Some(found) = self.find_call_arg_vars_in_cond(dt, cur_bb, env, line) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
         let (recv_opt, callee, args_slice) = parse_top_level_call(core)?;
         if callee.is_empty() || matches!(callee.as_str(), "if" | "while" | "sizeof") {
             return None;
@@ -2124,6 +2379,11 @@ impl<'a> SsaBuilder<'a> {
             let at = a.trim();
             if env.contains_key(at) {
                 matched_args.push((idx_a, at.to_string()));
+            } else {
+                let root_v = at.split(['.', '?', '(']).next().unwrap_or("").trim();
+                if !root_v.is_empty() && env.contains_key(root_v) {
+                    matched_args.push((idx_a, root_v.to_string()));
+                }
             }
         }
         if !matched_args.is_empty() {
@@ -2306,6 +2566,7 @@ impl<'a> SsaBuilder<'a> {
             }
 
             if let Some((opt_type, var_name)) = parse_lhs_var_decl(lhs) {
+                let had_decl_type = opt_type.is_some();
                 let is_32bit_decl = opt_type
                     .as_deref()
                     .map(|ty| matches!(ty, "int" | "uint32_t" | "int32_t" | "_DWORD"))
@@ -2398,6 +2659,12 @@ impl<'a> SsaBuilder<'a> {
                 } else {
                     self.known_const_lits.remove(&var_name);
                 }
+                let was_local_var = self.local_var_types.contains_key(&var_name);
+                let is_bare_class_field = self.is_java
+                    && !had_decl_type
+                    && !self.param_idx_map.contains_key(&var_name)
+                    && !was_local_var
+                    && self.class_fields.contains_key(&var_name);
                 if let Some(rest) = rhs.strip_prefix("new ") {
                     let cname = rest
                         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$' && c != '.')
@@ -2407,11 +2674,56 @@ impl<'a> SsaBuilder<'a> {
                         .next()
                         .unwrap_or("");
                     if !cname.is_empty() {
-                        self.local_var_types.insert(var_name.clone(), cname.to_string());
+                        if !is_bare_class_field {
+                            self.local_var_types.insert(var_name.clone(), cname.to_string());
+                        }
                         self.local_constructed_vars.insert(var_name.clone());
                     }
                 }
-                self.bind_var(env, &var_name, final_v);
+                if is_bare_class_field {
+                    self.blocks[bb].insts.push(IrInst::StoreField {
+                        base: None,
+                        owner_hint: self.class_name.to_string(),
+                        field: var_name.clone(),
+                        val: final_v,
+                        line,
+                    });
+                }
+                // In C/IDA 64-bit pseudocode, pointers and JNI `jstring`/`jobject` handles are routinely
+                // stored in `long long` / `__int64` / `_QWORD` registers (and `T *p` has `*` in `lhs`).
+                let is_c_ptr_or_64bit_reg = !self.is_java
+                    && (lhs.contains('*')
+                        || lhs.contains("long")
+                        || lhs.contains("__int64")
+                        || lhs.contains("_QWORD")
+                        || lhs.contains("ptr"));
+                let is_prim_num_ty = !is_c_ptr_or_64bit_reg
+                    && self
+                        .local_var_types
+                        .get(&var_name)
+                        .map(|ty| {
+                            matches!(
+                                ty.as_str(),
+                                "int" | "long" | "short" | "byte" | "boolean" | "float" | "double" | "Int" | "Long" | "Short" | "Byte" | "Boolean" | "Float" | "Double" | "uint32_t" | "int32_t" | "_DWORD"
+                            )
+                        })
+                        .unwrap_or(false);
+                let bound_v = if is_prim_num_ty && !self.is_const_val[final_v] {
+                    let mv = self.alloc_val(false);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst: mv,
+                        src: final_v,
+                        keep_vuln_mask: VULN_MASK_NUMERIC_ONLY,
+                        clear_char_mask: CHAR_DANGER_ALL,
+                    });
+                    mv
+                } else {
+                    final_v
+                };
+                if let Some(&f_al) = self.alloc_formula_by_val.get(&final_v) {
+                    self.alloc_formula_by_val.insert(bound_v, f_al);
+                }
+                self.bind_var(env, &var_name, bound_v);
                 return;
             }
         }
@@ -2430,7 +2742,13 @@ impl<'a> SsaBuilder<'a> {
         line: usize,
     ) -> ValueId {
         let p = ir_patterns();
-        let mut expr = raw_expr.trim();
+        let stripped_comment_buf;
+        let mut expr = if raw_expr.contains("//") || raw_expr.contains("/*") {
+            stripped_comment_buf = strip_inline_code_comments(raw_expr);
+            stripped_comment_buf.trim()
+        } else {
+            raw_expr.trim()
+        };
         // Strip outer parentheses & simple C-style casts `(const char *)x`, `(Intent) x`
         loop {
             if expr.starts_with('(') && expr.ends_with(')') && matching_outer_parens(expr) {
@@ -2732,7 +3050,9 @@ impl<'a> SsaBuilder<'a> {
                     idx_b += 1;
                 }
                 if let Some(rp) = match_rp {
-                    if rp >= lp {
+                    let after_ctor = rest[rp + 1..].trim();
+                    let is_thread_start = rest[..lp].trim().ends_with("Thread") && (after_ctor.is_empty() || after_ctor == ".start()");
+                    if rp >= lp && (after_ctor.is_empty() || is_thread_start) {
                         let raw_cls = rest[..lp].trim();
                         let short_cls = raw_cls
                             .split('<')
@@ -2833,15 +3153,23 @@ impl<'a> SsaBuilder<'a> {
                             return td;
                         }
                         if short_cls == "Intent" {
-                            let comp_locked = arg_strs.iter().any(|a| {
-                                let at = a.trim();
-                                at.ends_with(".class") || at.ends_with("::class.java")
-                            });
+                            let target_cls = arg_strs
+                                .iter()
+                                .find_map(|a| extract_explicit_class_target(a))
+                                .unwrap_or_default();
+                            let comp_locked = !target_cls.is_empty();
+                            let data_uri_val = if !comp_locked && arg_vids.len() == 2 && !self.is_const_val[arg_vids[1]] {
+                                Some(arg_vids[1])
+                            } else {
+                                None
+                            };
                             let cp = self.alloc_val(!arg_vids.is_empty() && arg_vids.iter().all(|&v| self.is_const_val[v]));
                             self.blocks[bb].insts.push(IrInst::IntentInit {
                                 dst: cp,
                                 srcs: arg_vids,
                                 component_locked: comp_locked,
+                                target_cls,
+                                data_uri_val,
                             });
                             return cp;
                         }
@@ -2936,6 +3264,43 @@ impl<'a> SsaBuilder<'a> {
                 }
             }
 
+            if matches!(
+                callee_name.as_str(),
+                "getStringExtra"
+                    | "getIntExtra"
+                    | "getLongExtra"
+                    | "getShortExtra"
+                    | "getByteExtra"
+                    | "getBooleanExtra"
+                    | "getFloatExtra"
+                    | "getDoubleExtra"
+                    | "getCharSequenceExtra"
+                    | "getParcelableExtra"
+                    | "getSerializableExtra"
+                    | "getByteArrayExtra"
+                    | "getStringArrayExtra"
+            ) && !recv_is_local_carrier
+            {
+                let raw_k = arg_strs.first().map(|s| s.trim().to_string()).unwrap_or_default();
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::IntentExtraSource {
+                    dst,
+                    raw_key: raw_k,
+                    label: callee_name.clone(),
+                    line,
+                });
+                return dst;
+            }
+            if matches!(callee_name.as_str(), "getData" | "getDataString") && self.is_java {
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::IntentExtraSource {
+                    dst,
+                    raw_key: "__DATA_URI__".to_string(),
+                    label: callee_name.clone(),
+                    line,
+                });
+                return dst;
+            }
             if p.untrusted_source_call.is_match(&format!("{callee_name}(")) {
                 let dst = self.alloc_val(false);
                 self.blocks[bb].insts.push(IrInst::DirectSource {
@@ -3012,16 +3377,43 @@ impl<'a> SsaBuilder<'a> {
                 });
                 return dst;
             }
+            // Third-party root shell library sink (`com.topjohnwu.superuser.Shell.su(cmd)` / `Shell.sh(cmd)` / `Shell.cmd(cmd)`)
+            if self.is_java
+                && matches!(callee_name.as_str(), "su" | "sh" | "cmd")
+                && recv_opt
+                    .as_deref()
+                    .map(|r| r.trim() == "Shell" || r.trim().ends_with(".Shell"))
+                    .unwrap_or(false)
+            {
+                if let Some(&v0) = arg_vids.first() {
+                    self.blocks[bb].insts.push(IrInst::DirectSink {
+                        kind: SinkKind::CommandExec,
+                        tainted_val: v0,
+                        dst_buf: None,
+                        line,
+                        sink_api: format!("Shell.{callee_name}"),
+                    });
+                }
+                return self.alloc_val(false);
+            }
             if self.is_java && recv_opt.is_none() && callee_name == "Intent" {
-                let comp_locked = arg_strs.iter().any(|a| {
-                    let at = a.trim();
-                    at.ends_with(".class") || at.ends_with("::class.java")
-                });
+                let target_cls = arg_strs
+                    .iter()
+                    .find_map(|a| extract_explicit_class_target(a))
+                    .unwrap_or_default();
+                let comp_locked = !target_cls.is_empty();
+                let data_uri_val = if !comp_locked && arg_vids.len() == 2 && !self.is_const_val[arg_vids[1]] {
+                    Some(arg_vids[1])
+                } else {
+                    None
+                };
                 let dst = self.alloc_val(!arg_vids.is_empty() && arg_vids.iter().all(|&v| self.is_const_val[v]));
                 self.blocks[bb].insts.push(IrInst::IntentInit {
                     dst,
                     srcs: arg_vids,
                     component_locked: comp_locked,
+                    target_cls,
+                    data_uri_val,
                 });
                 return dst;
             }
@@ -3099,7 +3491,21 @@ impl<'a> SsaBuilder<'a> {
                     return dst;
                 }
             }
-            if matches!(callee_name.as_str(), "escapeHtml" | "escapeHtml4" | "htmlEncode") {
+            if matches!(callee_name.as_str(), "md5Hex" | "sha1Hex" | "sha256Hex" | "sha512Hex" | "encodeHexString" | "nameUUIDFromBytes") {
+                if let Some(&sv) = arg_vids.first() {
+                    let dst = self.alloc_val(self.is_const_val[sv]);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst,
+                        src: sv,
+                        keep_vuln_mask: 0,
+                        clear_char_mask: CHAR_DANGER_ALL,
+                    });
+                    return dst;
+                }
+            }
+            if matches!(callee_name.as_str(), "escapeHtml" | "escapeHtml4" | "escapeHtml3" | "htmlEncode")
+                || (callee_name == "clean" && recv_opt.as_deref().map(|r| r.trim().ends_with("Jsoup")).unwrap_or(false))
+            {
                 if let Some(&sv) = arg_vids.first() {
                     let dst = self.alloc_val(self.is_const_val[sv]);
                     self.blocks[bb].insts.push(IrInst::MaskTaint {
@@ -3107,6 +3513,32 @@ impl<'a> SsaBuilder<'a> {
                         src: sv,
                         keep_vuln_mask: VULN_MASK_ALL,
                         clear_char_mask: CHAR_DANGER_HTML_JS,
+                    });
+                    return dst;
+                }
+            }
+            if matches!(callee_name.as_str(), "sqlEscapeString" | "escapeSql") {
+                if let Some(&sv) = arg_vids.first() {
+                    let dst = self.alloc_val(self.is_const_val[sv]);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst,
+                        src: sv,
+                        keep_vuln_mask: VULN_MASK_ALL & !SinkKind::SqlRaw.vuln_bit(),
+                        clear_char_mask: CHAR_DANGER_SQL_QUOTE,
+                    });
+                    return dst;
+                }
+            }
+            if callee_name == "getName"
+                && recv_opt.as_deref().map(|r| r.trim().ends_with("FilenameUtils")).unwrap_or(false)
+            {
+                if let Some(&sv) = arg_vids.first() {
+                    let dst = self.alloc_val(self.is_const_val[sv]);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst,
+                        src: sv,
+                        keep_vuln_mask: VULN_MASK_ALL & !SinkKind::PathFileIo.vuln_bit(),
+                        clear_char_mask: CHAR_DANGER_PATH_SEP,
                     });
                     return dst;
                 }
@@ -3139,6 +3571,15 @@ impl<'a> SsaBuilder<'a> {
                 let add_uri_grant = matches!(callee_name.as_str(), "addFlags" | "setFlags")
                     && (arg_strs.iter().any(|s| s.contains("FLAG_GRANT_"))
                         || arg_vids.iter().any(|&v| !self.is_const_val[v]));
+                let set_target_cls = match callee_name.as_str() {
+                    "setClass" => arg_strs.get(1).and_then(|s| extract_explicit_class_target(s)),
+                    "setClassName" if arg_vids.iter().all(|&v| self.is_const_val[v]) => arg_strs
+                        .get(1)
+                        .and_then(|s| extract_string_lit(s))
+                        .map(|lit| lit.rsplit('.').next().unwrap_or(&lit).to_string()),
+                    "setClassName" | "setComponent" => Some(String::new()),
+                    _ => None,
+                };
                 let all_args_const = arg_vids.iter().all(|&v| self.is_const_val[v]);
                 let comp_taint_v = if set_locked == Some(false) {
                     arg_vids.iter().copied().find(|&v| !self.is_const_val[v])
@@ -3149,8 +3590,10 @@ impl<'a> SsaBuilder<'a> {
                 self.blocks[bb].insts.push(IrInst::IntentMutate {
                     dst,
                     base: r_v,
+                    extra_key: None,
                     extra_val: comp_taint_v,
                     set_locked,
+                    set_target_cls,
                     add_uri_grant,
                 });
                 if let Some(r_str) = recv_opt.as_deref() {
@@ -3177,12 +3620,15 @@ impl<'a> SsaBuilder<'a> {
                     }
                     let r_ty = self.local_var_types.get(r_str.trim()).map(|s| s.as_str()).unwrap_or("");
                     if callee_name == "putExtra" || r_ty == "Intent" {
+                        let raw_ek = arg_strs.first().map(|s| s.trim().to_string());
                         let dst = self.alloc_val(self.is_const_val[r_v] && self.is_const_val[arg_vids[1]]);
                         self.blocks[bb].insts.push(IrInst::IntentMutate {
                             dst,
                             base: r_v,
+                            extra_key: raw_ek,
                             extra_val: Some(arg_vids[1]),
                             set_locked: None,
+                            set_target_cls: None,
                             add_uri_grant: false,
                         });
                         if env.contains_key(r_str.trim()) {
@@ -3194,6 +3640,26 @@ impl<'a> SsaBuilder<'a> {
                 }
             }
 
+            if self.is_java && matches!(callee_name.as_str(), "setData" | "setDataAndType") && recv_vid.is_some() && !arg_vids.is_empty() {
+                let r_v = recv_vid.unwrap();
+                let dst = self.alloc_val(self.is_const_val[r_v] && self.is_const_val[arg_vids[0]]);
+                self.blocks[bb].insts.push(IrInst::IntentMutate {
+                    dst,
+                    base: r_v,
+                    extra_key: Some("__DATA_URI__".to_string()),
+                    extra_val: Some(arg_vids[0]),
+                    set_locked: None,
+                    set_target_cls: None,
+                    add_uri_grant: false,
+                });
+                if let Some(rname) = recv_opt.as_deref() {
+                    let rt = rname.trim();
+                    if env.contains_key(rt) {
+                        self.bind_var(env, rt, dst);
+                    }
+                }
+                return dst;
+            }
             if matches!(
                 callee_name.as_str(),
                 "append" | "putExtra" | "setData" | "replace" | "substring" | "trim"
@@ -3205,8 +3671,10 @@ impl<'a> SsaBuilder<'a> {
                     | "LODWORD" | "HIDWORD" | "LOWORD" | "LOBYTE" | "COERCE_UNSIGNED_INT64"
             ) {
                 let mut srcs = arg_vids.clone();
-                if let Some(rv) = recv_vid {
-                    srcs.push(rv);
+                if callee_name != "valueOf" {
+                    if let Some(rv) = recv_vid {
+                        srcs.push(rv);
+                    }
                 }
                 let all_c = !srcs.is_empty() && srcs.iter().all(|&v| self.is_const_val[v]);
                 let dst = self.alloc_val(all_c);
@@ -3333,8 +3801,9 @@ impl<'a> SsaBuilder<'a> {
                 let f_trim = fld_s.trim();
                 if matches!(b_trim, "intent" | "getIntent()") && matches!(f_trim, "data" | "dataString" | "extras") {
                     let dst = self.alloc_val(false);
-                    self.blocks[bb].insts.push(IrInst::DirectSource {
+                    self.blocks[bb].insts.push(IrInst::IntentExtraSource {
                         dst,
+                        raw_key: "__DATA_URI__".to_string(),
                         label: format!("intent.{f_trim}"),
                         line,
                     });
@@ -3384,7 +3853,35 @@ impl<'a> SsaBuilder<'a> {
             }
         }
 
-        // Fallback: aggregate referenced SSA variables in complex expression (e.g. `buf[i]`, `(a & 0xFF)`, Kotlin string template `"${x}"`)
+        // Kotlin interpolated string template `"cp -r \"${RootHelper.getCommandLineString(source)}\""`: lower inner `${...}` calls!
+        if self.is_java && expr.starts_with('"') && expr.contains("${") {
+            let mut interp_vids = Vec::new();
+            let mut scan_s = expr;
+            while let Some(ds_pos) = scan_s.find("${") {
+                if let Some(close_b) = find_matching_brace(&scan_s[ds_pos + 1..], 0) {
+                    let inner_e = &scan_s[ds_pos + 2..ds_pos + 1 + close_b];
+                    let iv = self.lower_expr_text(inner_e, bb, env, line);
+                    if !interp_vids.contains(&iv) {
+                        interp_vids.push(iv);
+                    }
+                    scan_s = &scan_s[ds_pos + 2 + close_b..];
+                } else {
+                    break;
+                }
+            }
+            if !interp_vids.is_empty() {
+                let all_c = interp_vids.iter().all(|&v| self.is_const_val[v]);
+                let dst = self.alloc_val(all_c);
+                self.blocks[bb].insts.push(IrInst::Copy {
+                    dst,
+                    srcs: interp_vids,
+                    add_guard: GUARD_NONE,
+                });
+                return dst;
+            }
+        }
+
+        // Fallback: aggregate referenced SSA variables in complex expression (e.g. `buf[i]`, `(a & 0xFF)`, Kotlin string template `"$x"`)
         let mut ref_vids = Vec::new();
         for cap in p.ident_tok.captures_iter(expr) {
             if let Some(&v) = env.get(&cap[1]) {
@@ -3487,6 +3984,56 @@ impl<'a> SsaBuilder<'a> {
                     return new_buf;
                 }
             }
+            // Reverse C/C++ -> Java JNI Upcall class/method resolution & invocation!
+            "FindClass" => {
+                let dst = self.alloc_val(true);
+                self.blocks[bb].insts.push(IrInst::Const { dst });
+                if let Some(cls_lit) = arg_strs.get(base_idx).and_then(|s| extract_string_lit(s)) {
+                    self.jni_class_by_val.insert(dst, cls_lit.replace('/', "."));
+                }
+                return dst;
+            }
+            "GetMethodID" | "GetStaticMethodID" => {
+                let dst = self.alloc_val(true);
+                self.blocks[bb].insts.push(IrInst::Const { dst });
+                let cls_fq = arg_vids
+                    .get(base_idx)
+                    .and_then(|cv| self.jni_class_by_val.get(cv).cloned())
+                    .unwrap_or_default();
+                if let Some(m_lit) = arg_strs.get(base_idx + 1).and_then(|s| extract_string_lit(s)) {
+                    self.jni_mid_by_val.insert(dst, (cls_fq, m_lit));
+                }
+                return dst;
+            }
+            "CallVoidMethod"
+            | "CallObjectMethod"
+            | "CallBooleanMethod"
+            | "CallIntMethod"
+            | "CallLongMethod"
+            | "CallStaticVoidMethod"
+            | "CallStaticObjectMethod"
+            | "CallStaticBooleanMethod"
+            | "CallStaticIntMethod"
+            | "CallStaticLongMethod" => {
+                if let Some(&mid_v) = arg_vids.get(base_idx + 1) {
+                    if let Some((jcls, jmeth)) = self.jni_mid_by_val.get(&mid_v).cloned() {
+                        let up_args: Vec<ValueId> = arg_vids.iter().skip(base_idx + 2).copied().collect();
+                        let dst = self.alloc_val(false);
+                        self.blocks[bb].insts.push(IrInst::Call {
+                            dst: Some(dst),
+                            receiver: None,
+                            receiver_type_hint: format!("__JNI_UPCALL__:{jcls}"),
+                            callee_name: jmeth,
+                            indirect_callee: None,
+                            args: up_args,
+                            out_writes: Vec::new(),
+                            line,
+                            is_constructor: false,
+                        });
+                        return dst;
+                    }
+                }
+            }
             _ => {}
         }
         let dst = self.alloc_val(false);
@@ -3568,7 +4115,7 @@ impl<'a> SsaBuilder<'a> {
                     });
                 }
             }
-            "startActivity" | "startActivityForResult" | "startService" | "sendBroadcast" => {
+            "startActivity" | "startActivityForResult" | "startService" | "startForegroundService" | "sendBroadcast" => {
                 if let Some(&iv) = args.first() {
                     self.blocks[bb].insts.push(IrInst::DirectSink {
                         kind: SinkKind::IntentRedirect,
@@ -3704,6 +4251,19 @@ fn is_jni_data_or_bridge_api(name: &str) -> bool {
             | "GetStringRegion"
             | "GetByteArrayRegion"
             | "NewStringUTF"
+            | "FindClass"
+            | "GetMethodID"
+            | "GetStaticMethodID"
+            | "CallVoidMethod"
+            | "CallObjectMethod"
+            | "CallBooleanMethod"
+            | "CallIntMethod"
+            | "CallLongMethod"
+            | "CallStaticVoidMethod"
+            | "CallStaticObjectMethod"
+            | "CallStaticBooleanMethod"
+            | "CallStaticIntMethod"
+            | "CallStaticLongMethod"
     )
 }
 
@@ -4189,7 +4749,15 @@ fn parse_top_level_call(expr: &str) -> Option<(Option<String>, String, &str)> {
     let lp = open_lp?;
     let head = t[..lp].trim();
     let args_slice = &t[lp + 1..t.len() - 1];
-    if head.is_empty() || (head.starts_with('(') && (!head.contains('.') || head.contains("->") || head.contains('*'))) {
+    let is_deref_arrow_call = head
+        .rsplit_once("->")
+        .map(|(_, m)| is_valid_ident(m.trim()))
+        .unwrap_or(false);
+    if head.is_empty()
+        || (head.starts_with('(')
+            && !is_deref_arrow_call
+            && (!head.contains('.') || head.contains("->") || head.contains('*')))
+    {
         return None;
     }
     if let Some((recv, meth)) = head.rsplit_once("->") {
@@ -4473,6 +5041,8 @@ struct PerFileIrExtract {
     type_decls: Vec<JavaTypeDecl>,
     rta_raw_instantiations: Vec<(String, HashMap<String, String>, String)>, // (raw_type, imports, pkg)
     native_decls: Vec<(String, String, String, String)>, // (fqcn, short_cls, method_name, rel_path)
+    native_param_types: Vec<(String, String, Vec<String>)>, // (short_cls, method_name, param_types)
+    string_consts: Vec<(String, String, String)>, // (short_cls, const_name, literal_val)
     reg_natives: Vec<(String, String, String, String, usize)>, // (jni_class_slash, java_method, c_func, rel_path, line)
 }
 
@@ -4643,7 +5213,29 @@ fn extract_file_ir(rel_path: &str, raw_text: &str) -> PerFileIrExtract {
         .unwrap_or("")
         .to_string();
 
-    // 1. Collect Java/Kotlin `native` / `external fun` declarations
+    // 1. Collect Java/Kotlin global string constants (`static final String` / `const val`) & `native` declarations
+    if matches!(ext.as_str(), "java" | "kt") && (norm.contains("String") || norm.contains("const ")) {
+        let clean_c = strip_comments_preserve_lines(&norm);
+        let default_cls_c = p
+            .kt_class_decl
+            .captures(&clean_c)
+            .map(|c| c[1].to_string())
+            .unwrap_or_else(|| file_stem.clone());
+        static STR_CONST_POOL_RE: OnceLock<Regex> = OnceLock::new();
+        let sc_re = STR_CONST_POOL_RE.get_or_init(|| {
+            Regex::new(
+                r#"(?m)(?:(?:public|protected|private|internal|static|final|const)\s+)+(?:String|val)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*String)?\s*=\s*"([^"\n]{1,120})""#,
+            )
+            .unwrap()
+        });
+        for sc in sc_re.captures_iter(&clean_c) {
+            out.string_consts.push((
+                default_cls_c.clone(),
+                sc[1].to_string(),
+                sc[2].to_string(),
+            ));
+        }
+    }
     if matches!(ext.as_str(), "java" | "kt") && (norm.contains("native ") || norm.contains("external ")) {
         let clean = strip_comments_preserve_lines(&norm);
         let default_cls = p
@@ -4658,6 +5250,26 @@ fn extract_file_ir(rel_path: &str, raw_text: &str) -> PerFileIrExtract {
         };
         for nc in p.java_native_decl.captures_iter(&clean) {
             if let Some(m) = nc.get(1).or_else(|| nc.get(3)) {
+                let praw = nc.get(2).or_else(|| nc.get(4)).map(|x| x.as_str()).unwrap_or("");
+                let mut p_tys = Vec::new();
+                for seg in split_top_level_args(praw) {
+                    let st = seg.trim();
+                    if st.is_empty() {
+                        continue;
+                    }
+                    let ty = if ext == "kt" && st.contains(':') {
+                        clean_java_type_ref(st.split(':').nth(1).unwrap_or(""))
+                    } else {
+                        let toks: Vec<&str> = st.split_whitespace().collect();
+                        if toks.len() >= 2 {
+                            clean_java_type_ref(toks[toks.len() - 2])
+                        } else {
+                            String::new()
+                        }
+                    };
+                    p_tys.push(ty);
+                }
+                out.native_param_types.push((default_cls.clone(), m.as_str().to_string(), p_tys));
                 out.native_decls.push((
                     fqcn.clone(),
                     default_cls.clone(),
@@ -5332,7 +5944,7 @@ fn lower_kotlin_or_fallback_file(
         static FB_RE: OnceLock<Regex> = OnceLock::new();
         FB_RE.get_or_init(|| {
             Regex::new(
-                r"(?m)^[ \t]*(?:(?:public|protected|private|static|final|synchronized)\s+)*[\w$.<>\[\]]+\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)[^{;]{0,80}\{",
+                r"(?m)^[ 	]*(?:(?:public|protected|private|static|final|synchronized)\s+)*[\w$.<>\[\]]+\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)[^{;]{0,80}\{",
             )
             .unwrap()
         })
@@ -5345,12 +5957,17 @@ fn lower_kotlin_or_fallback_file(
             continue;
         }
         let params_raw = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let ob = m0.end() - 1;
-        let Some(cb) = find_matching_brace(&clean, ob) else {
-            continue;
-        };
+        let single_expr_opt = if is_kt { cap.get(3).map(|m| m.as_str().trim()) } else { None };
         let start_line = byte_to_line_1based(&clean, m0.start());
-        let end_line = byte_to_line_1based(&clean, cb);
+        let (synth_body, end_line) = if let Some(sexpr) = single_expr_opt {
+            (format!("return {sexpr}"), byte_to_line_1based(&clean, m0.end()))
+        } else {
+            let ob = m0.end() - 1;
+            let Some(cb) = find_matching_brace(&clean, ob) else {
+                continue;
+            };
+            (clean[ob + 1..cb].to_string(), byte_to_line_1based(&clean, cb))
+        };
         let (params, param_types) = parse_params_with_types(params_raw, is_kt);
 
         let mut anns = Vec::new();
@@ -5360,8 +5977,13 @@ fn lower_kotlin_or_fallback_file(
 
         let mut decl_ret_ty = String::new();
         if is_kt {
-            if let Some(after_params) = m0.as_str().rsplit_once(')').map(|(_, r)| r) {
-                if let Some((_, rty_raw)) = after_params.trim_end_matches('{').split_once(':') {
+            let hdr_prefix = if single_expr_opt.is_some() {
+                m0.as_str().split('=').next().unwrap_or(m0.as_str())
+            } else {
+                m0.as_str().trim_end_matches('{')
+            };
+            if let Some(after_params) = hdr_prefix.rsplit_once(')').map(|(_, r)| r) {
+                if let Some((_, rty_raw)) = after_params.split_once(':') {
                     let rt = clean_java_type_ref(rty_raw);
                     if !matches!(rt.as_str(), "" | "Unit" | "Boolean" | "Int" | "Long") {
                         decl_ret_ty = rt;
@@ -5392,24 +6014,99 @@ fn lower_kotlin_or_fallback_file(
             env.insert(pname.clone(), vid);
         }
 
-        let body_lines = &clean[ob + 1..cb];
+        let raw_vec: Vec<&str> = synth_body.lines().collect();
+        let mut logical_stmts: Vec<(usize, String)> = Vec::with_capacity(raw_vec.len());
+        let mut idx_l = 0usize;
+        while idx_l < raw_vec.len() {
+            let start_off = idx_l;
+            let first_t = raw_vec[idx_l].trim();
+            if first_t.is_empty() {
+                idx_l += 1;
+                continue;
+            }
+            let is_ctrl_hdr = first_t.starts_with("if ")
+                || first_t.starts_with("if(")
+                || first_t.starts_with("while ")
+                || first_t.starts_with("while(")
+                || first_t.starts_with("for ")
+                || first_t.starts_with("for(")
+                || first_t.starts_with("when ")
+                || first_t.starts_with("when(");
+            let mut acc = first_t.to_string();
+            let count_p = |s: &str| -> i32 {
+                let mut d = 0i32;
+                let mut q = 0u8;
+                let bs = s.as_bytes();
+                let mut k = 0;
+                while k < bs.len() {
+                    let b = bs[k];
+                    if q != 0 {
+                        if b == b'\\' {
+                            k += 2;
+                            continue;
+                        }
+                        if b == q {
+                            q = 0;
+                        }
+                    } else {
+                        match b {
+                            b'"' | b'\'' => q = b,
+                            b'(' => d += 1,
+                            b')' => d -= 1,
+                            _ => {}
+                        }
+                    }
+                    k += 1;
+                }
+                d
+            };
+            if !is_ctrl_hdr {
+                let mut pdepth = count_p(&acc);
+                let mut joined_cnt = 0usize;
+                while pdepth > 0 && idx_l + 1 < raw_vec.len() && joined_cnt < 12 {
+                    let nxt = raw_vec[idx_l + 1].trim();
+                    if nxt == "{" || nxt == "}" {
+                        break;
+                    }
+                    idx_l += 1;
+                    joined_cnt += 1;
+                    if !nxt.is_empty() {
+                        acc.push(' ');
+                        acc.push_str(nxt);
+                        pdepth = count_p(&acc);
+                    }
+                }
+            }
+            logical_stmts.push((start_off, acc));
+            idx_l += 1;
+        }
+        let body_lines = synth_body.as_str();
         let mut cur_bb = 0usize;
-        for (off_idx, raw_ln) in body_lines.lines().enumerate() {
-            let ln_no = start_line + off_idx + 1;
-            let trimmed = raw_ln.trim();
+        for (off_idx, joined_ln) in logical_stmts {
+            let ln_no = if single_expr_opt.is_some() { start_line } else { start_line + off_idx + 1 };
+            let trimmed = joined_ln.trim();
             if trimmed.is_empty() || trimmed == "{" || trimmed == "}" {
                 continue;
             }
-            // Early-return Kotlin / fallback guard: `if (!guard(x)) return` or `val uri = intent.data ?: return`
+            // Early-return Kotlin / fallback guard: `if (!guard(x)) return` or multi-line `if (!guard(x)) { finish(); return }`
             if trimmed.starts_with("if ") || trimmed.starts_with("if(") {
                 let next_lines_throw = body_lines
                     .lines()
                     .skip(off_idx)
-                    .take(4)
+                    .take(5)
                     .any(|l| l.contains("throw "));
+                let next_lines_return = body_lines
+                    .lines()
+                    .skip(off_idx)
+                    .take(5)
+                    .any(|l| {
+                        let lt = l.trim();
+                        lt == "return" || lt.starts_with("return ") || lt.starts_with("return;") || lt.starts_with("return@")
+                    });
                 let next_lines_exit = trimmed.contains("return")
                     || trimmed.contains("throw ")
-                    || next_lines_throw;
+                    || next_lines_throw
+                    || next_lines_return;
                 if next_lines_throw {
                     builder.has_throw_exit = true;
                 }
@@ -5492,6 +6189,21 @@ fn lower_kotlin_or_fallback_file(
                 let rv = builder.lower_expr_text(expr_s, cur_bb, &mut env, ln_no);
                 if !expr_s.starts_with('!') {
                     builder.positive_return_vals.push(rv);
+                }
+                if !builder.canonical_path_vars.is_empty()
+                    && !expr_s.starts_with('!')
+                    && expr_s.contains(".exists(")
+                    && expr_s.contains(".isFile(")
+                {
+                    for cvar in &builder.canonical_path_vars {
+                        if let Some(deps) = builder.derived_from_vars.get(cvar) {
+                            for dv in deps {
+                                if let Some(&gvid) = env.get(dv) {
+                                    builder.returned_guard_checks.push((gvid, GUARD_PATH_CANONICAL));
+                                }
+                            }
+                        }
+                    }
                 }
                 for (gvar, gt, gf) in builder.extract_cond_guards(expr_s, &env) {
                     let gm = gt | gf;
@@ -5639,9 +6351,60 @@ struct FieldSinkPath {
     steps: Vec<IrWitnessStep>,
 }
 
+#[derive(Clone, Debug)]
+struct IntentKeySinkPath {
+    extra_key: String,
+    sink_kind: SinkKind,
+    sink_api: String,
+    guards: GuardMask,
+    hops: usize,
+    sink_func_id: usize,
+    sink_line: usize,
+    steps: Vec<IrWitnessStep>,
+}
+
+#[derive(Clone, Debug)]
+struct ParamIpcDispatch {
+    param_idx: usize,
+    target_cls: String,
+    extra_key: String,
+    guards: GuardMask,
+    vuln_mask: VulnClassMask,
+    char_mask: CharDangerMask,
+    url_host_locked: bool,
+    hops: usize,
+    steps: Vec<IrWitnessStep>,
+}
+
+#[derive(Clone, Debug)]
+struct ConcreteIpcDispatch {
+    entry_func_id: usize,
+    target_cls: String,
+    extra_key: String,
+    source_label: String,
+    source_line: usize,
+    guards: GuardMask,
+    vuln_mask: VulnClassMask,
+    char_mask: CharDangerMask,
+    url_host_locked: bool,
+    hops: usize,
+    steps: Vec<IrWitnessStep>,
+}
+
+#[derive(Clone, Debug)]
+struct ExternalCallObs {
+    ext_symbol: String,
+    owner_type: String,
+    method_name: String,
+    arity: usize,
+    sink_kind: Option<SinkKind>,
+    in_branch_guard: bool,
+}
+
 #[derive(Clone, Default, Debug)]
 struct FuncSummary {
     param_to_ret: Vec<(usize, GuardMask, VulnClassMask, CharDangerMask, StrAbstractVal)>,
+    ret_intent_target_cls: String,
     captured_to_ret: Vec<(String, GuardMask, VulnClassMask, CharDangerMask)>,
     source_to_ret: Vec<(String, usize, GuardMask, VulnClassMask, CharDangerMask)>,
     ret_concrete_types: BTreeSet<String>,
@@ -5656,6 +6419,8 @@ struct FuncSummary {
     param_to_arg_offset: Vec<(usize, usize, String, GuardMask, usize)>,
     param_to_sinks: Vec<ParamSinkPath>,
     field_to_sinks: Vec<FieldSinkPath>,
+    intent_key_to_sinks: Vec<IntentKeySinkPath>,
+    param_to_ipc_dispatches: Vec<ParamIpcDispatch>,
 }
 
 #[derive(Clone, Debug)]
@@ -5680,6 +6445,7 @@ struct SsaValFact {
     fn_targets: BTreeSet<usize>,
     closures: Vec<ClosureBinding>,
     bool_guard_on_origins: Vec<(BTreeSet<Origin>, GuardMask)>,
+    shadow_ext_calls: BTreeSet<(String, String, String, usize)>, // (ext_sym, owner, method, arity)
     has_partial_phi_guard: bool,
 }
 
@@ -5706,6 +6472,7 @@ impl Default for SsaValFact {
             fn_targets: BTreeSet::new(),
             closures: Vec::new(),
             bool_guard_on_origins: Vec::new(),
+            shadow_ext_calls: BTreeSet::new(),
             has_partial_phi_guard: false,
         }
     }
@@ -5957,13 +6724,60 @@ struct GlobalIrIndex {
     rta_instantiated_fqcns: HashSet<String>,
     // Maps `(java_short_cls, java_method)` -> `(c_func_id, binding_kind)`
     jni_map: HashMap<(String, String), (usize, String)>,
+    jni_numeric_c_params: HashMap<usize, HashSet<usize>>,
     jni_registered_c_funcs: HashSet<usize>,
+    string_consts: HashMap<String, String>,
+    external_summaries: HashMap<String, ExternalSummarySpec>,
     has_any_java_files: bool,
     exported_short_classes: HashSet<String>,
     unexported_short_classes: HashSet<String>,
 }
 
 impl GlobalIrIndex {
+    fn resolve_extra_key(&self, caller_cls: &str, raw_key: &str) -> String {
+        let rk = raw_key.trim();
+        if rk == "__DATA_URI__" {
+            return rk.to_string();
+        }
+        if let Some(lit) = extract_string_lit(rk) {
+            return lit;
+        }
+        if let Some(v) = self.string_consts.get(rk) {
+            return v.clone();
+        }
+        let short_r = rk.rsplit('.').next().unwrap_or(rk);
+        if let Some(v) = self.string_consts.get(&format!("{caller_cls}.{short_r}")) {
+            return v.clone();
+        }
+        if let Some(v) = self.string_consts.get(short_r) {
+            return v.clone();
+        }
+        rk.to_string()
+    }
+
+    fn lookup_external_summary(&self, caller: &LoweredFunction, recv_hint: &str, callee_name: &str) -> Option<(String, ExternalSummarySpec)> {
+        if self.external_summaries.is_empty() {
+            return None;
+        }
+        let clean_r = recv_hint.trim_start_matches("__").trim();
+        let fq_r = caller
+            .imports
+            .get(clean_r)
+            .cloned()
+            .unwrap_or_else(|| clean_r.to_string());
+        let short_r = fq_r.rsplit('.').next().unwrap_or(&fq_r);
+        for cand in [
+            format!("{fq_r}.{callee_name}"),
+            format!("{short_r}.{callee_name}"),
+            callee_name.to_string(),
+        ] {
+            if let Some(spec) = self.external_summaries.get(&cand) {
+                return Some((cand, spec.clone()));
+            }
+        }
+        None
+    }
+
     fn resolve_java_target_fqcns(&self, caller: &LoweredFunction, hint: &str) -> Vec<String> {
         self.unwrap_symbolic_type_fqcns(caller, hint, 0)
     }
@@ -6186,6 +7000,15 @@ impl GlobalIrIndex {
     fn resolve_callees(&self, caller_fid: usize, recv_hint: &str, callee_name: &str, is_ctor: bool) -> Vec<(usize, bool)> {
         let caller = &self.funcs[caller_fid];
         if caller.lang != "java" {
+            if let Some(j_cls) = recv_hint.strip_prefix("__JNI_UPCALL__:") {
+                let short_j = j_cls.rsplit('.').next().unwrap_or(j_cls);
+                if let Some(ids) = self.by_fqcn_and_name.get(&(j_cls.to_string(), callee_name.to_string())) {
+                    return ids.iter().map(|&id| (id, false)).collect();
+                }
+                if let Some(ids) = self.by_cls_and_name.get(&(short_j.to_string(), callee_name.to_string())) {
+                    return ids.iter().map(|&id| (id, false)).collect();
+                }
+            }
             if let Some(ids) = self.by_bare_name.get(callee_name) {
                 let c_ids: Vec<(usize, bool)> = ids
                     .iter()
@@ -6364,22 +7187,34 @@ fn evaluate_function_ssa(
     idx: &GlobalIrIndex,
     summaries: &[FuncSummary],
     global_tainted_fields: &HashMap<(String, String), (String, usize, usize, GuardMask)>,
+    global_intent_key_fields: &HashMap<(String, String), (String, GuardMask)>,
     max_hops: usize,
 ) -> (
     FuncSummary,
     Vec<(String, String, String, usize, usize, GuardMask)>,
+    Vec<(String, String, String, GuardMask)>,
     Vec<IrSsaFinding>,
     Option<SsaConstDisproof>,
     GuardMask,
+    Vec<ConcreteIpcDispatch>,
+    Vec<ExternalCallObs>,
+    Vec<BoundaryContractRecord>,
 ) {
     let f = &idx.funcs[fid];
     let mut facts: Vec<SsaValFact> = vec![SsaValFact::default(); f.num_ssa_values];
     let mut val_access_path: Vec<Option<(ValueId, String)>> = vec![None; f.num_ssa_values];
     let is_ext_entry = idx.is_external_entry_function(fid);
+    let is_explicitly_unexported_java = f.lang == "java"
+        && !is_ext_entry
+        && idx.unexported_short_classes.contains(f.class_name.split('$').next().unwrap_or(&f.class_name));
     let mut local_arg_offset_taint: HashMap<(ValueId, String), BTreeSet<Origin>> = HashMap::new();
     let mut local_arg_offset_fn_targets: HashMap<(ValueId, String), BTreeSet<usize>> = HashMap::new();
     let mut new_tainted_fields = Vec::new();
+    let mut new_intent_key_fields = Vec::new();
     let mut findings = Vec::new();
+    let mut ipc_dispatches = Vec::new();
+    let mut ext_call_obs = Vec::new();
+    let mut ext_contracts_fired = Vec::new();
     let mut any_sink_saw_taint = false;
     let mut any_sink_saw_unguarded_taint = false;
     let mut any_sink_present = false;
@@ -6481,12 +7316,33 @@ fn evaluate_function_ssa(
                     merged.vuln_class_mask = vuln_union;
                     merged.char_danger_mask = char_union;
                 }
+                let mut merged_target_cls = String::new();
+                let mut merged_slots: BTreeMap<String, IntentExtraSlotFact> = BTreeMap::new();
+                for &(pbb, iv) in &phi.incoming {
+                    if !is_atom_set_sat(&f.blocks[pbb].path_atoms) {
+                        continue;
+                    }
+                    merged.shadow_ext_calls.extend(facts[iv].shadow_ext_calls.iter().cloned());
+                    if merged_target_cls.is_empty() && !facts[iv].str_val.intent_target_cls.is_empty() {
+                        merged_target_cls = facts[iv].str_val.intent_target_cls.clone();
+                    }
+                    for (sk, sv_f) in &facts[iv].str_val.intent_extra_slots {
+                        let ent = merged_slots.entry(sk.clone()).or_default();
+                        ent.origins.extend(sv_f.origins.iter().cloned());
+                        ent.guards |= sv_f.guards;
+                        ent.vuln_mask |= sv_f.vuln_mask;
+                        ent.char_mask |= sv_f.char_mask;
+                        ent.url_host_locked &= sv_f.url_host_locked;
+                    }
+                }
                 if any_live_in {
                     merged.str_val = StrAbstractVal {
                         prefix: phi_prefix.unwrap_or_default(),
                         url_host_locked: all_host_locked,
                         intent_component_locked: all_intent_locked,
                         intent_has_uri_grant: any_uri_grant,
+                        intent_target_cls: if all_intent_locked { merged_target_cls } else { String::new() },
+                        intent_extra_slots: merged_slots,
                     };
                 }
                 merged.guards = first_tainted_guard.unwrap_or(GUARD_NONE);
@@ -6517,6 +7373,7 @@ fn evaluate_function_ssa(
                                 url_host_locked: host_locked,
                                 intent_component_locked: false,
                                 intent_has_uri_grant: false,
+                                ..Default::default()
                             },
                             ..Default::default()
                         };
@@ -6571,7 +7428,25 @@ fn evaluate_function_ssa(
                         dst,
                         srcs,
                         component_locked,
+                        target_cls,
+                        data_uri_val,
                     } => {
+                        let mut slots = BTreeMap::new();
+                        if let Some(du_v) = data_uri_val {
+                            let df = &facts[*du_v];
+                            if !df.is_const && !df.origins.is_empty() {
+                                slots.insert(
+                                    "__DATA_URI__".to_string(),
+                                    IntentExtraSlotFact {
+                                        origins: df.origins.clone(),
+                                        guards: df.guards,
+                                        vuln_mask: df.vuln_class_mask,
+                                        char_mask: df.char_danger_mask,
+                                        url_host_locked: df.str_val.url_host_locked,
+                                    },
+                                );
+                            }
+                        }
                         let mut out_f = SsaValFact {
                             is_const: !srcs.is_empty() && srcs.iter().all(|&s| facts[s].is_const),
                             vuln_class_mask: 0,
@@ -6581,6 +7456,8 @@ fn evaluate_function_ssa(
                                 url_host_locked: false,
                                 intent_component_locked: *component_locked,
                                 intent_has_uri_grant: false,
+                                intent_target_cls: target_cls.clone(),
+                                intent_extra_slots: slots,
                             },
                             ..Default::default()
                         };
@@ -6604,13 +7481,18 @@ fn evaluate_function_ssa(
                     IrInst::IntentMutate {
                         dst,
                         base,
+                        extra_key,
                         extra_val,
                         set_locked,
+                        set_target_cls,
                         add_uri_grant,
                     } => {
                         let mut out_f = facts[*base].clone();
                         if let Some(lock_v) = set_locked {
                             out_f.str_val.intent_component_locked = *lock_v;
+                        }
+                        if let Some(tcls_new) = set_target_cls {
+                            out_f.str_val.intent_target_cls = tcls_new.clone();
                         }
                         if *add_uri_grant {
                             out_f.str_val.intent_has_uri_grant = true;
@@ -6619,6 +7501,25 @@ fn evaluate_function_ssa(
                             let ef = &facts[*ev];
                             if !ef.is_const {
                                 out_f.is_const = false;
+                            }
+                            if let Some(raw_ek) = extra_key {
+                                let res_ek = idx.resolve_extra_key(&f.class_name, raw_ek);
+                                if !res_ek.is_empty() {
+                                    if ef.is_const || ef.origins.is_empty() {
+                                        out_f.str_val.intent_extra_slots.remove(&res_ek);
+                                    } else {
+                                        out_f.str_val.intent_extra_slots.insert(
+                                            res_ek,
+                                            IntentExtraSlotFact {
+                                                origins: ef.origins.clone(),
+                                                guards: ef.guards,
+                                                vuln_mask: ef.vuln_class_mask,
+                                                char_mask: ef.char_danger_mask,
+                                                url_host_locked: ef.str_val.url_host_locked,
+                                            },
+                                        );
+                                    }
+                                }
                             }
                             if (!out_f.str_val.intent_component_locked || out_f.str_val.intent_has_uri_grant)
                                 && !ef.origins.is_empty()
@@ -6630,6 +7531,37 @@ fn evaluate_function_ssa(
                             }
                         }
                         facts[*dst] = out_f;
+                    }
+                    IrInst::IntentExtraSource {
+                        dst,
+                        raw_key,
+                        label,
+                        line,
+                    } => {
+                        let mut origs = BTreeSet::new();
+                        let mut t_atoms = BTreeSet::new();
+                        if bb_is_feasible {
+                            let res_k = idx.resolve_extra_key(&f.class_name, raw_key);
+                            if !res_k.is_empty() {
+                                origs.insert(Origin::IntentExtra(res_k));
+                            }
+                            let root_short_cls = f.class_name.split('$').next().unwrap_or(&f.class_name);
+                            let allow_direct_intent_src = is_ext_entry
+                                || idx.exported_short_classes.contains(root_short_cls)
+                                || (idx.exported_short_classes.is_empty() && !is_explicitly_unexported_java);
+                            if allow_direct_intent_src {
+                                origs.insert(Origin::DirectSource(label.clone(), *line));
+                            }
+                            t_atoms.extend(bb.path_atoms.iter().cloned());
+                        }
+                        let is_num = is_numeric_source_api(label);
+                        facts[*dst] = SsaValFact {
+                            origins: origs,
+                            taint_atoms: t_atoms,
+                            vuln_class_mask: if is_num { VULN_MASK_NUMERIC_ONLY } else { VULN_MASK_ALL },
+                            char_danger_mask: if is_num { CHAR_DANGER_NONE } else { CHAR_DANGER_ALL },
+                            ..Default::default()
+                        };
                     }
                     IrInst::FuncRef { dst, fn_name } => {
                         let mut targets = BTreeSet::new();
@@ -6665,8 +7597,15 @@ fn evaluate_function_ssa(
                         if is_tainted_entry_param {
                             origs.insert(Origin::DirectSource(format!("param:{}", f.params.get(*pidx).cloned().unwrap_or_default()), f.start_line));
                         }
+                        let is_jni_num_p = idx
+                            .jni_numeric_c_params
+                            .get(&fid)
+                            .map(|s| s.contains(pidx))
+                            .unwrap_or(false);
                         facts[*dst] = SsaValFact {
                             origins: origs,
+                            vuln_class_mask: if is_jni_num_p { VULN_MASK_NUMERIC_ONLY } else { VULN_MASK_ALL },
+                            char_danger_mask: if is_jni_num_p { CHAR_DANGER_NONE } else { CHAR_DANGER_ALL },
                             ..Default::default()
                         };
                     }
@@ -6713,6 +7652,7 @@ fn evaluate_function_ssa(
                         let mut atoms_acc: Option<BTreeSet<PathAtom>> = None;
                         for &sv in srcs {
                             let sf = &facts[sv];
+                            out_f.shadow_ext_calls.extend(sf.shadow_ext_calls.iter().cloned());
                             out_f.concrete_types.extend(sf.concrete_types.iter().cloned());
                             out_f.fn_targets.extend(sf.fn_targets.iter().copied());
                             for cb in &sf.closures {
@@ -6853,15 +7793,33 @@ fn evaluate_function_ssa(
                                 if f.is_serializable_cls && matches!(f.method_name.as_str(), "finalize" | "readObject" | "readResolve") {
                                     origs.insert(Origin::DirectSource(format!("serializable_field:{field}"), f.start_line));
                                 }
-                                if let Some((src_lbl, _wfid, wline, wg)) = global_tainted_fields.get(&(eff_cls.clone(), field.clone())) {
-                                    origs.insert(Origin::DirectSource(src_lbl.clone(), *wline));
-                                    g |= *wg;
-                                } else if let Some(parents) = idx.direct_parents.get(&eff_cls) {
-                                    for p_fq in parents {
-                                        if let Some((src_lbl, _wfid, wline, wg)) = global_tainted_fields.get(&(p_fq.clone(), field.clone())) {
+                                if let Some((ik_name, ik_g)) = global_intent_key_fields.get(&(eff_cls.clone(), field.clone())) {
+                                    origs.insert(Origin::IntentExtra(ik_name.clone()));
+                                    g |= *ik_g;
+                                }
+                                let f_root_fq = f.fqcn.split('$').next().unwrap_or(&f.fqcn);
+                                let same_comp_writer = |wfid_chk: usize| -> bool {
+                                    let w_fq = &idx.funcs[wfid_chk].fqcn;
+                                    let w_root = w_fq.split('$').next().unwrap_or(w_fq);
+                                    w_root == f_root_fq
+                                        || idx.transitive_subtypes.get(w_root).map(|s| s.iter().any(|x| x == f_root_fq)).unwrap_or(false)
+                                        || idx.transitive_subtypes.get(f_root_fq).map(|s| s.iter().any(|x| x == w_root)).unwrap_or(false)
+                                };
+                                if f.enclosing_parent.is_none() {
+                                    if let Some((src_lbl, wfid, wline, wg)) = global_tainted_fields.get(&(eff_cls.clone(), field.clone())) {
+                                        if same_comp_writer(*wfid) {
                                             origs.insert(Origin::DirectSource(src_lbl.clone(), *wline));
                                             g |= *wg;
-                                            break;
+                                        }
+                                    } else if let Some(parents) = idx.direct_parents.get(&eff_cls) {
+                                        for p_fq in parents {
+                                            if let Some((src_lbl, wfid, wline, wg)) = global_tainted_fields.get(&(p_fq.clone(), field.clone())) {
+                                                if same_comp_writer(*wfid) {
+                                                    origs.insert(Origin::DirectSource(src_lbl.clone(), *wline));
+                                                    g |= *wg;
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -6903,6 +7861,11 @@ fn evaluate_function_ssa(
                                 idx.resolve_java_target_fqcns(f, owner_hint).into_iter().next().unwrap_or_else(|| owner_hint.clone())
                             };
                             for o in &vf.origins {
+                                if let Origin::IntentExtra(ik) = o {
+                                    if !eff_cls.is_empty() {
+                                        new_intent_key_fields.push((eff_cls.clone(), field.clone(), ik.clone(), vf.guards));
+                                    }
+                                }
                                 if let Origin::DirectSource(lbl, _) = o {
                                     if !eff_cls.is_empty() {
                                         new_tainted_fields.push((
@@ -7043,6 +8006,16 @@ fn evaluate_function_ssa(
                         let mut ret_fact = SsaValFact::default();
                         if *is_constructor && !receiver_type_hint.is_empty() {
                             ret_fact.concrete_types.insert(receiver_type_hint.clone());
+                            let short_ctor = receiver_type_hint.rsplit('.').next().unwrap_or(receiver_type_hint);
+                            if matches!(short_ctor, "Thread" | "HandlerThread") {
+                                for &av in args {
+                                    for cb in &facts[av].closures {
+                                        if !ret_fact.closures.contains(cb) {
+                                            ret_fact.closures.push(cb.clone());
+                                        }
+                                    }
+                                }
+                            }
                         }
                         let mut out_accum: Vec<(SsaValFact, bool)> = vec![(SsaValFact::default(), false); out_writes.len()];
                         let has_real_callee = callees.iter().any(|&(cfid, _)| !idx.funcs[cfid].is_disabled_noop_stub);
@@ -7417,10 +8390,32 @@ fn evaluate_function_ssa(
                                     ret_fact.closures.push(b);
                                 }
                             }
+                            if !csum.ret_intent_target_cls.is_empty() {
+                                ret_fact.str_val.intent_target_cls = csum.ret_intent_target_cls.clone();
+                                ret_fact.str_val.intent_component_locked = true;
+                            }
                             for (p_idx, _cg, vm, cm, sv) in &csum.param_to_ret {
                                 if *p_idx >= arg_shift {
                                     if let Some(&caller_arg_v) = args.get(*p_idx - arg_shift) {
                                         let af = &facts[caller_arg_v];
+                                        ret_fact.shadow_ext_calls.extend(af.shadow_ext_calls.iter().cloned());
+                                        if !sv.intent_target_cls.is_empty() {
+                                            ret_fact.str_val.intent_target_cls = sv.intent_target_cls.clone();
+                                        }
+                                        for (sk, slot_t) in &sv.intent_extra_slots {
+                                            if slot_t.origins.contains(&Origin::Param(*p_idx)) && !af.is_const && !af.origins.is_empty() {
+                                                ret_fact.str_val.intent_extra_slots.insert(
+                                                    sk.clone(),
+                                                    IntentExtraSlotFact {
+                                                        origins: af.origins.clone(),
+                                                        guards: af.guards | slot_t.guards,
+                                                        vuln_mask: af.vuln_class_mask & slot_t.vuln_mask,
+                                                        char_mask: af.char_danger_mask & slot_t.char_mask,
+                                                        url_host_locked: af.str_val.url_host_locked || slot_t.url_host_locked,
+                                                    },
+                                                );
+                                            }
+                                        }
                                         if !af.origins.is_empty() {
                                             saw_any_ret_flow = true;
                                             ret_vuln_union |= af.vuln_class_mask & *vm;
@@ -7431,6 +8426,43 @@ fn evaluate_function_ssa(
                                         }
                                         ret_fact.origins.extend(af.origins.iter().cloned());
                                         ret_fact.taint_atoms.extend(af.taint_atoms.iter().cloned());
+                                    }
+                                }
+                            }
+                            if emit_side_effects && bb_is_feasible {
+                                for pidisp in &csum.param_to_ipc_dispatches {
+                                    if pidisp.param_idx >= arg_shift && pidisp.hops + 1 < max_hops {
+                                        if let Some(&caller_arg_v) = args.get(pidisp.param_idx - arg_shift) {
+                                            let af = &facts[caller_arg_v];
+                                            if !af.is_const && !af.origins.is_empty() {
+                                                let hop_st = IrWitnessStep {
+                                                    symbol: idx.funcs[cfid].symbol.clone(),
+                                                    rel_path: f.rel_path.clone(),
+                                                    line: *line,
+                                                    role: "call_hop".to_string(),
+                                                    detail: format!("calls `{}` -> IPC `{}`", idx.funcs[cfid].symbol, pidisp.target_cls),
+                                                };
+                                                let mut dsteps = vec![hop_st];
+                                                dsteps.extend(pidisp.steps.clone());
+                                                for o in &af.origins {
+                                                    if let Origin::DirectSource(slbl, sline) = o {
+                                                        ipc_dispatches.push(ConcreteIpcDispatch {
+                                                            entry_func_id: fid,
+                                                            target_cls: pidisp.target_cls.clone(),
+                                                            extra_key: pidisp.extra_key.clone(),
+                                                            source_label: slbl.clone(),
+                                                            source_line: *sline,
+                                                            guards: af.guards | pidisp.guards,
+                                                            vuln_mask: af.vuln_class_mask & pidisp.vuln_mask,
+                                                            char_mask: af.char_danger_mask & pidisp.char_mask,
+                                                            url_host_locked: af.str_val.url_host_locked || pidisp.url_host_locked,
+                                                            hops: pidisp.hops + 1,
+                                                            steps: dsteps.clone(),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -7508,7 +8540,16 @@ fn evaluate_function_ssa(
                             if emit_side_effects && bb_is_feasible {
                                 for fsink in &csum.field_to_sinks {
                                     if fsink.is_arg_offset.is_none() && !fsink.owner_class.is_empty() {
-                                        if let Some((slbl, _wfid, sline, wg)) = global_tainted_fields.get(&(fsink.owner_class.clone(), fsink.field.clone())) {
+                                        if let Some((slbl, wfid, sline, wg)) = global_tainted_fields.get(&(fsink.owner_class.clone(), fsink.field.clone())) {
+                                            let f_root_fq = f.fqcn.split('$').next().unwrap_or(&f.fqcn);
+                                            let w_fq = &idx.funcs[*wfid].fqcn;
+                                            let w_root_fq = w_fq.split('$').next().unwrap_or(w_fq);
+                                            let same_comp = w_root_fq == f_root_fq
+                                                || idx.transitive_subtypes.get(w_root_fq).map(|s| s.iter().any(|x| x == f_root_fq)).unwrap_or(false)
+                                                || idx.transitive_subtypes.get(f_root_fq).map(|s| s.iter().any(|x| x == w_root_fq)).unwrap_or(false);
+                                            if !same_comp {
+                                                continue;
+                                            }
                                             let tot_g = *wg | fsink.guards;
                                             if (tot_g & fsink.sink_kind.required_guards()) == 0 && fsink.hops < max_hops {
                                                 let sink_fn = &idx.funcs[fsink.sink_func_id];
@@ -7651,7 +8692,7 @@ fn evaluate_function_ssa(
                                     any_sink_saw_unguarded_taint = true;
                                     for o in &af.origins {
                                         if let Origin::DirectSource(slbl, sline) = o {
-                                            let crosses_jni = is_jni_hop || psink.crosses_jni;
+                                            let crosses_jni = is_jni_hop || psink.crosses_jni || (f.lang != idx.funcs[cfid].lang);
                                             let via_fld = if slbl.contains(" -> ") {
                                                 Some(slbl.split(" -> ").nth(1).unwrap_or("").to_string())
                                             } else {
@@ -7716,12 +8757,193 @@ fn evaluate_function_ssa(
                             ret_fact.str_val.intent_component_locked = all_ret_intent_locked;
                             ret_fact.str_val.intent_has_uri_grant = any_ret_uri_grant;
                         }
+                        let had_no_resolved_callee = active_guard_callees.is_empty() && invoked_closure_bindings.is_empty();
+                        if had_no_resolved_callee && !*is_constructor {
+                            if let Some((matched_ext_key, ext_spec)) = idx.lookup_external_summary(f, receiver_type_hint, callee_name) {
+                                let g_ext = guard_names_to_mask(&ext_spec.guards);
+                                let c_ext = char_names_to_mask(&ext_spec.clear_chars);
+                                match ext_spec.role.as_str() {
+                                    "sink" => {
+                                        if let Some(sk) = parse_sink_kind_name(&ext_spec.sink_kind) {
+                                            if let Some(&sav) = args.get(ext_spec.sink_arg) {
+                                                let sf = &facts[sav];
+                                                if emit_side_effects && bb_is_feasible && !sf.is_const && !sf.origins.is_empty()
+                                                    && !is_sink_blocked_by_profile_or_lock(sf, sk, &matched_ext_key)
+                                                    && (sf.guards & sk.required_guards()) == 0
+                                                {
+                                                    ext_contracts_fired.push(BoundaryContractRecord {
+                                                        contract_kind: "external_library_summary".to_string(),
+                                                        source_symbol: f.symbol.clone(),
+                                                        target_symbol: matched_ext_key.clone(),
+                                                        channel_keys: vec![format!("arg{}", ext_spec.sink_arg)],
+                                                        taint_profile: describe_taint_profile(sf.vuln_class_mask, sf.char_danger_mask, sf.str_val.url_host_locked),
+                                                        guards_applied: Vec::new(),
+                                                        status: "violated".to_string(),
+                                                    });
+                                                    for o in &sf.origins {
+                                                        if let Origin::DirectSource(slbl, sline) = o {
+                                                            let chain = vec![
+                                                                IrWitnessStep {
+                                                                    symbol: f.symbol.clone(),
+                                                                    rel_path: f.rel_path.clone(),
+                                                                    line: *sline,
+                                                                    role: "entry_source".to_string(),
+                                                                    detail: format!("tainted source `{slbl}`"),
+                                                                },
+                                                                IrWitnessStep {
+                                                                    symbol: matched_ext_key.clone(),
+                                                                    rel_path: f.rel_path.clone(),
+                                                                    line: *line,
+                                                                    role: "external_library_sink".to_string(),
+                                                                    detail: format!("external summary sink `{matched_ext_key}`"),
+                                                                },
+                                                            ];
+                                                            findings.push(build_finding(f, f, sk, *line, 1, false, None, "external_summary_sink".to_string(), None, chain));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "validator" => {
+                                        if g_ext != GUARD_NONE && bb_is_feasible {
+                                            if !any_sink_saw_unguarded_taint && bb.path_atoms.is_empty() {
+                                                verified_fn_guards |= g_ext;
+                                            }
+                                            for &av in args {
+                                                if !facts[av].is_const {
+                                                    facts[av].guards |= g_ext;
+                                                    let vo = facts[av].origins.clone();
+                                                    if !vo.is_empty() && bb.path_atoms.is_empty() {
+                                                        for pvid in 0..av {
+                                                            if !facts[pvid].is_const && facts[pvid].origins == vo {
+                                                                facts[pvid].guards |= g_ext;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if emit_side_effects {
+                                                ext_contracts_fired.push(BoundaryContractRecord {
+                                                    contract_kind: "external_library_summary".to_string(),
+                                                    source_symbol: f.symbol.clone(),
+                                                    target_symbol: matched_ext_key.clone(),
+                                                    channel_keys: vec!["arg0".to_string()],
+                                                    taint_profile: "validated".to_string(),
+                                                    guards_applied: guard_mask_to_names(g_ext),
+                                                    status: "guarded_by_contract".to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    "sanitizer" | "passthrough" | "numeric_coercion" => {
+                                        let is_num_c = ext_spec.role == "numeric_coercion";
+                                        let mut comb_vm = 0;
+                                        let mut comb_cm = 0;
+                                        for &av in args.iter().chain(receiver.iter()) {
+                                            let af = &facts[av];
+                                            if !af.is_const && !af.origins.is_empty() {
+                                                for ao in &af.origins {
+                                                    match ao {
+                                                        Origin::DirectSource(slbl, sline) if !slbl.contains(" -> ") => {
+                                                            ret_fact.origins.insert(Origin::DirectSource(
+                                                                format!("{slbl} -> ext:{matched_ext_key}"),
+                                                                *sline,
+                                                            ));
+                                                        }
+                                                        other => {
+                                                            ret_fact.origins.insert(other.clone());
+                                                        }
+                                                    }
+                                                }
+                                                ret_fact.guards |= af.guards | g_ext;
+                                                comb_vm |= if is_num_c { af.vuln_class_mask & VULN_MASK_NUMERIC_ONLY } else { af.vuln_class_mask };
+                                                comb_cm |= if is_num_c { 0 } else { af.char_danger_mask & !c_ext };
+                                            }
+                                        }
+                                        ret_fact.vuln_class_mask = comb_vm;
+                                        ret_fact.char_danger_mask = comb_cm;
+                                        if g_ext != GUARD_NONE && bb_is_feasible && bb.path_atoms.is_empty() && !any_sink_saw_unguarded_taint {
+                                            verified_fn_guards |= g_ext;
+                                        }
+                                        if emit_side_effects && !ret_fact.origins.is_empty() {
+                                            ext_contracts_fired.push(BoundaryContractRecord {
+                                                contract_kind: "external_library_summary".to_string(),
+                                                source_symbol: f.symbol.clone(),
+                                                target_symbol: matched_ext_key.clone(),
+                                                channel_keys: vec!["ret".to_string()],
+                                                taint_profile: describe_taint_profile(comb_vm, comb_cm, false),
+                                                guards_applied: guard_mask_to_names(g_ext),
+                                                status: if g_ext != GUARD_NONE || c_ext != 0 || is_num_c { "guarded_by_contract".to_string() } else { "linked".to_string() },
+                                            });
+                                        }
+                                    }
+                                    "kill" => {
+                                        ret_fact = SsaValFact { is_const: true, vuln_class_mask: 0, char_danger_mask: 0, ..Default::default() };
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                // Track shadow provenance of unresolved third-party external library calls touching tainted args!
+                                let raw_oh = receiver_type_hint.trim();
+                                let clean_oh = raw_oh.trim_start_matches("__").trim();
+                                let ext_fq = f.imports.get(clean_oh).cloned().unwrap_or_else(|| clean_oh.to_string());
+                                let short_oh = ext_fq.rsplit('.').next().unwrap_or(&ext_fq);
+                                let is_third_party_owner = !raw_oh.starts_with("__")
+                                    && !ext_fq.is_empty()
+                                    && !ext_fq.starts_with("java.")
+                                    && !ext_fq.starts_with("javax.")
+                                    && !ext_fq.starts_with("kotlin.")
+                                    && !ext_fq.starts_with("android.")
+                                    && !ext_fq.starts_with("org.slf4j")
+                                    && !matches!(
+                                        short_oh,
+                                        "" | "this" | "String" | "StringBuilder" | "Object" | "Integer" | "Long" | "Boolean" | "Double" | "Float" | "Math" | "System" | "Runtime" | "ProcessBuilder" | "Thread" | "File" | "Files" | "Paths" | "URI" | "URL" | "Collections" | "Arrays" | "Objects" | "Optional" | "Stream" | "Intent" | "Uri" | "Bundle" | "Log" | "LOG" | "logger" | "Toast" | "Shell" | "DigestUtils" | "Hex" | "Jsoup" | "DatabaseUtils" | "StringEscapeUtils" | "FilenameUtils"
+                                    )
+                                    && !matches!(
+                                        callee_name.as_str(),
+                                        "equals" | "hashCode" | "toString" | "length" | "isEmpty" | "size" | "get" | "put" | "add" | "append" | "println" | "info" | "warn" | "debug" | "error"
+                                    );
+                                if is_third_party_owner {
+                                    let any_tainted_in_call = args
+                                        .iter()
+                                        .chain(receiver.iter())
+                                        .any(|&v| !facts[v].is_const && !facts[v].origins.is_empty());
+                                    if any_tainted_in_call {
+                                        let ext_sym = format!("{ext_fq}.{callee_name}");
+                                        ret_fact.shadow_ext_calls.insert((
+                                            ext_sym.clone(),
+                                            ext_fq.clone(),
+                                            callee_name.clone(),
+                                            args.len(),
+                                        ));
+                                        if emit_side_effects {
+                                            ext_call_obs.push(ExternalCallObs {
+                                                ext_symbol: ext_sym,
+                                                owner_type: ext_fq,
+                                                method_name: callee_name.clone(),
+                                                arity: args.len(),
+                                                sink_kind: None,
+                                                in_branch_guard: dst.is_none(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let Some(d) = dst {
-                            if ret_fact.origins.is_empty()
+                            let is_jdk_wrapper_ctor = *is_constructor
+                                && had_no_resolved_callee
                                 && matches!(
-                                    callee_name.as_str(),
-                                    "of" | "ofNullable" | "asList" | "singletonList" | "singleton" | "unmodifiableList" | "just" | "completedFuture" | "valueOf"
-                                )
+                                    receiver_type_hint.rsplit('.').next().unwrap_or(receiver_type_hint),
+                                    "File" | "StringBuilder" | "StringBuffer" | "String" | "URI" | "URL"
+                                );
+                            if ret_fact.origins.is_empty()
+                                && (is_jdk_wrapper_ctor
+                                    || matches!(
+                                        callee_name.as_str(),
+                                        "of" | "ofNullable" | "asList" | "singletonList" | "singleton" | "unmodifiableList" | "just" | "completedFuture" | "valueOf" | "fromJson" | "readValue" | "format"
+                                    ))
                             {
                                 for &av in args {
                                     if !facts[av].is_const && !facts[av].origins.is_empty() {
@@ -7737,7 +8959,7 @@ fn evaluate_function_ssa(
                                 if ret_fact.origins.is_empty()
                                     && matches!(
                                         callee_name.as_str(),
-                                        "getPath" | "getHost" | "getAuthority" | "getLastPathSegment" | "getExtras" | "getText" | "c_str" | "data" | "stream" | "parallelStream" | "iterator" | "orElse" | "toString" | "trim" | "strip" | "subscribeOn" | "observeOn"
+                                        "getPath" | "getAbsolutePath" | "getHost" | "getAuthority" | "getLastPathSegment" | "getExtras" | "getText" | "c_str" | "data" | "stream" | "parallelStream" | "iterator" | "orElse" | "toString" | "trim" | "strip" | "replace" | "replaceAll" | "replaceFirst" | "substring" | "toLowerCase" | "toUpperCase" | "concat" | "subscribeOn" | "observeOn"
                                     )
                                 {
                                     ret_fact.origins.extend(facts[*rv].origins.iter().cloned());
@@ -7768,6 +8990,52 @@ fn evaluate_function_ssa(
                         }
                         any_sink_present = true;
                         let tf = &facts[*tainted_val];
+                        if emit_side_effects
+                            && bb_is_feasible
+                            && *kind == SinkKind::IntentRedirect
+                            && !tf.str_val.intent_target_cls.is_empty()
+                            && !tf.str_val.intent_extra_slots.is_empty()
+                        {
+                            let tcls = &tf.str_val.intent_target_cls;
+                            for (ekey, slot_f) in &tf.str_val.intent_extra_slots {
+                                for o in &slot_f.origins {
+                                    if let Origin::DirectSource(slbl, sline) = o {
+                                        let step_send = IrWitnessStep {
+                                            symbol: f.symbol.clone(),
+                                            rel_path: f.rel_path.clone(),
+                                            line: *line,
+                                            role: "ipc_intent_send".to_string(),
+                                            detail: format!("dispatches `{sink_api}` -> `{tcls}` [extra `{ekey}`]"),
+                                        };
+                                        ipc_dispatches.push(ConcreteIpcDispatch {
+                                            entry_func_id: fid,
+                                            target_cls: tcls.clone(),
+                                            extra_key: ekey.clone(),
+                                            source_label: slbl.clone(),
+                                            source_line: *sline,
+                                            guards: slot_f.guards,
+                                            vuln_mask: slot_f.vuln_mask,
+                                            char_mask: slot_f.char_mask,
+                                            url_host_locked: slot_f.url_host_locked,
+                                            hops: 1,
+                                            steps: vec![step_send],
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if emit_side_effects && bb_is_feasible && !tf.shadow_ext_calls.is_empty() {
+                            for (esym, eown, emeth, ear) in &tf.shadow_ext_calls {
+                                ext_call_obs.push(ExternalCallObs {
+                                    ext_symbol: esym.clone(),
+                                    owner_type: eown.clone(),
+                                    method_name: emeth.clone(),
+                                    arity: *ear,
+                                    sink_kind: Some(*kind),
+                                    in_branch_guard: false,
+                                });
+                            }
+                        }
                         if tf.is_const || tf.origins.is_empty() {
                             continue;
                         }
@@ -7895,6 +9163,24 @@ fn evaluate_function_ssa(
         if let Terminator::Return(Some(rv), _rline) = bb.term {
             returned_vids.insert(rv);
             let rf = &facts[rv];
+            if !rf.str_val.intent_target_cls.is_empty() {
+                sum.ret_intent_target_cls = rf.str_val.intent_target_cls.clone();
+            }
+            for slot_f in rf.str_val.intent_extra_slots.values() {
+                for o in &slot_f.origins {
+                    if let Origin::Param(pidx) = o {
+                        if !sum.param_to_ret.iter().any(|(p, _, _, _, _)| *p == *pidx) {
+                            sum.param_to_ret.push((
+                                *pidx,
+                                slot_f.guards,
+                                slot_f.vuln_mask,
+                                slot_f.char_mask,
+                                rf.str_val.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
             sum.ret_concrete_types.extend(rf.concrete_types.iter().cloned());
             for cb in &rf.closures {
                 if !sum.ret_closures.contains(&cb.func_id) {
@@ -8104,8 +9390,63 @@ fn evaluate_function_ssa(
                     sink_api,
                 } => {
                     let tf = &facts[*tainted_val];
+                    if *kind == SinkKind::IntentRedirect
+                        && !tf.str_val.intent_target_cls.is_empty()
+                        && !tf.str_val.intent_extra_slots.is_empty()
+                    {
+                        let tcls = &tf.str_val.intent_target_cls;
+                        for (ekey, slot_f) in &tf.str_val.intent_extra_slots {
+                            for o in &slot_f.origins {
+                                if let Origin::Param(pidx) = o {
+                                    if sum.param_to_ipc_dispatches.len() < 12 {
+                                        sum.param_to_ipc_dispatches.push(ParamIpcDispatch {
+                                            param_idx: *pidx,
+                                            target_cls: tcls.clone(),
+                                            extra_key: ekey.clone(),
+                                            guards: slot_f.guards,
+                                            vuln_mask: slot_f.vuln_mask,
+                                            char_mask: slot_f.char_mask,
+                                            url_host_locked: slot_f.url_host_locked,
+                                            hops: 1,
+                                            steps: vec![IrWitnessStep {
+                                                symbol: f.symbol.clone(),
+                                                rel_path: f.rel_path.clone(),
+                                                line: *line,
+                                                role: "ipc_intent_send".to_string(),
+                                                detail: format!("dispatches `{sink_api}` -> `{tcls}` [extra `{ekey}`]"),
+                                            }],
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if tf.is_const || !are_atoms_compatible(&tf.taint_atoms, &bb.path_atoms) {
                         continue;
+                    }
+                    for o_ik in &tf.origins {
+                        if let Origin::IntentExtra(ek) = o_ik {
+                            if !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == *ek && x.sink_kind == *kind)
+                                && sum.intent_key_to_sinks.len() < 12
+                            {
+                                sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                    extra_key: ek.clone(),
+                                    sink_kind: *kind,
+                                    sink_api: sink_api.clone(),
+                                    guards: tf.guards,
+                                    hops: 0,
+                                    sink_func_id: fid,
+                                    sink_line: *line,
+                                    steps: vec![IrWitnessStep {
+                                        symbol: f.symbol.clone(),
+                                        rel_path: f.rel_path.clone(),
+                                        line: *line,
+                                        role: "sink".to_string(),
+                                        detail: format!("reaches `{sink_api}`"),
+                                    }],
+                                });
+                            }
+                        }
                     }
                     let mut dst_cap: Option<u64> = None;
                     let mut alloc_ovf: Option<(u64, i64)> = None;
@@ -8178,6 +9519,22 @@ fn evaluate_function_ssa(
                                         field: off_fld.clone(),
                                         is_arg_offset: Some(*base_p),
                                         sink_kind: *kind,
+                                        guards: tf.guards,
+                                        hops: 0,
+                                        sink_func_id: fid,
+                                        sink_line: *line,
+                                        steps: vec![step.clone()],
+                                    });
+                                }
+                            }
+                            Origin::IntentExtra(ek) => {
+                                if !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == *ek && x.sink_kind == *kind)
+                                    && sum.intent_key_to_sinks.len() < 12
+                                {
+                                    sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                        extra_key: ek.clone(),
+                                        sink_kind: *kind,
+                                        sink_api: sink_api.clone(),
                                         guards: tf.guards,
                                         hops: 0,
                                         sink_func_id: fid,
@@ -8301,6 +9658,22 @@ fn evaluate_function_ssa(
                                             }];
                                             ns.extend(psink.steps.clone());
                                             for o in &af.origins {
+                                                if let Origin::IntentExtra(ek) = o {
+                                                    if !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == *ek && x.sink_kind == psink.sink_kind)
+                                                        && sum.intent_key_to_sinks.len() < 12
+                                                    {
+                                                        sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                                            extra_key: ek.clone(),
+                                                            sink_kind: psink.sink_kind,
+                                                            sink_api: psink.sink_api.clone(),
+                                                            guards: af.guards | psink.guards,
+                                                            hops: psink.hops + 1,
+                                                            sink_func_id: psink.sink_func_id,
+                                                            sink_line: psink.sink_line,
+                                                            steps: ns.clone(),
+                                                        });
+                                                    }
+                                                }
                                                 if let Origin::Param(pidx) = o {
                                                     if !sum.param_to_sinks.iter().any(|x| x.param_idx == *pidx && x.sink_kind == psink.sink_kind)
                                                         && sum.param_to_sinks.len() < 12
@@ -8326,9 +9699,38 @@ fn evaluate_function_ssa(
                                     }
                                 }
                             }
+                            for ik_cb in &cb_sum.intent_key_to_sinks {
+                                if ik_cb.hops + 1 < max_hops
+                                    && !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == ik_cb.extra_key && x.sink_kind == ik_cb.sink_kind)
+                                    && sum.intent_key_to_sinks.len() < 12
+                                {
+                                    let mut nst = vec![IrWitnessStep {
+                                        symbol: idx.funcs[cb_b.func_id].symbol.clone(),
+                                        rel_path: f.rel_path.clone(),
+                                        line: *line,
+                                        role: "closure_call_hop".to_string(),
+                                        detail: format!("spawns closure `{}`", idx.funcs[cb_b.func_id].symbol),
+                                    }];
+                                    nst.extend(ik_cb.steps.clone());
+                                    sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                        extra_key: ik_cb.extra_key.clone(),
+                                        sink_kind: ik_cb.sink_kind,
+                                        sink_api: ik_cb.sink_api.clone(),
+                                        guards: ik_cb.guards,
+                                        hops: ik_cb.hops + 1,
+                                        sink_func_id: ik_cb.sink_func_id,
+                                        sink_line: ik_cb.sink_line,
+                                        steps: nst,
+                                    });
+                                }
+                            }
                             for fsink in &cb_sum.field_to_sinks {
                                 if fsink.is_arg_offset.is_none() && fsink.hops + 1 < max_hops {
+                                    let mut matched_local_cap = false;
                                     for (bname, borigs, bg, bvm, bcm) in &cb_b.captured_facts {
+                                        if bname == &fsink.field {
+                                            matched_local_cap = true;
+                                        }
                                         if bname == &fsink.field {
                                             let probe = SsaValFact {
                                                 vuln_class_mask: *bvm,
@@ -8347,6 +9749,22 @@ fn evaluate_function_ssa(
                                                 }];
                                                 ns.extend(fsink.steps.clone());
                                                 for o in borigs {
+                                                    if let Origin::IntentExtra(ek) = o {
+                                                        if !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == *ek && x.sink_kind == fsink.sink_kind)
+                                                            && sum.intent_key_to_sinks.len() < 12
+                                                        {
+                                                            sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                                                extra_key: ek.clone(),
+                                                                sink_kind: fsink.sink_kind,
+                                                                sink_api: String::new(),
+                                                                guards: *bg | fsink.guards,
+                                                                hops: fsink.hops + 1,
+                                                                sink_func_id: fsink.sink_func_id,
+                                                                sink_line: fsink.sink_line,
+                                                                steps: ns.clone(),
+                                                            });
+                                                        }
+                                                    }
                                                     if let Origin::Param(pidx) = o {
                                                         if !sum.param_to_sinks.iter().any(|x| x.param_idx == *pidx && x.sink_kind == fsink.sink_kind)
                                                             && sum.param_to_sinks.len() < 12
@@ -8371,6 +9789,29 @@ fn evaluate_function_ssa(
                                             }
                                         }
                                     }
+                                    if !matched_local_cap && !fsink.owner_class.is_empty() && sum.field_to_sinks.len() < 8 {
+                                        if !sum.field_to_sinks.iter().any(|x| x.is_arg_offset.is_none() && x.owner_class == fsink.owner_class && x.field == fsink.field && x.sink_kind == fsink.sink_kind) {
+                                            let mut ns = vec![IrWitnessStep {
+                                                symbol: idx.funcs[cb_b.func_id].symbol.clone(),
+                                                rel_path: f.rel_path.clone(),
+                                                line: *line,
+                                                role: "closure_call_hop".to_string(),
+                                                detail: format!("spawns closure `{}` reading `{}.{}`", idx.funcs[cb_b.func_id].symbol, fsink.owner_class, fsink.field),
+                                            }];
+                                            ns.extend(fsink.steps.clone());
+                                            sum.field_to_sinks.push(FieldSinkPath {
+                                                owner_class: fsink.owner_class.clone(),
+                                                field: fsink.field.clone(),
+                                                is_arg_offset: None,
+                                                sink_kind: fsink.sink_kind,
+                                                guards: fsink.guards,
+                                                hops: fsink.hops + 1,
+                                                sink_func_id: fsink.sink_func_id,
+                                                sink_line: fsink.sink_line,
+                                                steps: ns,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8380,6 +9821,65 @@ fn evaluate_function_ssa(
                         let csum = &summaries[cfid];
                         let arg_shift = if is_jni_hop { 2usize } else { 0usize };
                         for fsink in &csum.field_to_sinks {
+                            if fsink.is_arg_offset.is_none() && !fsink.owner_class.is_empty() && fsink.hops + 1 < max_hops {
+                                if let Some((_, _, ik_name, ik_g)) = new_intent_key_fields
+                                    .iter()
+                                    .rev()
+                                    .find(|(c, fld, _, _)| c == &fsink.owner_class && fld == &fsink.field)
+                                    .cloned()
+                                    .or_else(|| {
+                                        global_intent_key_fields
+                                            .get(&(fsink.owner_class.clone(), fsink.field.clone()))
+                                            .map(|(k, g)| (fsink.owner_class.clone(), fsink.field.clone(), k.clone(), *g))
+                                    })
+                                {
+                                    if !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == ik_name && x.sink_kind == fsink.sink_kind)
+                                        && sum.intent_key_to_sinks.len() < 12
+                                    {
+                                        let mut ik_steps = vec![IrWitnessStep {
+                                            symbol: idx.funcs[cfid].symbol.clone(),
+                                            rel_path: f.rel_path.clone(),
+                                            line: *line,
+                                            role: "field_reader_hop".to_string(),
+                                            detail: format!("calls `{}` reading `{}.{}`", idx.funcs[cfid].symbol, fsink.owner_class, fsink.field),
+                                        }];
+                                        ik_steps.extend(fsink.steps.clone());
+                                        sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                            extra_key: ik_name,
+                                            sink_kind: fsink.sink_kind,
+                                            sink_api: String::new(),
+                                            guards: fsink.guards | ik_g,
+                                            hops: fsink.hops + 1,
+                                            sink_func_id: fsink.sink_func_id,
+                                            sink_line: fsink.sink_line,
+                                            steps: ik_steps,
+                                        });
+                                    }
+                                }
+                            }
+                            if fsink.is_arg_offset.is_none() && !fsink.owner_class.is_empty() && fsink.hops + 1 < max_hops && sum.field_to_sinks.len() < 8 {
+                                if !sum.field_to_sinks.iter().any(|x| x.is_arg_offset.is_none() && x.owner_class == fsink.owner_class && x.field == fsink.field && x.sink_kind == fsink.sink_kind) {
+                                    let mut ns = vec![IrWitnessStep {
+                                        symbol: idx.funcs[cfid].symbol.clone(),
+                                        rel_path: f.rel_path.clone(),
+                                        line: *line,
+                                        role: "call_hop".to_string(),
+                                        detail: format!("calls `{}` reading `{}.{}`", idx.funcs[cfid].symbol, fsink.owner_class, fsink.field),
+                                    }];
+                                    ns.extend(fsink.steps.clone());
+                                    sum.field_to_sinks.push(FieldSinkPath {
+                                        owner_class: fsink.owner_class.clone(),
+                                        field: fsink.field.clone(),
+                                        is_arg_offset: None,
+                                        sink_kind: fsink.sink_kind,
+                                        guards: fsink.guards,
+                                        hops: fsink.hops + 1,
+                                        sink_func_id: fsink.sink_func_id,
+                                        sink_line: fsink.sink_line,
+                                        steps: ns,
+                                    });
+                                }
+                            }
                             if let Some(bp) = fsink.is_arg_offset {
                                 if bp >= arg_shift && fsink.hops + 1 < max_hops {
                                     if let Some(&bv) = args.get(bp - arg_shift) {
@@ -8536,7 +10036,84 @@ fn evaluate_function_ssa(
                                             });
                                         }
                                     }
+                                    Origin::IntentExtra(ek) => {
+                                        if !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == *ek && x.sink_kind == psink.sink_kind)
+                                            && sum.intent_key_to_sinks.len() < 12
+                                        {
+                                            sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                                extra_key: ek.clone(),
+                                                sink_kind: psink.sink_kind,
+                                                sink_api: psink.sink_api.clone(),
+                                                guards: comb_g,
+                                                hops: psink.hops + 1,
+                                                sink_func_id: psink.sink_func_id,
+                                                sink_line: psink.sink_line,
+                                                steps: next_steps.clone(),
+                                            });
+                                        }
+                                    }
                                     _ => {}
+                                }
+                            }
+                        }
+                        if idx.funcs[cfid].class_name == f.class_name {
+                            for ik_c in &csum.intent_key_to_sinks {
+                                if ik_c.hops + 1 < max_hops
+                                    && !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == ik_c.extra_key && x.sink_kind == ik_c.sink_kind)
+                                    && sum.intent_key_to_sinks.len() < 12
+                                {
+                                    let mut nst = vec![IrWitnessStep {
+                                        symbol: idx.funcs[cfid].symbol.clone(),
+                                        rel_path: f.rel_path.clone(),
+                                        line: *line,
+                                        role: "call_hop".to_string(),
+                                        detail: format!("calls `{}`", idx.funcs[cfid].symbol),
+                                    }];
+                                    nst.extend(ik_c.steps.clone());
+                                    sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                        extra_key: ik_c.extra_key.clone(),
+                                        sink_kind: ik_c.sink_kind,
+                                        sink_api: ik_c.sink_api.clone(),
+                                        guards: ik_c.guards,
+                                        hops: ik_c.hops + 1,
+                                        sink_func_id: ik_c.sink_func_id,
+                                        sink_line: ik_c.sink_line,
+                                        steps: nst,
+                                    });
+                                }
+                            }
+                        }
+                        for pidisp in &csum.param_to_ipc_dispatches {
+                            if pidisp.param_idx >= arg_shift && pidisp.hops + 1 < max_hops {
+                                if let Some(&av) = args.get(pidisp.param_idx - arg_shift) {
+                                    let af = &facts[av];
+                                    if !af.is_const {
+                                        let mut nst = vec![IrWitnessStep {
+                                            symbol: idx.funcs[cfid].symbol.clone(),
+                                            rel_path: f.rel_path.clone(),
+                                            line: *line,
+                                            role: "call_hop".to_string(),
+                                            detail: format!("forwards to `{}` -> IPC `{}`", idx.funcs[cfid].symbol, pidisp.target_cls),
+                                        }];
+                                        nst.extend(pidisp.steps.clone());
+                                        for o in &af.origins {
+                                            if let Origin::Param(pidx) = o {
+                                                if sum.param_to_ipc_dispatches.len() < 12 {
+                                                    sum.param_to_ipc_dispatches.push(ParamIpcDispatch {
+                                                        param_idx: *pidx,
+                                                        target_cls: pidisp.target_cls.clone(),
+                                                        extra_key: pidisp.extra_key.clone(),
+                                                        guards: af.guards | pidisp.guards,
+                                                        vuln_mask: af.vuln_class_mask & pidisp.vuln_mask,
+                                                        char_mask: af.char_danger_mask & pidisp.char_mask,
+                                                        url_host_locked: af.str_val.url_host_locked || pidisp.url_host_locked,
+                                                        hops: pidisp.hops + 1,
+                                                            steps: nst.clone(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8569,7 +10146,7 @@ fn evaluate_function_ssa(
         None
     };
 
-    (sum, new_tainted_fields, findings, disproof, verified_fn_guards)
+    (sum, new_tainted_fields, new_intent_key_fields, findings, disproof, verified_fn_guards, ipc_dispatches, ext_call_obs, ext_contracts_fired)
 }
 
 fn describe_guard_gap(guards: GuardMask, partial_phi: bool, sink_kind: SinkKind) -> String {
@@ -8680,6 +10257,8 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
     let mut all_type_decls: Vec<JavaTypeDecl> = Vec::new();
     let mut raw_rta_insts: Vec<(String, HashMap<String, String>, String)> = Vec::new();
     let mut native_decls = Vec::new();
+    let mut native_param_types_all = Vec::new();
+    let mut string_consts: HashMap<String, String> = HashMap::new();
     let mut reg_natives = Vec::new();
     let mut has_any_java = false;
 
@@ -8693,6 +10272,11 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         }
         all_type_decls.extend(pf.type_decls);
         raw_rta_insts.extend(pf.rta_raw_instantiations);
+        for (ccls, cname, clit) in pf.string_consts {
+            string_consts.insert(format!("{ccls}.{cname}"), clit.clone());
+            string_consts.entry(cname).or_insert(clit);
+        }
+        native_param_types_all.extend(pf.native_param_types);
         if !pf.native_decls.is_empty() {
             has_any_java = true;
             native_decls.extend(pf.native_decls);
@@ -8707,6 +10291,8 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
             ssa_const_disproofs: Vec::new(),
             verified_guards: Vec::new(),
             jni_links: Vec::new(),
+            boundary_contracts: Vec::new(),
+            external_eig_summaries: Vec::new(),
         };
         return to_c_string_ptr(serde_json::to_string(&empty).unwrap());
     }
@@ -9088,6 +10674,21 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
 
     let polymorphic_types_indexed = transitive_subtypes.len();
 
+    // Build `jni_numeric_c_params`: constrain primitive numeric Java `native` parameters across JNI boundary (`c_param_idx = java_param_idx + 2`)
+    let mut jni_numeric_c_params: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for (scls, mname, ptys) in &native_param_types_all {
+        if let Some(&(cfid, _)) = jni_map.get(&(scls.clone(), mname.clone())) {
+            for (j_idx, pty) in ptys.iter().enumerate() {
+                if matches!(
+                    pty.as_str(),
+                    "int" | "long" | "short" | "byte" | "boolean" | "float" | "double" | "Int" | "Long" | "Short" | "Byte" | "Boolean" | "Float" | "Double"
+                ) {
+                    jni_numeric_c_params.entry(cfid).or_default().insert(j_idx + 2);
+                }
+            }
+        }
+    }
+
     let gidx = GlobalIrIndex {
         funcs,
         app_package: req.app_package.clone(),
@@ -9103,7 +10704,10 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         xta_field_concrete_types,
         rta_instantiated_fqcns,
         jni_map,
+        jni_numeric_c_params,
         jni_registered_c_funcs,
+        string_consts,
+        external_summaries: req.external_summaries.clone(),
         has_any_java_files: has_any_java,
         exported_short_classes,
         unexported_short_classes,
@@ -9169,6 +10773,23 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
                             (receiver_type_hint.as_str(), callee_name.as_str())
                         };
                         let resolved = gidx.resolve_callees(fid, eff_hint, eff_callee, *is_constructor);
+                        if eff_hint.starts_with("__JNI_UPCALL__:") {
+                            for &(jfid, _) in &resolved {
+                                let jf = &gidx.funcs[jfid];
+                                let cf = &gidx.funcs[fid];
+                                if !jni_links.iter().any(|l| l.native_func == cf.method_name && l.java_method == jf.method_name && l.binding_kind == "jni_upcall") {
+                                    jni_links.push(JniLinkRecord {
+                                        java_class: jf.fqcn.clone(),
+                                        java_method: jf.method_name.clone(),
+                                        java_rel_path: jf.rel_path.clone(),
+                                        native_func: cf.method_name.clone(),
+                                        native_rel_path: cf.rel_path.clone(),
+                                        native_line: cf.start_line,
+                                        binding_kind: "jni_upcall".to_string(),
+                                    });
+                                }
+                            }
+                        }
                         let is_poly_site = !*is_constructor
                             && (eff_hint.starts_with("__")
                                 || gidx
@@ -9203,34 +10824,40 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
     let sccs = tarjan_scc(n_funcs, &adj);
     let mut summaries: Vec<FuncSummary> = vec![FuncSummary::default(); n_funcs];
     let mut global_tainted_fields: HashMap<(String, String), (String, usize, usize, GuardMask)> = HashMap::new();
+    let mut global_intent_key_fields: HashMap<(String, String), (String, GuardMask)> = HashMap::new();
 
-    // Pass 1: Bottom-up SCC fixed-point summary computation (discovers multi-hop `param_to_sinks`, `param_to_ret`, `param_guards`, and `tainted_fields`)
+    // Pass 1: Bottom-up SCC fixed-point summary computation
     for comp in &sccs {
         let iters = if comp.len() > 1 { 3 } else { 1 };
         for _ in 0..iters {
             for &fid in comp {
-                let (sum, tflds, _fnds, _disp, _vg) =
-                    evaluate_function_ssa(fid, &gidx, &summaries, &global_tainted_fields, max_hops);
+                let (sum, tflds, ikflds, _fnds, _disp, _vg, _ipcs, _eobs, _econtracts) =
+                    evaluate_function_ssa(fid, &gidx, &summaries, &global_tainted_fields, &global_intent_key_fields, max_hops);
                 summaries[fid] = sum;
                 for (cls, fld, lbl, wfid, wline, wg) in tflds {
-                    global_tainted_fields.entry((cls, fld)).or_insert((lbl, wfid, wline, wg));
+                    global_tainted_fields.insert((cls, fld), (lbl, wfid, wline, wg));
+                }
+                for (cls, fld, ik, ig) in ikflds {
+                    global_intent_key_fields.entry((cls, fld)).or_insert((ik, ig));
                 }
             }
         }
     }
 
-    // Pass 2: Second bottom-up sweep so cross-lifecycle/callback `global_tainted_fields` written in later methods
-    // (e.g. `onCreate` or `submitFlag -> new d(tainted)`) flow into reader methods (`onResume` or `d.b -> helper -> sink`)!
+    // Pass 2: Second bottom-up sweep with cross-lifecycle/class-field & Intent-key field propagation
     let mut all_findings: Vec<IrSsaFinding> = Vec::new();
     let mut all_disproofs: Vec<SsaConstDisproof> = Vec::new();
     let mut all_verified_guards: Vec<VerifiedFunctionGuards> = Vec::new();
+    let mut all_ipc_dispatches: Vec<ConcreteIpcDispatch> = Vec::new();
+    let mut all_ext_obs: Vec<ExternalCallObs> = Vec::new();
+    let mut boundary_contracts: Vec<BoundaryContractRecord> = Vec::new();
     let mut seen_finding_keys: HashSet<(String, String, String)> = HashSet::new();
 
     for comp in &sccs {
         for &fid in comp {
             let is_min_sdk = gidx.funcs[fid].lang == "java" && is_minified_third_party_pkg(&gidx.funcs[fid].package_name, &gidx.app_package);
-            let (sum, _tflds, fnds, disp, v_gmask) =
-                evaluate_function_ssa(fid, &gidx, &summaries, &global_tainted_fields, max_hops);
+            let (sum, _tflds, _ikflds, fnds, disp, v_gmask, ipcs, eobs, econtracts) =
+                evaluate_function_ssa(fid, &gidx, &summaries, &global_tainted_fields, &global_intent_key_fields, max_hops);
             summaries[fid] = sum;
             if let Some(d) = disp {
                 all_disproofs.push(d);
@@ -9251,8 +10878,10 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
             if is_min_sdk {
                 continue;
             }
+            all_ipc_dispatches.extend(ipcs);
+            all_ext_obs.extend(eobs);
+            boundary_contracts.extend(econtracts);
             for fnd in fnds {
-                // Skip redundant 0-hop Java findings already handled by single-method K3 rules unless via field/Phi-bypass
                 if fnd.hop_count == 0
                     && fnd.entry_language == "java"
                     && !fnd.crosses_jni
@@ -9271,6 +10900,271 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
                 }
             }
         }
+    }
+
+    // Pass 3a: Cross-Component Android Intent Extra-Key & Data-URI `BoundaryContract` Pairing Solver!
+    let mut funcs_by_short_cls: HashMap<String, Vec<usize>> = HashMap::new();
+    for fn_m in &gidx.funcs {
+        if fn_m.lang == "java" && !fn_m.class_name.is_empty() {
+            let root_short = fn_m.class_name.split('$').next().unwrap_or(&fn_m.class_name).to_string();
+            funcs_by_short_cls.entry(root_short).or_default().push(fn_m.func_id);
+        }
+    }
+    let mut ipc_extra_pairs_matched: usize = 0;
+    let mut seen_contract_keys: HashSet<(String, String, String, String)> = HashSet::new();
+
+    for disp in &all_ipc_dispatches {
+        let entry_fn = &gidx.funcs[disp.entry_func_id];
+        // Only pair dispatches originating from non-unexported entries
+        if gidx.unexported_short_classes.contains(entry_fn.class_name.split('$').next().unwrap_or(&entry_fn.class_name))
+            && !gidx.is_external_entry_function(disp.entry_func_id)
+        {
+            continue;
+        }
+        let Some(target_fids) = funcs_by_short_cls.get(&disp.target_cls) else {
+            continue;
+        };
+        for &tfid in target_fids {
+            let tfn = &gidx.funcs[tfid];
+            if tfn.enclosing_parent.is_some() {
+                continue;
+            }
+            for ik_sink in &summaries[tfid].intent_key_to_sinks {
+                if ik_sink.extra_key != disp.extra_key {
+                    continue;
+                }
+                ipc_extra_pairs_matched += 1;
+                let probe_fact = SsaValFact {
+                    vuln_class_mask: disp.vuln_mask,
+                    char_danger_mask: disp.char_mask,
+                    str_val: StrAbstractVal {
+                        url_host_locked: disp.url_host_locked,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let comb_g = disp.guards | ik_sink.guards;
+                let blocked_by_prof = is_sink_blocked_by_profile_or_lock(&probe_fact, ik_sink.sink_kind, &ik_sink.sink_api);
+                let guarded = (comb_g & ik_sink.sink_kind.required_guards()) != 0;
+                let status_str = if blocked_by_prof {
+                    "discharged_by_profile"
+                } else if guarded {
+                    "guarded_by_contract"
+                } else {
+                    "violated"
+                };
+                let c_key = (
+                    entry_fn.symbol.clone(),
+                    tfn.symbol.clone(),
+                    disp.extra_key.clone(),
+                    status_str.to_string(),
+                );
+                if seen_contract_keys.insert(c_key) {
+                    boundary_contracts.push(BoundaryContractRecord {
+                        contract_kind: "android_intent_ipc".to_string(),
+                        source_symbol: entry_fn.symbol.clone(),
+                        target_symbol: tfn.symbol.clone(),
+                        channel_keys: vec![disp.extra_key.clone()],
+                        taint_profile: describe_taint_profile(disp.vuln_mask, disp.char_mask, disp.url_host_locked),
+                        guards_applied: guard_mask_to_names(comb_g),
+                        status: status_str.to_string(),
+                    });
+                }
+                if !blocked_by_prof && !guarded {
+                    let sink_fn = &gidx.funcs[ik_sink.sink_func_id];
+                    let vkind = "ir_ssa_cross_component_ipc_taint_to_sink".to_string();
+                    let f_key = (entry_fn.symbol.clone(), sink_fn.symbol.clone(), vkind.clone());
+                    if seen_finding_keys.insert(f_key) {
+                        let mut chain = vec![IrWitnessStep {
+                            symbol: entry_fn.symbol.clone(),
+                            rel_path: entry_fn.rel_path.clone(),
+                            line: disp.source_line,
+                            role: "entry_source".to_string(),
+                            detail: format!("reads untrusted `{}`", disp.source_label),
+                        }];
+                        chain.extend(disp.steps.clone());
+                        chain.push(IrWitnessStep {
+                            symbol: tfn.symbol.clone(),
+                            rel_path: tfn.rel_path.clone(),
+                            line: tfn.start_line,
+                            role: "ipc_boundary_receive".to_string(),
+                            detail: format!("receives Intent extra `{}` in `{}`", disp.extra_key, tfn.symbol),
+                        });
+                        chain.extend(ik_sink.steps.clone());
+                        all_findings.push(build_finding(
+                            entry_fn,
+                            sink_fn,
+                            ik_sink.sink_kind,
+                            ik_sink.sink_line,
+                            disp.hops + ik_sink.hops + 1,
+                            false,
+                            Some(format!("intent_extra:{}", disp.extra_key)),
+                            "cross_component_ipc_extra_contract_violation".to_string(),
+                            Some("ir_ssa_cross_component_ipc_taint_to_sink"),
+                            chain,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3b: Record JNI `BoundaryContractRecord`s (`jni_java_to_native` & `jni_native_to_java_upcall`)
+    let mut jni_upcalls_linked: usize = 0;
+    for jl in &jni_links {
+        let is_upcall = jl.binding_kind == "jni_upcall";
+        if is_upcall {
+            jni_upcalls_linked += 1;
+        }
+        let kind_s = if is_upcall {
+            "jni_native_to_java_upcall"
+        } else {
+            "jni_java_to_native"
+        };
+        let src_sym = if is_upcall {
+            jl.native_func.clone()
+        } else {
+            format!("{}.{}", jl.java_class.rsplit('.').next().unwrap_or(&jl.java_class), jl.java_method)
+        };
+        let dst_sym = if is_upcall {
+            format!("{}.{}", jl.java_class.rsplit('.').next().unwrap_or(&jl.java_class), jl.java_method)
+        } else {
+            jl.native_func.clone()
+        };
+        let mut prof_tag = "jni_ref_bridge".to_string();
+        let mut status_s = "linked".to_string();
+        let mut g_names = Vec::new();
+        if !is_upcall {
+            if let Some(&cfid) = c_funcs_by_name.get(&jl.native_func) {
+                if gidx.jni_numeric_c_params.contains_key(&cfid) {
+                    prof_tag = "numeric_jint_constrained".to_string();
+                }
+                let csum = &summaries[cfid];
+                if !csum.param_to_sinks.is_empty() {
+                    status_s = "active_sink_summary".to_string();
+                }
+                for &(_, gm) in &csum.normal_exit_param_guards {
+                    for gn in guard_mask_to_names(gm) {
+                        if !g_names.contains(&gn) {
+                            g_names.push(gn);
+                        }
+                    }
+                }
+            }
+        }
+        if boundary_contracts.len() < 128 {
+            boundary_contracts.push(BoundaryContractRecord {
+                contract_kind: kind_s.to_string(),
+                source_symbol: src_sym,
+                target_symbol: dst_sym,
+                channel_keys: vec![jl.binding_kind.clone()],
+                taint_profile: prof_tag,
+                guards_applied: g_names,
+                status: status_s,
+            });
+        }
+    }
+
+    // Pass 3c: Shannon EIG (Expected Information Gain) Third-Party External Library Summary Ranker!
+    fn bin_entropy_bits(p: f64) -> f64 {
+        let pc = p.clamp(1e-6, 1.0 - 1e-6);
+        -pc * pc.log2() - (1.0 - pc) * (1.0 - pc).log2()
+    }
+    let mut ext_agg: HashMap<String, (String, String, usize, usize, usize, usize, BTreeSet<String>)> = HashMap::new();
+    for obs in &all_ext_obs {
+        let ent = ext_agg.entry(obs.ext_symbol.clone()).or_insert_with(|| {
+            (obs.owner_type.clone(), obs.method_name.clone(), obs.arity, 0, 0, 0, BTreeSet::new())
+        });
+        if let Some(sk) = obs.sink_kind {
+            ent.4 += 1;
+            ent.6.insert(sk.signal_name().to_string());
+        } else {
+            ent.3 += 1;
+            if obs.in_branch_guard {
+                ent.5 += 1;
+            }
+        }
+    }
+    let mut external_eig_summaries: Vec<ExternalEigSummaryRecord> = Vec::new();
+    for (ext_sym, (owner_t, meth_n, arity_v, call_cnt, sink_cnt, guard_cnt, dsinks)) in ext_agg {
+        let ml = meth_n.to_ascii_lowercase();
+        let (inferred_role, priors, p_prior, suggested) = if ml.starts_with("sanitize")
+            || ml.starts_with("escape")
+            || ml.starts_with("clean")
+            || ml.starts_with("encode")
+            || ml.starts_with("quote")
+        {
+            (
+                "candidate_sanitizer_guard",
+                [0.25, 0.65, 0.10],
+                0.48,
+                serde_json::json!({"role": "sanitizer", "guards": ["escape", "path"], "clear_chars": ["shell_meta", "sql_quote", "html_js", "path_sep"]}),
+            )
+        } else if ml.starts_with("isvalid")
+            || ml.starts_with("validate")
+            || ml.starts_with("verify")
+            || ml.starts_with("check")
+            || guard_cnt > 0
+        {
+            (
+                "candidate_validator_predicate",
+                [0.20, 0.70, 0.10],
+                0.45,
+                serde_json::json!({"role": "validator", "guards": ["path", "host", "escape"]}),
+            )
+        } else if ml.starts_with("toint") || ml.starts_with("parseint") || ml.starts_with("parselong") || ml.contains("hash") {
+            (
+                "numeric_coercion",
+                [0.15, 0.60, 0.25],
+                0.35,
+                serde_json::json!({"role": "numeric_coercion"}),
+            )
+        } else {
+            (
+                "taint_passthrough",
+                [0.72, 0.13, 0.15],
+                0.56,
+                serde_json::json!({"role": "passthrough"}),
+            )
+        };
+        // Compute binary Shannon entropy reduction E[H(B) - H(B | M)] across affected call & sink paths
+        let h_before = bin_entropy_bits(p_prior);
+        let p_if_pass = (p_prior + 0.36_f64).min(0.96);
+        let p_if_guard = (p_prior * 0.12_f64).max(0.03);
+        let p_if_kill = 0.02_f64;
+        let h_after = priors[0] * bin_entropy_bits(p_if_pass)
+            + priors[1] * bin_entropy_bits(p_if_guard)
+            + priors[2] * bin_entropy_bits(p_if_kill);
+        let single_mi_bits = (h_before - h_after).max(0.05);
+        let impact_mult = if !dsinks.is_empty() { 1.45 } else { 0.85 };
+        let path_weight = ((call_cnt.max(1) as f64).ln_1p() + 1.6 * (sink_cnt as f64) + 0.9 * (guard_cnt as f64)).max(0.6);
+        let eig_bits = ((single_mi_bits * impact_mult * path_weight) * 10000.0).round() / 10000.0;
+
+        external_eig_summaries.push(ExternalEigSummaryRecord {
+            rank: 0,
+            external_symbol: ext_sym,
+            owner_type: owner_t,
+            method_name: meth_n,
+            arity: arity_v,
+            eig_bits,
+            call_sites_count: call_cnt.max(1),
+            affected_sink_paths: sink_cnt,
+            downstream_sinks: dsinks.into_iter().collect(),
+            inferred_role: inferred_role.to_string(),
+            prior_probs: priors,
+            suggested_contract: suggested,
+        });
+    }
+    external_eig_summaries.sort_by(|a, b| {
+        b.eig_bits
+            .partial_cmp(&a.eig_bits)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.external_symbol.cmp(&b.external_symbol))
+    });
+    let external_eig_candidates_count = external_eig_summaries.len();
+    external_eig_summaries.truncate(32);
+    for (idx_e, rec) in external_eig_summaries.iter_mut().enumerate() {
+        rec.rank = idx_e + 1;
     }
 
     let closures_lowered = gidx
@@ -9304,6 +11198,10 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         cha_rta_call_edges,
         closures_lowered,
         callback_summaries_inferred,
+        boundary_contracts_verified: boundary_contracts.len(),
+        ipc_extra_pairs_matched,
+        jni_upcalls_linked,
+        external_eig_candidates_count,
     };
 
     let resp = IrSsaResp {
@@ -9312,6 +11210,8 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         ssa_const_disproofs: all_disproofs,
         verified_guards: all_verified_guards,
         jni_links,
+        boundary_contracts,
+        external_eig_summaries,
     };
     to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))
 }

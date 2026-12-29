@@ -32,10 +32,10 @@ def _iter_modes():
 
 class TestV2100ChaRtaPolymorphicIrSsa(unittest.TestCase):
     def test_version_2_10_0(self) -> None:
-        self.assertIn(__version__, ("2.10.0", "2.11.0"))
+        self.assertIn(__version__, ("2.10.0", "2.12.0"))
         info = get_rust_backend_info()
         if info and info.get("available"):
-            self.assertIn(info.get("version"), ("2.10.0", "2.11.0"))
+            self.assertIn(info.get("version"), ("2.10.0", "2.12.0"))
 
     def test_jadx_style_multilayer_interface_field_and_chained_getter_guard_propagation(self) -> None:
         for label, env_ov in _iter_modes():

@@ -536,6 +536,7 @@ def rust_analyze_ir_ssa(
     unexported_classes: list[str] | None = None,
     max_file_bytes: int = 512_000,
     max_hops: int = 12,
+    external_summaries: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Parallel Rayon Micro-IR, CFG/SSA & Tarjan SCC N-hop interprocedural summary + JNI analyzer."""
     if not rel_files:
@@ -553,6 +554,7 @@ def rust_analyze_ir_ssa(
             "unexported_classes": list(unexported_classes or ()),
             "max_file_bytes": max_file_bytes,
             "max_hops": max_hops,
+            "external_summaries": dict(external_summaries or {}),
         },
     )
     if not isinstance(res, dict) or "error" in res:

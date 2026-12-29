@@ -479,6 +479,7 @@ def rank_and_enrich_nodes(
     non_exported_classes: set[str] | None = None,
     reachable_only: bool = False,
     base_rate_intercept: float = -1.65,
+    external_summaries: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
     exp_cls_for_ssa = {
@@ -498,6 +499,7 @@ def rank_and_enrich_nodes(
         app_package=manifest_package,
         exported_classes=exp_cls_for_ssa,
         unexported_classes=unexp_cls_for_ssa,
+        external_summaries=external_summaries,
     )
 
     shards = partition_repo_shards(source_root, rel_files)
@@ -536,12 +538,15 @@ def rank_and_enrich_nodes(
     entry_node_ids: set[str] = set()
     llr_by_node: dict[str, dict[str, float]] = {}
 
-    eff_non_exported: set[str] = set(non_exported_classes or ())
+    pierced_by_ssa = set(ir_ssa_res.get("pierced_unexported_classes") or ())
+    eff_non_exported: set[str] = set(non_exported_classes or ()) - pierced_by_ssa
     for n in nodes:
         if n.context.get("debug_only_gate") or n.context.get("manifest_explicitly_unexported"):
             if n.class_name:
-                eff_non_exported.add(n.class_name)
-                eff_non_exported.add(n.class_name.split("$", 1)[0])
+                root_cn = n.class_name.split("$", 1)[0]
+                if root_cn not in pierced_by_ssa:
+                    eff_non_exported.add(n.class_name)
+                    eff_non_exported.add(root_cn)
 
     rust_metrics_map = rust_batch_metrics(
         [{"node_id": n.node_id, "method_name": n.method_name, "code": n.snippet} for n in nodes]
@@ -766,7 +771,13 @@ def rank_and_enrich_nodes(
 
     # v2.6.0 Cross-component Intent / DeepLink router -> target WebView & @JavascriptInterface sink flows
     intent_edges, intent_llrs, intent_flow_meta = analyze_cross_component_intent_and_webview_flows(
-        source_root, rel_files, nodes, entry_node_ids, eff_non_exported, symbol_table
+        source_root,
+        rel_files,
+        nodes,
+        entry_node_ids,
+        eff_non_exported,
+        symbol_table,
+        ir_ssa_boundary_contracts=ir_ssa_res.get("boundary_contracts"),
     )
     node_by_id_tmp = {n.node_id: n for n in nodes}
     for nid, illr in intent_llrs.items():
@@ -1287,7 +1298,13 @@ def rank_and_enrich_nodes(
         "base_rate_intercept": base_rate_intercept,
         "coupled_shard_pairs": sum(len(v) for v in couplings.values()) // 2,
         "symbol_table": {**symbol_table.summary_dict(), "class_field_taint_links": len(field_taint_links)},
-        "ir_ssa": {"stats": ir_ssa_res.get("stats", {}), "jni_links": ir_ssa_res.get("jni_links", [])[:32], "witness_chains": (ir_ssa_res.get("bundles") or [])[:max_chains if max_chains > 0 else 50]},
+        "ir_ssa": {
+            "stats": ir_ssa_res.get("stats", {}),
+            "jni_links": ir_ssa_res.get("jni_links", [])[:32],
+            "boundary_contracts": ir_ssa_res.get("boundary_contracts", [])[:64],
+            "external_eig_summaries": ir_ssa_res.get("external_eig_summaries", [])[:32],
+            "witness_chains": (ir_ssa_res.get("bundles") or [])[:max_chains if max_chains > 0 else 50],
+        },
         "android_flows": {
             "indirect_js_bridges": indirect_bridge_meta,
             "shared_preferences_flows": shared_prefs_meta,

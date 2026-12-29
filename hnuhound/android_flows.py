@@ -938,6 +938,7 @@ def analyze_cross_component_intent_and_webview_flows(
     symbol_table: RepoSymbolTable,
     *,
     max_files_scan: int = 100_000,
+    ir_ssa_boundary_contracts: list[dict[str, Any]] | None = None,
 ) -> tuple[list[tuple[str, str]], dict[str, float], dict[str, Any]]:
     """Link exported DeepLink/Intent routers -> target WebView/sink components & classify `@JavascriptInterface` sinks.
 
@@ -1062,7 +1063,39 @@ def analyze_cross_component_intent_and_webview_flows(
                 _add_edge(src_node.node_id, tnode.node_id)
             routes_linked += 1
 
-            if src_exported and tainted and not strong_guard:
+            # Respect v2.12.0 IR/SSA BoundaryContract exact Extra-key pairing & TaintProfile/Guard discharges
+            src_sym_af = src_node.symbol if src_node else ""
+            ssa_ipc_recs = [
+                bc
+                for bc in (ir_ssa_boundary_contracts or ())
+                if bc.get("contract_kind") == "android_intent_ipc"
+                and bc.get("source_symbol") == src_sym_af
+                and bc.get("target_symbol") == tnode.symbol
+            ]
+            ssa_discharged = bool(
+                ssa_ipc_recs
+                and all(bc.get("status") in {"guarded_by_contract", "discharged_by_profile"} for bc in ssa_ipc_recs)
+            )
+            key_mismatch = False
+            if resolved_keys and not ln.get("passes_data_uri"):
+                t_read_keys: set[str] = set()
+                for m_rk in re.finditer(
+                    r"\bget(?:String|Int|Long|Short|Byte|Boolean|Float|Double|CharSequence|ByteArray|StringArray|Parcelable|Serializable)Extra\s*\(\s*([^,)]+)",
+                    tnode.snippet,
+                ):
+                    rk_arg = m_rk.group(1).strip()
+                    if len(rk_arg) >= 2 and rk_arg[0] == '"' and rk_arg[-1] == '"':
+                        t_read_keys.add(rk_arg[1:-1])
+                    else:
+                        rk_short = rk_arg.rsplit(".", 1)[-1]
+                        if rk_arg in consts:
+                            t_read_keys.add(consts[rk_arg])
+                        elif rk_short in consts:
+                            t_read_keys.add(consts[rk_short])
+                if t_read_keys and not (set(resolved_keys) & t_read_keys):
+                    key_mismatch = True
+
+            if src_exported and tainted and not strong_guard and not ssa_discharged and not key_mismatch:
                 route_info = {
                     "router_symbol": src_node.symbol if src_node else f"{src_cls}:L{line_no}",
                     "router_file": f"{rel}:{line_no}",

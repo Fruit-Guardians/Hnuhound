@@ -100,6 +100,7 @@ def run_preprocess(
     build_paired_dataset: bool = False,
     sort_by: str = "score",
     reachable_only: bool = False,
+    external_summaries: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -440,6 +441,7 @@ def run_preprocess(
         plugin_mode=(all_module_manifests_count > 0 or len(indices) > 1),
         non_exported_classes=non_exported_classes,
         reachable_only=reachable_only,
+        external_summaries=external_summaries,
     )
     total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1142,6 +1144,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-compress", action="store_true", help="Disable IB-style snippet compression")
     p.add_argument("--no-snippets", action="store_true", help="Omit code snippets from nodes.json")
     p.add_argument("--max-snippet-lines", type=int, default=100, help="Max lines per compressed snippet (default: 100)")
+    p.add_argument(
+        "--external-summaries",
+        type=Path,
+        default=None,
+        help="Optional JSON file mapping third-party external library symbols to FuncSummary contracts (role/guards/clear_chars/sink_kind)",
+    )
     p.add_argument("--out-dir", type=Path, default=Path("./preprocess_out"), help="Output directory")
     return p
 
@@ -1188,6 +1196,17 @@ def main(argv: list[str] | None = None) -> int:
         eff_max_chains = max(eff_max_chains, 80)
         eff_max_snippet_lines = max(eff_max_snippet_lines, 140)
 
+    ext_summaries_payload: dict[str, dict[str, Any]] | None = None
+    if args.external_summaries is not None:
+        if not args.external_summaries.is_file():
+            print(f"[ERROR] External summaries file not found: {args.external_summaries}", file=sys.stderr)
+            return 2
+        try:
+            ext_summaries_payload = json.loads(args.external_summaries.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[ERROR] Failed to parse external summaries JSON: {exc}", file=sys.stderr)
+            return 2
+
     res = run_preprocess(
         source_paths[0] if len(source_paths) == 1 else source_paths,
         languages=args.languages,
@@ -1220,6 +1239,7 @@ def main(argv: list[str] | None = None) -> int:
         build_paired_dataset=args.build_paired_dataset,
         sort_by=args.sort_by,
         reachable_only=args.reachable_only,
+        external_summaries=ext_summaries_payload,
     )
     write_outputs(
         res,
