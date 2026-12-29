@@ -53,7 +53,8 @@ _C_FIXED_BUF_RE = re.compile(
     r"\b(?:char|unsigned\s+char|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*(\d+|0x[0-9a-fA-F]+)\s*\]"
 )
 _C_MALLOC_EXPR_RE = re.compile(
-    r"\b(?:malloc|realloc|kmalloc|kzalloc|vmalloc|safemalloc|av_malloc|OPENSSL_malloc)\s*\(\s*([^;){]+?)\s*\)"
+    r"\b(?:malloc|kmalloc|kzalloc|vmalloc|safemalloc|av_malloc|OPENSSL_malloc|cJSON_malloc|g_malloc|xmalloc)\s*\(\s*([^;){]+?)\s*\)"
+    r"|\b(?:realloc|krealloc|saferealloc|MALLOC)\s*\(\s*[^,;]+?\s*,\s*([^;){]+?)\s*\)"
 )
 _C_CALLOC_EXPR_RE = re.compile(
     r"\b(?:calloc|kcalloc)\s*\(\s*([^,;]+?)\s*,\s*([^;)]+?)\s*\)"
@@ -338,9 +339,14 @@ def verify_bv_alloc_overflow_z3(code: str, *, timeout_ms: int = 150) -> dict[str
         return None
 
     m = _C_MALLOC_EXPR_RE.search(code)
-    if not m:
-        return None
-    alloc_expr = m.group(1).strip()
+    if m:
+        alloc_expr = (m.group(1) or m.group(2) or "").strip()
+    else:
+        mc = _C_CALLOC_EXPR_RE.search(code)
+        if not mc:
+            return None
+        m = mc
+        alloc_expr = f"({mc.group(1).strip()}) * ({mc.group(2).strip()})" 
     # Only interesting if there is arithmetic (`*` or `+`) with at least one variable
     if not re.search(r"[*+]", alloc_expr) or not re.search(r"[A-Za-z_]\w*", _SIZEOF_RE.sub("", alloc_expr)):
         return None

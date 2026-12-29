@@ -78,7 +78,19 @@ def detect_js_prototype_pollution(code: str, method_name: str = "") -> dict[str,
     `__proto__` blocklist, `Object.create(null)`, `Map`) from pseudo-guards
     (`typeof x === "object"`).
     """
-    if _JS_PROTO_GUARD_RE.search(code):
+    # Strict container/ownership guards always protect against prototype pollution.
+    # A `__proto__`-only string check WITHOUT also blocking `constructor`/`prototype`
+    # is bypassable via `constructor.prototype` (CVE-2021-44906, minimist v1.2.5).
+    strict_container_guard = bool(
+        re.search(
+            r"Object\.hasOwn\s*\(|\.hasOwnProperty\s*\(|Object\.prototype\.hasOwnProperty\.call\s*\("
+            r"|Object\.create\s*\(\s*null\s*\)|\bnew\s+Map\s*\(|isConstructorOrProto\s*\(",
+            code,
+        )
+    )
+    has_proto_blk = bool(re.search(r"['\"]__proto__['\"]", code))
+    has_ctor_blk = bool(re.search(r"['\"]constructor['\"]", code))
+    if strict_container_guard or (has_proto_blk and has_ctor_blk):
         return {"detected": False, "guarded": True, "labels": [], "reason": "proto_guard_present"}
 
     # Pattern A: Direct 2-level dynamic property write `obj[k1][k2] = val`
