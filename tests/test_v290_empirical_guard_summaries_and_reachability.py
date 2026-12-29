@@ -26,10 +26,10 @@ from hnuhound.rust_bridge import get_rust_backend_info
 
 class TestV290EmpiricalGuardSummariesAndReachability(unittest.TestCase):
     def test_version_is_2_9_0(self) -> None:
-        self.assertIn(__version__, ("2.9.0", "2.10.0"))
+        self.assertIn(__version__, ("2.9.0", "2.10.0", "2.11.0"))
         info = get_rust_backend_info()
         if info and info.get("available"):
-            self.assertIn(info.get("version"), ("2.9.0", "2.10.0"))
+            self.assertIn(info.get("version"), ("2.9.0", "2.10.0", "2.11.0"))
 
     def _run_both_modes(self, root: Path):
         res_native = run_preprocess(root, use_git_churn=False)

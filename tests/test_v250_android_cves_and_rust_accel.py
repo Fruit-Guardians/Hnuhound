@@ -195,7 +195,7 @@ class TestV250AndroidCvesAndRustAccel(unittest.TestCase):
         info = get_rust_backend_info()
         if info is None:
             self.skipTest("Rust native library not active")
-        self.assertIn(info.get("version"), ("2.5.0", "2.6.0", "2.8.0", "2.9.0", "2.10.0"))
+        self.assertIn(info.get("version"), ("2.5.0", "2.6.0", "2.8.0", "2.9.0", "2.10.0", "2.11.0"))
 
         m_res = rust_batch_metrics(
             [{"node_id": "n1", "method_name": "parsePacket", "code": "void parsePacket(int n) { if (n > 0) { char *p = malloc(n * 4); } }"}]

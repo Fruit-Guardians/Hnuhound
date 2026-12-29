@@ -1,4 +1,4 @@
-//! v2.10.0 Single-Language Deep Micro-IR/CFG-SSA, CHA/RTA Polymorphic Dispatch, Exception-Dominated Guard Summaries & Symbolic Interval Engine
+//! v2.11.0 Single-Language Deep Micro-IR/CFG-SSA, StrAbstractVal, TaintProfile Selective Masking & MakeClosure/CallbackEffect Engine
 //! (`hnuhound_analyze_ir_ssa_json`).
 //!
 //! Designed specifically for real-world post-unpacking Android & native binary security auditing:
@@ -195,6 +195,111 @@ impl SinkKind {
             SinkKind::ArbitraryFree => "alloc_lifecycle",
         }
     }
+
+    fn vuln_bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    fn required_char_danger(self) -> u32 {
+        match self {
+            SinkKind::CommandExec | SinkKind::DlopenLoad => CHAR_DANGER_SHELL_META | CHAR_DANGER_PATH_SEP,
+            SinkKind::SqlRaw => CHAR_DANGER_SQL_QUOTE,
+            SinkKind::PathFileIo => CHAR_DANGER_PATH_SEP,
+            SinkKind::WebViewLoad => CHAR_DANGER_URL_SCHEME_HOST | CHAR_DANGER_HTML_JS,
+            _ => 0,
+        }
+    }
+
+    fn primary_guard_bit(self) -> GuardMask {
+        match self {
+            SinkKind::CommandExec | SinkKind::SqlRaw | SinkKind::FormatString => GUARD_SHELL_SQL_ESCAPE,
+            SinkKind::PathFileIo | SinkKind::DlopenLoad => GUARD_PATH_CANONICAL,
+            SinkKind::WebViewLoad | SinkKind::IntentRedirect => GUARD_HOST_DOMAIN,
+            SinkKind::Deserialization | SinkKind::ArbitraryFree => GUARD_CALLER_AUTH,
+            SinkKind::MemCopyLength | SinkKind::MemCopyUnboundedSrc => GUARD_UPPER_BOUND,
+        }
+    }
+}
+
+pub type VulnClassMask = u32;
+pub type CharDangerMask = u32;
+
+const VULN_MASK_ALL: VulnClassMask = (1u32 << 11) - 1;
+const VULN_MASK_NUMERIC_ONLY: VulnClassMask =
+    (1u32 << (SinkKind::MemCopyLength as u32)) | (1u32 << (SinkKind::MemCopyUnboundedSrc as u32));
+
+const CHAR_DANGER_NONE: CharDangerMask = 0;
+const CHAR_DANGER_PATH_SEP: CharDangerMask = 1 << 0;
+const CHAR_DANGER_SHELL_META: CharDangerMask = 1 << 1;
+const CHAR_DANGER_SQL_QUOTE: CharDangerMask = 1 << 2;
+const CHAR_DANGER_URL_SCHEME_HOST: CharDangerMask = 1 << 3;
+const CHAR_DANGER_HTML_JS: CharDangerMask = 1 << 4;
+const CHAR_DANGER_ALL: CharDangerMask = 0x1F;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StrAbstractVal {
+    prefix: String,
+    url_host_locked: bool,
+    intent_component_locked: bool,
+    intent_has_uri_grant: bool,
+}
+
+fn is_locked_http_url_prefix(s: &str) -> bool {
+    let rest = if let Some(r) = s.strip_prefix("https://") {
+        r
+    } else if let Some(r) = s.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let Some(slash_idx) = rest.find('/') else {
+        return false;
+    };
+    let host_port = &rest[..slash_idx];
+    let host = host_port.split(':').next().unwrap_or("");
+    if host.len() < 3 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    (host.contains('.') || host == "localhost")
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+}
+
+fn longest_common_prefix(a: &str, b: &str) -> String {
+    let mut out = String::new();
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca == cb && out.len() < 48 {
+            out.push(ca);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_numeric_source_api(label: &str) -> bool {
+    matches!(
+        label,
+        "getIntExtra"
+            | "getLongExtra"
+            | "getShortExtra"
+            | "getByteExtra"
+            | "getBooleanExtra"
+            | "getFloatExtra"
+            | "getDoubleExtra"
+            | "ReadUint32"
+            | "ReadInt32"
+            | "ReadInt64"
+            | "ReadUint64"
+    )
+}
+
+fn is_url_navigation_sink_api(sink_api: &str) -> bool {
+    matches!(
+        sink_api,
+        "loadUrl" | "postUrl" | "openConnection" | "openStream"
+    )
 }
 
 // ============================================================================
@@ -320,6 +425,8 @@ pub struct IrSsaStats {
     pub verified_guard_functions_count: usize,
     pub polymorphic_types_indexed: usize,
     pub cha_rta_call_edges: usize,
+    pub closures_lowered: usize,
+    pub callback_summaries_inferred: usize,
 }
 
 #[derive(Serialize)]
@@ -393,9 +500,37 @@ enum IrInst {
     Const {
         dst: ValueId,
     },
+    ConstStr {
+        dst: ValueId,
+        lit: String,
+    },
     FuncRef {
         dst: ValueId,
         fn_name: String,
+    },
+    MakeClosure {
+        dst: ValueId,
+        target_hint: String,
+        fn_name: String,
+        captured: Vec<(String, ValueId)>,
+    },
+    MaskTaint {
+        dst: ValueId,
+        src: ValueId,
+        keep_vuln_mask: VulnClassMask,
+        clear_char_mask: CharDangerMask,
+    },
+    IntentInit {
+        dst: ValueId,
+        srcs: Vec<ValueId>,
+        component_locked: bool,
+    },
+    IntentMutate {
+        dst: ValueId,
+        base: ValueId,
+        extra_val: Option<ValueId>,
+        set_locked: Option<bool>,
+        add_uri_grant: bool,
     },
     Param {
         dst: ValueId,
@@ -529,6 +664,7 @@ struct LoweredFunction {
     has_throw_exit: bool,
     declared_return_type: String,
     is_disabled_noop_stub: bool,
+    enclosing_parent: Option<(String, String, usize, usize)>,
 }
 
 // ============================================================================
@@ -657,6 +793,13 @@ struct SsaBuilder<'a> {
     num_phis: usize,
     local_var_types: HashMap<String, String>,
     class_fields: HashMap<String, String>,
+    fn_seed: usize,
+    pkg_name: String,
+    short_cls_name: String,
+    file_rel_path: String,
+    file_imports: HashMap<String, String>,
+    enclosing_parent_info: Option<(String, String, usize, usize)>,
+    spawned_closures: Vec<LoweredFunction>,
     param_idx_map: HashMap<String, usize>,
     ptr_targets: HashMap<String, BTreeSet<String>>,
     fixed_buf_caps: HashMap<String, u64>,
@@ -698,6 +841,13 @@ impl<'a> SsaBuilder<'a> {
             num_phis: 0,
             local_var_types: HashMap::new(),
             class_fields: HashMap::new(),
+            fn_seed: 0,
+            pkg_name: String::new(),
+            short_cls_name: String::new(),
+            file_rel_path: String::new(),
+            file_imports: HashMap::new(),
+            enclosing_parent_info: None,
+            spawned_closures: Vec::new(),
             param_idx_map: HashMap::new(),
             ptr_targets: HashMap::new(),
             fixed_buf_caps: HashMap::new(),
@@ -810,6 +960,194 @@ impl<'a> SsaBuilder<'a> {
             return format!("__FLD_OF__({}.{rt})", self.class_name);
         }
         rt.rsplit('.').next().unwrap_or(rt).to_string()
+    }
+
+    fn spawn_lambda_closure(
+        &mut self,
+        lam_params: Vec<(String, String)>,
+        lam_body_raw: &str,
+        bb: BlockId,
+        env: &HashMap<String, ValueId>,
+        line: usize,
+    ) -> ValueId {
+        let p = ir_patterns();
+        let lam_idx = self.spawned_closures.len();
+        let lam_name = format!("__lambda_{}_{}", self.fn_seed, lam_idx);
+        let param_names_set: HashSet<String> = lam_params.iter().map(|(n, _)| n.clone()).collect();
+
+        let mut captured = Vec::new();
+        let mut seen_cap = HashSet::new();
+        for cap in p.ident_tok.captures_iter(lam_body_raw) {
+            let id = &cap[1];
+            if !param_names_set.contains(id) {
+                if let Some(&vid) = env.get(id) {
+                    if seen_cap.insert(id.to_string()) {
+                        captured.push((id.to_string(), vid));
+                    }
+                }
+            }
+        }
+
+        let cls_short = if self.short_cls_name.is_empty() {
+            self.class_name.rsplit('.').next().unwrap_or(self.class_name).to_string()
+        } else {
+            self.short_cls_name.clone()
+        };
+        let fqcn = self.class_name.to_string();
+        let parent_info = self.enclosing_parent_info.clone();
+
+        let body_trim = lam_body_raw.trim();
+        let wrapped_src = if body_trim.starts_with('{') && body_trim.ends_with('}') {
+            format!("class __HnuLambdaWrap {{ void __m() {body_trim} }}")
+        } else {
+            String::new()
+        };
+        let child_src: &str = if !wrapped_src.is_empty() { &wrapped_src } else { self.src };
+
+        let mut child_b = SsaBuilder::new(child_src, &fqcn, true);
+        child_b.class_fields = self.class_fields.clone();
+        child_b.fn_seed = self.fn_seed.wrapping_mul(31).wrapping_add(lam_idx + 17);
+        child_b.pkg_name = self.pkg_name.clone();
+        child_b.short_cls_name = cls_short.clone();
+        child_b.file_rel_path = self.file_rel_path.clone();
+        child_b.file_imports = self.file_imports.clone();
+        child_b.enclosing_parent_info = parent_info.clone();
+
+        let mut child_env = HashMap::new();
+        let mut pnames_only = Vec::with_capacity(lam_params.len());
+        for (idx, (pname, pty)) in lam_params.into_iter().enumerate() {
+            let vid = child_b.alloc_val(false);
+            child_b.blocks[0].insts.push(IrInst::Param { dst: vid, idx });
+            child_b.param_idx_map.insert(pname.clone(), idx);
+            if !pty.is_empty() {
+                child_b.local_var_types.insert(pname.clone(), pty);
+            }
+            child_env.insert(pname.clone(), vid);
+            pnames_only.push(pname);
+        }
+
+        if !wrapped_src.is_empty() {
+            let mut lowered_via_ast = false;
+            if let Some(tree) = parse_tree(&wrapped_src, AstLang::Java) {
+                let root = tree.root_node();
+                if !root.has_error() {
+                    let mut c1 = root.walk();
+                    for n1 in root.named_children(&mut c1) {
+                        if n1.kind() == "class_declaration" {
+                            if let Some(cb_n) = n1.child_by_field_name("body") {
+                                let mut c2 = cb_n.walk();
+                                for n2 in cb_n.named_children(&mut c2) {
+                                    if n2.kind() == "method_declaration" {
+                                        if let Some(mb_n) = n2.child_by_field_name("body") {
+                                            let child_env_snap = child_env.clone();
+                                            if let Some((exit_bb, exit_env)) = child_b.lower_ast_block(mb_n, 0, child_env_snap) {
+                                                if is_atom_set_sat(&child_b.blocks[exit_bb].path_atoms)
+                                                    && !matches!(child_b.blocks[exit_bb].term, Terminator::Return(_, _) | Terminator::Throw)
+                                                {
+                                                    child_b.normal_exit_param_vids.push((None, child_b.snapshot_param_env(&exit_env)));
+                                                }
+                                            }
+                                            lowered_via_ast = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !lowered_via_ast {
+                let inner_lines = &body_trim[1..body_trim.len() - 1];
+                for raw_stmt in inner_lines.split(|c| c == ';' || c == '\n') {
+                    let st = raw_stmt.trim();
+                    if st.is_empty() {
+                        continue;
+                    }
+                    if st.starts_with("throw ") {
+                        child_b.has_throw_exit = true;
+                        child_b.blocks[0].term = Terminator::Throw;
+                        break;
+                    } else if let Some(ret_e) = st.strip_prefix("return ") {
+                        let rv = child_b.lower_expr_text(ret_e.trim(), 0, &mut child_env, line);
+                        if !ret_e.trim().starts_with('!') {
+                            child_b.positive_return_vals.push(rv);
+                        }
+                        child_b.blocks[0].term = Terminator::Return(Some(rv), line);
+                    } else {
+                        child_b.lower_linear_statement_text(st, 0, &mut child_env, line);
+                    }
+                }
+            }
+        } else {
+            let rv = child_b.lower_expr_text(body_trim, 0, &mut child_env, line);
+            if !body_trim.starts_with('!') {
+                child_b.positive_return_vals.push(rv);
+            }
+            for (gvar, gt, gf) in child_b.extract_cond_guards(body_trim, &child_env) {
+                let gm = gt | gf;
+                if gm != GUARD_NONE && !body_trim.starts_with('!') {
+                    if let Some(&gv) = child_env.get(&gvar) {
+                        child_b.returned_guard_checks.push((gv, gm));
+                    }
+                }
+            }
+            let bool_tag = match body_trim {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+            child_b.normal_exit_param_vids.push((bool_tag, child_b.snapshot_param_env(&child_env)));
+            child_b.blocks[0].term = Terminator::Return(Some(rv), line);
+        }
+
+        let nested_closures = std::mem::take(&mut child_b.spawned_closures);
+        let child_blocks = child_b.blocks;
+        let child_next_val = child_b.next_val;
+        let child_num_phis = child_b.num_phis;
+        let child_ret_g = child_b.returned_guard_checks;
+        let child_norm_ex = child_b.normal_exit_param_vids;
+        let child_pos_ret = child_b.positive_return_vals;
+        let child_throw = child_b.has_throw_exit;
+
+        let lf = LoweredFunction {
+            func_id: 0,
+            lang: "java".to_string(),
+            rel_path: self.file_rel_path.clone(),
+            package_name: self.pkg_name.clone(),
+            fqcn: fqcn.clone(),
+            class_name: cls_short.clone(),
+            imports: self.file_imports.clone(),
+            method_name: lam_name.clone(),
+            symbol: format!("{cls_short}.{lam_name}"),
+            start_line: line,
+            end_line: line,
+            params: pnames_only,
+            annotations: Vec::new(),
+            is_jni_export: false,
+            is_serializable_cls: false,
+            blocks: child_blocks,
+            num_ssa_values: child_next_val,
+            num_phis: child_num_phis,
+            reassigned_from_nonconst_to_const: Vec::new(),
+            returned_guard_checks: child_ret_g,
+            normal_exit_param_vids: child_norm_ex,
+            positive_return_vals: child_pos_ret,
+            has_throw_exit: child_throw,
+            declared_return_type: String::new(),
+            is_disabled_noop_stub: false,
+            enclosing_parent: parent_info,
+        };
+        self.spawned_closures.push(lf);
+        self.spawned_closures.extend(nested_closures);
+
+        let dst = self.alloc_val(false);
+        self.blocks[bb].insts.push(IrInst::MakeClosure {
+            dst,
+            target_hint: fqcn,
+            fn_name: lam_name,
+            captured,
+        });
+        dst
     }
 
     fn snapshot_param_env(&self, env: &HashMap<String, ValueId>) -> Vec<(usize, ValueId)> {
@@ -925,6 +1263,15 @@ impl<'a> SsaBuilder<'a> {
         }
         if p.guard_auth_call.is_match(trimmed) {
             mask |= GUARD_CALLER_AUTH;
+        }
+        if trimmed.contains(".matches(") || trimmed.contains("Pattern.matches(") {
+            static ALLOWLIST_REGEX_RE: OnceLock<Regex> = OnceLock::new();
+            let al_re = ALLOWLIST_REGEX_RE.get_or_init(|| {
+                Regex::new(r#""\^?(?:\[[A-Za-z0-9_\\d-]+\]|\\d)\+?\*?\$?""#).unwrap()
+            });
+            if al_re.is_match(trimmed) {
+                mask |= GUARD_PATH_CANONICAL | GUARD_SHELL_SQL_ESCAPE | GUARD_HOST_DOMAIN;
+            }
         }
 
         if mask != GUARD_NONE {
@@ -2111,13 +2458,90 @@ impl<'a> SsaBuilder<'a> {
 
         if expr.is_empty() || p.const_literal_only.is_match(expr) {
             let v = self.alloc_val(true);
-            self.blocks[bb].insts.push(IrInst::Const { dst: v });
+            if let Some(slit) = extract_string_lit(expr) {
+                self.blocks[bb].insts.push(IrInst::ConstStr { dst: v, lit: slit });
+            } else {
+                self.blocks[bb].insts.push(IrInst::Const { dst: v });
+            }
             return v;
         }
 
         // Direct variable lookup in current SSA environment
         if let Some(&existing) = env.get(expr) {
             return existing;
+        }
+
+        // 0. Java 8+ / Kotlin Lambda (`x -> body`, `(a, b) -> { ... }`, `{ x -> body }`) & Method Reference (`this::fn`, `Cls::fn`, `obj::fn`)
+        if self.is_java {
+            if let Some((lam_params, lam_body)) = parse_top_level_java_or_kt_lambda(expr) {
+                return self.spawn_lambda_closure(lam_params, lam_body, bb, env, line);
+            }
+            if !expr.contains('(') && !expr.contains(' ') && expr.contains("::") {
+                if let Some((lhs_ref, meth_ref)) = expr.rsplit_once("::") {
+                    let mr = meth_ref.trim();
+                    let lr = lhs_ref.trim();
+                    if !lr.is_empty() && is_valid_ident(mr) && mr != "class" {
+                        if mr == "new" {
+                            let th = self.infer_receiver_type_hint(lr, 0);
+                            let dst = self.alloc_val(false);
+                            self.blocks[bb].insts.push(IrInst::MakeClosure {
+                                dst,
+                                target_hint: th,
+                                fn_name: "<init>".to_string(),
+                                captured: Vec::new(),
+                            });
+                            return dst;
+                        }
+                        let mut cap_recv = Vec::new();
+                        if let Some(&rv) = env.get(lr) {
+                            cap_recv.push((lr.to_string(), rv));
+                        }
+                        let th = self.infer_receiver_type_hint(lr, 0);
+                        let dst = self.alloc_val(false);
+                        self.blocks[bb].insts.push(IrInst::MakeClosure {
+                            dst,
+                            target_hint: th,
+                            fn_name: mr.to_string(),
+                            captured: cap_recv,
+                        });
+                        return dst;
+                    }
+                }
+            }
+            // Kotlin trailing lambda `executor.execute { sink(cmd) }` or `items.forEach { sink(it) }`
+            if expr.ends_with('}') && !expr.starts_with('{') && !expr.starts_with("new ") {
+                if let Some(open_b) = find_trailing_brace_open(expr) {
+                    let head_part = expr[..open_b].trim();
+                    let brace_part = &expr[open_b..];
+                    if head_part.ends_with(')') {
+                        if let Some((r_opt, c_nm, a_sl)) = parse_top_level_call(head_part) {
+                            let combined = if a_sl.trim().is_empty() {
+                                match r_opt {
+                                    Some(r) => format!("{r}.{c_nm}({brace_part})"),
+                                    None => format!("{c_nm}({brace_part})"),
+                                }
+                            } else {
+                                match r_opt {
+                                    Some(r) => format!("{r}.{c_nm}({a_sl}, {brace_part})"),
+                                    None => format!("{c_nm}({a_sl}, {brace_part})"),
+                                }
+                            };
+                            return self.lower_expr_text(&combined, bb, env, line);
+                        }
+                    } else {
+                        let tail_id = head_part.rsplit('.').next().unwrap_or(head_part).trim();
+                        if is_valid_ident(tail_id)
+                            && !matches!(
+                                tail_id,
+                                "if" | "else" | "try" | "catch" | "finally" | "while" | "for" | "do" | "switch" | "when"
+                            )
+                        {
+                            let rewritten = format!("{head_part}({brace_part})");
+                            return self.lower_expr_text(&rewritten, bb, env, line);
+                        }
+                    }
+                }
+            }
         }
 
         // 1. IDA Hex-Rays raw JNIEnv vtable call:
@@ -2393,7 +2817,35 @@ impl<'a> SsaBuilder<'a> {
                             line,
                             is_constructor: true,
                         });
-                        if !arg_vids.is_empty() && matches!(short_cls, "Intent" | "StringBuilder" | "ObjectInputStream") {
+                        if short_cls == "Thread" && !arg_vids.is_empty() {
+                            let td = self.alloc_val(false);
+                            self.blocks[bb].insts.push(IrInst::Call {
+                                dst: Some(td),
+                                receiver: None,
+                                receiver_type_hint: "Thread".to_string(),
+                                callee_name: "execute".to_string(),
+                                indirect_callee: None,
+                                args: arg_vids,
+                                out_writes: Vec::new(),
+                                line,
+                                is_constructor: false,
+                            });
+                            return td;
+                        }
+                        if short_cls == "Intent" {
+                            let comp_locked = arg_strs.iter().any(|a| {
+                                let at = a.trim();
+                                at.ends_with(".class") || at.ends_with("::class.java")
+                            });
+                            let cp = self.alloc_val(!arg_vids.is_empty() && arg_vids.iter().all(|&v| self.is_const_val[v]));
+                            self.blocks[bb].insts.push(IrInst::IntentInit {
+                                dst: cp,
+                                srcs: arg_vids,
+                                component_locked: comp_locked,
+                            });
+                            return cp;
+                        }
+                        if !arg_vids.is_empty() && matches!(short_cls, "StringBuilder" | "ObjectInputStream") {
                             let cp = self.alloc_val(arg_vids.iter().all(|&v| self.is_const_val[v]));
                             self.blocks[bb].insts.push(IrInst::Copy {
                                 dst: cp,
@@ -2560,6 +3012,106 @@ impl<'a> SsaBuilder<'a> {
                 });
                 return dst;
             }
+            if self.is_java && recv_opt.is_none() && callee_name == "Intent" {
+                let comp_locked = arg_strs.iter().any(|a| {
+                    let at = a.trim();
+                    at.ends_with(".class") || at.ends_with("::class.java")
+                });
+                let dst = self.alloc_val(!arg_vids.is_empty() && arg_vids.iter().all(|&v| self.is_const_val[v]));
+                self.blocks[bb].insts.push(IrInst::IntentInit {
+                    dst,
+                    srcs: arg_vids,
+                    component_locked: comp_locked,
+                });
+                return dst;
+            }
+
+            let is_strict_num_coerce = matches!(
+                callee_name.as_str(),
+                "parseInt" | "parseLong" | "parseShort" | "parseByte" | "parseDouble" | "parseFloat"
+            ) && recv_opt
+                .as_deref()
+                .map(|r| matches!(r.trim(), "Integer" | "Long" | "Short" | "Byte" | "Double" | "Float"))
+                .unwrap_or(false)
+                || (callee_name == "fromString" && recv_opt.as_deref().map(|r| r.trim().ends_with("UUID")).unwrap_or(false))
+                || (matches!(callee_name.as_str(), "toInt" | "toLong") && self.is_java && arg_vids.is_empty() && recv_vid.is_some());
+            if is_strict_num_coerce {
+                let target_src_opt = arg_vids.first().copied().or(recv_vid);
+                let target_var_opt = if !arg_strs.is_empty() {
+                    Some(arg_strs[0].trim())
+                } else {
+                    recv_opt.as_deref().map(str::trim)
+                };
+                if let Some(sv) = target_src_opt {
+                    self.has_throw_exit = true;
+                    let keep_vm = if callee_name == "fromString" { 0 } else { VULN_MASK_NUMERIC_ONLY };
+                    let dst = self.alloc_val(self.is_const_val[sv]);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst,
+                        src: sv,
+                        keep_vuln_mask: keep_vm,
+                        clear_char_mask: CHAR_DANGER_ALL,
+                    });
+                    if let Some(vname) = target_var_opt {
+                        if let Some(&orig_v) = env.get(vname) {
+                            let dom_v = self.alloc_val(self.is_const_val[orig_v]);
+                            self.blocks[bb].insts.push(IrInst::MaskTaint {
+                                dst: dom_v,
+                                src: orig_v,
+                                keep_vuln_mask: keep_vm,
+                                clear_char_mask: CHAR_DANGER_ALL,
+                            });
+                            env.insert(vname.to_string(), dom_v);
+                        }
+                    }
+                    return dst;
+                }
+            }
+
+            if matches!(callee_name.as_str(), "atoi" | "atol" | "atoll" | "strtol" | "strtoul" | "strtoll" | "parseBoolean") {
+                if let Some(&sv) = arg_vids.first() {
+                    let dst = self.alloc_val(self.is_const_val[sv]);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst,
+                        src: sv,
+                        keep_vuln_mask: VULN_MASK_NUMERIC_ONLY,
+                        clear_char_mask: CHAR_DANGER_ALL,
+                    });
+                    return dst;
+                }
+            }
+
+            if (callee_name == "encode"
+                && recv_opt
+                    .as_deref()
+                    .map(|r| matches!(r.trim(), "URLEncoder" | "Uri" | "android.net.Uri" | "java.net.URLEncoder"))
+                    .unwrap_or(false))
+                || callee_name == "encodeURIComponent"
+            {
+                if let Some(&sv) = arg_vids.first() {
+                    let dst = self.alloc_val(self.is_const_val[sv]);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst,
+                        src: sv,
+                        keep_vuln_mask: VULN_MASK_ALL & !SinkKind::PathFileIo.vuln_bit() & !SinkKind::WebViewLoad.vuln_bit(),
+                        clear_char_mask: CHAR_DANGER_PATH_SEP | CHAR_DANGER_URL_SCHEME_HOST | CHAR_DANGER_HTML_JS | CHAR_DANGER_SHELL_META | CHAR_DANGER_SQL_QUOTE,
+                    });
+                    return dst;
+                }
+            }
+            if matches!(callee_name.as_str(), "escapeHtml" | "escapeHtml4" | "htmlEncode") {
+                if let Some(&sv) = arg_vids.first() {
+                    let dst = self.alloc_val(self.is_const_val[sv]);
+                    self.blocks[bb].insts.push(IrInst::MaskTaint {
+                        dst,
+                        src: sv,
+                        keep_vuln_mask: VULN_MASK_ALL,
+                        clear_char_mask: CHAR_DANGER_HTML_JS,
+                    });
+                    return dst;
+                }
+            }
+
             if matches!(callee_name.as_str(), "escapeshellarg" | "escapeshellcmd" | "quote" | "escapeEcmaScript") {
                 let dst = self.alloc_val(false);
                 self.blocks[bb].insts.push(IrInst::Copy {
@@ -2570,28 +3122,68 @@ impl<'a> SsaBuilder<'a> {
                 return dst;
             }
 
+            if self.is_java
+                && recv_vid.is_some()
+                && matches!(
+                    callee_name.as_str(),
+                    "setClass" | "setClassName" | "setComponent" | "setPackage" | "addFlags" | "setFlags" | "setType"
+                )
+            {
+                let r_v = recv_vid.unwrap();
+                let set_locked = match callee_name.as_str() {
+                    "setClass" => Some(arg_strs.get(1).map(|s| s.trim().ends_with(".class") || s.trim().ends_with("::class.java")).unwrap_or(false)),
+                    "setClassName" => Some(arg_vids.iter().all(|&v| self.is_const_val[v])),
+                    "setComponent" | "setPackage" => Some(arg_vids.iter().all(|&v| self.is_const_val[v])),
+                    _ => None,
+                };
+                let add_uri_grant = matches!(callee_name.as_str(), "addFlags" | "setFlags")
+                    && (arg_strs.iter().any(|s| s.contains("FLAG_GRANT_"))
+                        || arg_vids.iter().any(|&v| !self.is_const_val[v]));
+                let all_args_const = arg_vids.iter().all(|&v| self.is_const_val[v]);
+                let comp_taint_v = if set_locked == Some(false) {
+                    arg_vids.iter().copied().find(|&v| !self.is_const_val[v])
+                } else {
+                    None
+                };
+                let dst = self.alloc_val(self.is_const_val[r_v] && all_args_const);
+                self.blocks[bb].insts.push(IrInst::IntentMutate {
+                    dst,
+                    base: r_v,
+                    extra_val: comp_taint_v,
+                    set_locked,
+                    add_uri_grant,
+                });
+                if let Some(r_str) = recv_opt.as_deref() {
+                    let rt = r_str.trim();
+                    if env.contains_key(rt) {
+                        self.bind_var(env, rt, dst);
+                    }
+                }
+                return dst;
+            }
+
             if matches!(callee_name.as_str(), "put" | "putString" | "putCharSequence" | "putInt" | "putLong" | "putExtra")
                 && arg_vids.len() >= 2
             {
-                if let (Some(r_v), Some(r_str), Some(k_lit)) = (
-                    recv_vid,
-                    recv_opt.as_deref(),
-                    arg_strs.first().and_then(|s| extract_string_lit(s)),
-                ) {
-                    self.blocks[bb].insts.push(IrInst::StoreField {
-                        base: Some(r_v),
-                        owner_hint: r_str.trim().to_string(),
-                        field: format!("key:{k_lit}"),
-                        val: arg_vids[1],
-                        line,
-                    });
+                if let (Some(r_v), Some(r_str)) = (recv_vid, recv_opt.as_deref()) {
+                    if let Some(k_lit) = arg_strs.first().and_then(|s| extract_string_lit(s)) {
+                        self.blocks[bb].insts.push(IrInst::StoreField {
+                            base: Some(r_v),
+                            owner_hint: r_str.trim().to_string(),
+                            field: format!("key:{k_lit}"),
+                            val: arg_vids[1],
+                            line,
+                        });
+                    }
                     let r_ty = self.local_var_types.get(r_str.trim()).map(|s| s.as_str()).unwrap_or("");
                     if callee_name == "putExtra" || r_ty == "Intent" {
                         let dst = self.alloc_val(self.is_const_val[r_v] && self.is_const_val[arg_vids[1]]);
-                        self.blocks[bb].insts.push(IrInst::Copy {
+                        self.blocks[bb].insts.push(IrInst::IntentMutate {
                             dst,
-                            srcs: vec![r_v, arg_vids[1]],
-                            add_guard: GUARD_NONE,
+                            base: r_v,
+                            extra_val: Some(arg_vids[1]),
+                            set_locked: None,
+                            add_uri_grant: false,
                         });
                         if env.contains_key(r_str.trim()) {
                             self.bind_var(env, r_str.trim(), dst);
@@ -3371,6 +3963,192 @@ fn is_valid_ident(s: &str) -> bool {
     };
     (first.is_alphabetic() || first == '_' || first == '$')
         && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+fn find_trailing_brace_open(expr: &str) -> Option<usize> {
+    let bytes = expr.as_bytes();
+    if bytes.last().copied() != Some(b'}') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_q = 0u8;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        if in_q != 0 {
+            if b == in_q && (i == 0 || bytes[i - 1] != b'\\') {
+                in_q = 0;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_q = b,
+            b'}' => depth += 1,
+            b'{' => {
+                depth -= 1;
+                if depth == 0 {
+                    return if i > 0 { Some(i) } else { None };
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_lambda_param_list(lhs: &str) -> Option<Vec<(String, String)>> {
+    let t = lhs.trim();
+    if t == "()" {
+        return Some(Vec::new());
+    }
+    if is_valid_ident(t) && !matches!(t, "case" | "default" | "return" | "throw" | "new") {
+        return Some(vec![(t.to_string(), String::new())]);
+    }
+    if t.starts_with('(') && t.ends_with(')') && matching_outer_parens(t) {
+        let inner = t[1..t.len() - 1].trim();
+        if inner.is_empty() {
+            return Some(Vec::new());
+        }
+        let segs = split_top_level_args(inner);
+        let mut out = Vec::with_capacity(segs.len());
+        for seg in segs {
+            let s = seg.trim();
+            if s.is_empty() || s.contains('(') || s.contains('=') {
+                return None;
+            }
+            if is_valid_ident(s) {
+                out.push((s.to_string(), String::new()));
+            } else {
+                let (ns, ts) = parse_params_with_types(s, s.contains(':'));
+                if ns.len() == 1 {
+                    out.push((ns[0].clone(), ts.into_iter().next().unwrap_or_default()));
+                } else {
+                    return None;
+                }
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn parse_top_level_java_or_kt_lambda(expr: &str) -> Option<(Vec<(String, String)>, &str)> {
+    let t = expr.trim();
+    if t.len() < 4 {
+        return None;
+    }
+    if t.starts_with('{') && t.ends_with('}') && find_matching_brace(t, 0) == Some(t.len() - 1) {
+        let inner = t[1..t.len() - 1].trim();
+        if inner.is_empty() {
+            return Some((Vec::new(), ""));
+        }
+        let p = ir_patterns();
+        let segs_check = split_top_level_args(inner);
+        if !inner.contains(';') && !inner.contains("->") && segs_check.iter().all(|x| p.const_literal_only.is_match(x)) {
+            return None;
+        }
+        let bytes = inner.as_bytes();
+        let mut d = 0i32;
+        let mut in_q = 0u8;
+        let mut arrow_at = None;
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            let b = bytes[i];
+            if in_q != 0 {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == in_q {
+                    in_q = 0;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => in_q = b,
+                b'(' | b'[' | b'{' => d += 1,
+                b')' | b']' | b'}' => d = (d - 1).max(0),
+                b';' | b'\n' if d == 0 => break,
+                b'-' if d == 0 && bytes[i + 1] == b'>' => {
+                    arrow_at = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if let Some(ai) = arrow_at {
+            let raw_ps = inner[..ai].trim();
+            let body_s = inner[ai + 2..].trim();
+            let mut params = Vec::new();
+            for seg in split_top_level_args(raw_ps) {
+                let st = seg.trim();
+                if st.is_empty() || st == "_" {
+                    params.push(("_".to_string(), String::new()));
+                } else if let Some((pn, pt)) = st.split_once(':') {
+                    if is_valid_ident(pn.trim()) {
+                        params.push((pn.trim().to_string(), clean_java_type_ref(pt)));
+                    } else {
+                        return None;
+                    }
+                } else if is_valid_ident(st) {
+                    params.push((st.to_string(), String::new()));
+                } else {
+                    return None;
+                }
+            }
+            return Some((params, body_s));
+        }
+        let has_it = p.ident_tok.captures_iter(inner).any(|c| &c[1] == "it");
+        let params = if has_it {
+            vec![("it".to_string(), String::new())]
+        } else {
+            Vec::new()
+        };
+        return Some((params, inner));
+    }
+
+    if !t.contains("->") {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let mut d = 0i32;
+    let mut in_q = 0u8;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if in_q != 0 {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == in_q {
+                in_q = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_q = b,
+            b'(' | b'[' | b'{' => d += 1,
+            b')' | b']' | b'}' => d = (d - 1).max(0),
+            b'-' if d == 0 && bytes[i + 1] == b'>' => {
+                let lhs = t[..i].trim();
+                let rhs = t[i + 2..].trim();
+                if !rhs.is_empty() {
+                    if let Some(ps) = parse_lambda_param_list(lhs) {
+                        return Some((ps, rhs));
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_top_level_call(expr: &str) -> Option<(Option<String>, String, &str)> {
@@ -4206,7 +4984,7 @@ fn collect_ast_functions_recursive(
 
     let active_cls = if cls_chain.is_empty() { fallback_cls } else { cls_chain };
     if matches!(kind, "method_declaration" | "constructor_declaration" | "function_definition") {
-        if let Some(lf) = lower_single_ast_function(
+        if let Some((lf, spawned)) = lower_single_ast_function(
             node,
             src,
             lang,
@@ -4217,6 +4995,7 @@ fn collect_ast_functions_recursive(
             enclosing_fields,
         ) {
             out.push(lf);
+            out.extend(spawned);
         }
         if let Some(body) = node.child_by_field_name("body") {
             let mut cursor = body.walk();
@@ -4304,7 +5083,7 @@ fn lower_single_ast_function(
     current_cls: &str,
     imports: &HashMap<String, String>,
     enclosing_fields: &HashMap<String, String>,
-) -> Option<LoweredFunction> {
+) -> Option<(LoweredFunction, Vec<LoweredFunction>)> {
     let kind = node.kind();
     let mut declared_return_type = String::new();
     let (method_name, params_raw, annotations) = if kind == "function_definition" {
@@ -4365,8 +5144,21 @@ fn lower_single_ast_function(
     } else {
         current_cls.to_string()
     };
+    let sym_for_parent = if lang == "java" {
+        format!("{current_cls}.{method_name}")
+    } else if current_cls.is_empty() {
+        method_name.clone()
+    } else {
+        format!("{current_cls}::{method_name}")
+    };
     let mut builder = SsaBuilder::new(src, &fqcn, lang == "java");
     builder.class_fields = enclosing_fields.clone();
+    builder.fn_seed = node.start_byte() + 1;
+    builder.pkg_name = pkg.to_string();
+    builder.short_cls_name = current_cls.to_string();
+    builder.file_rel_path = rel_path.to_string();
+    builder.file_imports = imports.clone();
+    builder.enclosing_parent_info = Some((sym_for_parent, method_name.clone(), start_line, end_line));
     let mut env = HashMap::new();
     for (idx, (pname, pty)) in params.iter().zip(param_types.iter()).enumerate() {
         let vid = builder.alloc_val(false);
@@ -4398,33 +5190,38 @@ fn lower_single_ast_function(
     let is_noop_stub = lang == "java"
         && compute_is_disabled_noop_stub(current_cls, &builder.blocks, builder.has_throw_exit);
 
-    Some(LoweredFunction {
-        func_id: 0,
-        lang: lang.to_string(),
-        rel_path: rel_path.to_string(),
-        package_name: pkg.to_string(),
-        fqcn: fqcn.clone(),
-        class_name: current_cls.to_string(),
-        imports: imports.clone(),
-        method_name,
-        symbol,
-        start_line,
-        end_line,
-        params,
-        annotations,
-        is_jni_export,
-        is_serializable_cls: src.contains("implements Serializable") || src.contains("implements Externalizable"),
-        blocks: builder.blocks,
-        num_ssa_values: builder.next_val,
-        num_phis: builder.num_phis,
-        reassigned_from_nonconst_to_const: builder.reassigned_to_const.into_iter().collect(),
-        returned_guard_checks: builder.returned_guard_checks,
-        normal_exit_param_vids: builder.normal_exit_param_vids,
-        positive_return_vals: builder.positive_return_vals,
-        has_throw_exit: builder.has_throw_exit,
-        declared_return_type,
-        is_disabled_noop_stub: is_noop_stub,
-    })
+    let spawned = std::mem::take(&mut builder.spawned_closures);
+    Some((
+        LoweredFunction {
+            func_id: 0,
+            lang: lang.to_string(),
+            rel_path: rel_path.to_string(),
+            package_name: pkg.to_string(),
+            fqcn: fqcn.clone(),
+            class_name: current_cls.to_string(),
+            imports: imports.clone(),
+            method_name,
+            symbol,
+            start_line,
+            end_line,
+            params,
+            annotations,
+            is_jni_export,
+            is_serializable_cls: src.contains("implements Serializable") || src.contains("implements Externalizable"),
+            blocks: builder.blocks,
+            num_ssa_values: builder.next_val,
+            num_phis: builder.num_phis,
+            reassigned_from_nonconst_to_const: builder.reassigned_to_const.into_iter().collect(),
+            returned_guard_checks: builder.returned_guard_checks,
+            normal_exit_param_vids: builder.normal_exit_param_vids,
+            positive_return_vals: builder.positive_return_vals,
+            has_throw_exit: builder.has_throw_exit,
+            declared_return_type,
+            is_disabled_noop_stub: is_noop_stub,
+            enclosing_parent: None,
+        },
+        spawned,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4575,6 +5372,12 @@ fn lower_kotlin_or_fallback_file(
         let fqcn = if pkg.is_empty() { cls_name.clone() } else { format!("{pkg}.{cls_name}") };
         let mut builder = SsaBuilder::new(&clean, &fqcn, true);
         builder.class_fields = file_fields.clone();
+        builder.fn_seed = m0.start() + 1;
+        builder.pkg_name = pkg.to_string();
+        builder.short_cls_name = cls_name.clone();
+        builder.file_rel_path = rel_path.to_string();
+        builder.file_imports = imports.clone();
+        builder.enclosing_parent_info = Some((format!("{cls_name}.{mname}"), mname.clone(), start_line, end_line));
         let mut env = HashMap::new();
         for (idx, (pname, pty)) in params.iter().zip(param_types.iter()).enumerate() {
             let vid = builder.alloc_val(false);
@@ -4741,7 +5544,9 @@ fn lower_kotlin_or_fallback_file(
             has_throw_exit: builder.has_throw_exit,
             declared_return_type: decl_ret_ty,
             is_disabled_noop_stub: is_noop_stub_kt,
+            enclosing_parent: None,
         });
+        out.extend(builder.spawned_closures);
     }
 }
 
@@ -4783,10 +5588,33 @@ fn find_matching_brace(text: &str, open_idx: usize) -> Option<usize> {
 // 9. Tarjan SCC + Bottom-Up Interprocedural Function Summary Solver
 // ============================================================================
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ClosureBinding {
+    func_id: usize,
+    captured_facts: Vec<(String, BTreeSet<Origin>, GuardMask, VulnClassMask, CharDangerMask)>,
+}
+
+#[derive(Clone, Debug)]
+struct CallbackArgSpec {
+    origins: BTreeSet<Origin>,
+    guards: GuardMask,
+    vuln_mask: VulnClassMask,
+    char_mask: CharDangerMask,
+    str_val: StrAbstractVal,
+}
+
+#[derive(Clone, Debug)]
+struct CallbackEffect {
+    cb_param_idx: usize,
+    arg_specs: Vec<CallbackArgSpec>,
+    ret_flows_to_ret: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ParamSinkPath {
     param_idx: usize,
     sink_kind: SinkKind,
+    sink_api: String,
     guards: GuardMask,
     dst_fixed_cap: Option<u64>,
     alloc_overflow_scale: Option<(u64, i64)>, // Some((mul_scale, add_offset)) when 32-bit alloc wraparound applies
@@ -4813,13 +5641,17 @@ struct FieldSinkPath {
 
 #[derive(Clone, Default, Debug)]
 struct FuncSummary {
-    param_to_ret: Vec<(usize, GuardMask)>,
-    source_to_ret: Vec<(String, usize, GuardMask)>,
+    param_to_ret: Vec<(usize, GuardMask, VulnClassMask, CharDangerMask, StrAbstractVal)>,
+    captured_to_ret: Vec<(String, GuardMask, VulnClassMask, CharDangerMask)>,
+    source_to_ret: Vec<(String, usize, GuardMask, VulnClassMask, CharDangerMask)>,
     ret_concrete_types: BTreeSet<String>,
+    ret_closures: Vec<usize>,
     param_guards: Vec<(usize, GuardMask)>,
     normal_exit_param_guards: Vec<(usize, GuardMask)>,
-    out_param_from_param: Vec<(usize, usize, GuardMask)>,          // (src_param, dst_out_param, guard)
-    out_param_from_source: Vec<(usize, String, usize, GuardMask)>, // (dst_out_param, src_lbl, line, guard)
+    normal_exit_param_vuln_masks: Vec<(usize, VulnClassMask, CharDangerMask)>,
+    callback_effects: Vec<CallbackEffect>,
+    out_param_from_param: Vec<(usize, usize, GuardMask)>,
+    out_param_from_source: Vec<(usize, String, usize, GuardMask)>,
     param_to_class_field: Vec<(usize, String, String, GuardMask, usize)>,
     param_to_arg_offset: Vec<(usize, usize, String, GuardMask, usize)>,
     param_to_sinks: Vec<ParamSinkPath>,
@@ -4830,6 +5662,9 @@ struct FuncSummary {
 struct SsaValFact {
     origins: BTreeSet<Origin>,
     guards: GuardMask,
+    vuln_class_mask: VulnClassMask,
+    char_danger_mask: CharDangerMask,
+    str_val: StrAbstractVal,
     is_const: bool,
     is_fixed_buffer: bool,
     fixed_buf_cap: Option<u64>,
@@ -4843,6 +5678,7 @@ struct SsaValFact {
     taint_atoms: BTreeSet<PathAtom>,
     concrete_types: BTreeSet<String>,
     fn_targets: BTreeSet<usize>,
+    closures: Vec<ClosureBinding>,
     bool_guard_on_origins: Vec<(BTreeSet<Origin>, GuardMask)>,
     has_partial_phi_guard: bool,
 }
@@ -4852,6 +5688,9 @@ impl Default for SsaValFact {
         Self {
             origins: BTreeSet::new(),
             guards: GUARD_NONE,
+            vuln_class_mask: VULN_MASK_ALL,
+            char_danger_mask: CHAR_DANGER_ALL,
+            str_val: StrAbstractVal::default(),
             is_const: false,
             is_fixed_buffer: false,
             fixed_buf_cap: None,
@@ -4865,10 +5704,48 @@ impl Default for SsaValFact {
             taint_atoms: BTreeSet::new(),
             concrete_types: BTreeSet::new(),
             fn_targets: BTreeSet::new(),
+            closures: Vec::new(),
             bool_guard_on_origins: Vec::new(),
             has_partial_phi_guard: false,
         }
     }
+}
+
+fn is_sink_blocked_by_profile_or_lock(
+    tf: &SsaValFact,
+    kind: SinkKind,
+    sink_api: &str,
+) -> bool {
+    if (tf.vuln_class_mask & kind.vuln_bit()) == 0 {
+        return true;
+    }
+    let req_chars = if kind == SinkKind::WebViewLoad {
+        if matches!(sink_api, "loadData" | "loadDataWithBaseURL") {
+            CHAR_DANGER_HTML_JS
+        } else if sink_api == "evaluateJavascript" {
+            0
+        } else {
+            CHAR_DANGER_URL_SCHEME_HOST
+        }
+    } else {
+        kind.required_char_danger()
+    };
+    if req_chars != 0 && (tf.char_danger_mask & req_chars) == 0 {
+        return true;
+    }
+    if kind == SinkKind::IntentRedirect
+        && tf.str_val.intent_component_locked
+        && !tf.str_val.intent_has_uri_grant
+    {
+        return true;
+    }
+    if kind == SinkKind::WebViewLoad
+        && tf.str_val.url_host_locked
+        && is_url_navigation_sink_api(sink_api)
+    {
+        return true;
+    }
+    false
 }
 
 fn can_alloc_wrap_32bit(tf: &SsaValFact, mul_scale: u64, add_offset: i64) -> bool {
@@ -5508,6 +6385,7 @@ fn evaluate_function_ssa(
     let mut any_sink_present = false;
     let mut saw_infeasible_pruned_sink = false;
     let mut verified_fn_guards: GuardMask = GUARD_NONE;
+    let mut pending_selective_guards: GuardMask = GUARD_NONE;
     let mut called_throwing_validator = false;
 
     let rpo_order = compute_cfg_rpo(&f.blocks);
@@ -5530,23 +6408,45 @@ fn evaluate_function_ssa(
                 let mut saw_unguarded_tainted_branch = false;
                 let mut all_tainted_have_upper = true;
                 let mut any_tainted_in = false;
+                let mut vuln_union: VulnClassMask = 0;
+                let mut char_union: CharDangerMask = 0;
+                let mut phi_prefix: Option<String> = None;
+                let mut all_host_locked = true;
+                let mut all_intent_locked = true;
+                let mut any_uri_grant = false;
+                let mut any_live_in = false;
 
                 for &(pbb, iv) in &phi.incoming {
                     if !is_atom_set_sat(&f.blocks[pbb].path_atoms) {
                         continue;
                     }
+                    any_live_in = true;
                     let inf = &facts[iv];
                     if !inf.is_const {
                         merged.is_const = false;
                     }
+                    phi_prefix = Some(match phi_prefix {
+                        Some(prev_p) => longest_common_prefix(&prev_p, &inf.str_val.prefix),
+                        None => inf.str_val.prefix.clone(),
+                    });
+                    all_host_locked &= inf.str_val.url_host_locked;
+                    all_intent_locked &= inf.str_val.intent_component_locked;
+                    any_uri_grant |= inf.str_val.intent_has_uri_grant;
                     merged.concrete_types.extend(inf.concrete_types.iter().cloned());
                     merged.fn_targets.extend(inf.fn_targets.iter().copied());
+                    for cb in &inf.closures {
+                        if !merged.closures.contains(cb) {
+                            merged.closures.push(cb.clone());
+                        }
+                    }
                     if inf.fixed_buf_cap.is_some() {
                         merged.is_fixed_buffer = true;
                         merged.fixed_buf_cap = inf.fixed_buf_cap;
                     }
                     if !inf.origins.is_empty() {
                         any_tainted_in = true;
+                        vuln_union |= inf.vuln_class_mask;
+                        char_union |= inf.char_danger_mask;
                         merged.origins.extend(inf.origins.iter().cloned());
                         merged.alloc_sized_by.extend(inf.alloc_sized_by.iter().cloned());
                         merged.lo = merged.lo.min(inf.lo);
@@ -5577,6 +6477,18 @@ fn evaluate_function_ssa(
                 } else {
                     merged.has_upper_clamp = all_tainted_have_upper;
                 }
+                if any_tainted_in {
+                    merged.vuln_class_mask = vuln_union;
+                    merged.char_danger_mask = char_union;
+                }
+                if any_live_in {
+                    merged.str_val = StrAbstractVal {
+                        prefix: phi_prefix.unwrap_or_default(),
+                        url_host_locked: all_host_locked,
+                        intent_component_locked: all_intent_locked,
+                        intent_has_uri_grant: any_uri_grant,
+                    };
+                }
                 merged.guards = first_tainted_guard.unwrap_or(GUARD_NONE);
                 merged.taint_atoms = first_tainted_atoms.unwrap_or_default();
                 merged.has_partial_phi_guard = saw_guarded_branch && saw_unguarded_tainted_branch;
@@ -5588,8 +6500,136 @@ fn evaluate_function_ssa(
                     IrInst::Const { dst } => {
                         facts[*dst] = SsaValFact {
                             is_const: true,
+                            vuln_class_mask: 0,
+                            char_danger_mask: CHAR_DANGER_NONE,
                             ..Default::default()
                         };
+                    }
+                    IrInst::ConstStr { dst, lit } => {
+                        let pfx: String = lit.chars().take(48).collect();
+                        let host_locked = is_locked_http_url_prefix(lit);
+                        facts[*dst] = SsaValFact {
+                            is_const: true,
+                            vuln_class_mask: 0,
+                            char_danger_mask: CHAR_DANGER_NONE,
+                            str_val: StrAbstractVal {
+                                prefix: pfx,
+                                url_host_locked: host_locked,
+                                intent_component_locked: false,
+                                intent_has_uri_grant: false,
+                            },
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::MakeClosure {
+                        dst,
+                        target_hint,
+                        fn_name,
+                        captured,
+                    } => {
+                        let mut cbs = Vec::new();
+                        let mut cap_facts = Vec::new();
+                        for (cname, cvid) in captured {
+                            let cf = &facts[*cvid];
+                            if !cf.origins.is_empty() && !cf.is_const {
+                                cap_facts.push((
+                                    cname.clone(),
+                                    cf.origins.clone(),
+                                    cf.guards,
+                                    cf.vuln_class_mask,
+                                    cf.char_danger_mask,
+                                ));
+                            }
+                        }
+                        let is_ctor_ref = fn_name == "<init>";
+                        for (cfid, _) in idx.resolve_callees(fid, target_hint, fn_name, is_ctor_ref) {
+                            let b = ClosureBinding {
+                                func_id: cfid,
+                                captured_facts: cap_facts.clone(),
+                            };
+                            if !cbs.contains(&b) {
+                                cbs.push(b);
+                            }
+                        }
+                        facts[*dst] = SsaValFact {
+                            closures: cbs,
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::MaskTaint {
+                        dst,
+                        src,
+                        keep_vuln_mask,
+                        clear_char_mask,
+                    } => {
+                        let mut out_f = facts[*src].clone();
+                        out_f.vuln_class_mask &= *keep_vuln_mask;
+                        out_f.char_danger_mask &= !*clear_char_mask;
+                        facts[*dst] = out_f;
+                    }
+                    IrInst::IntentInit {
+                        dst,
+                        srcs,
+                        component_locked,
+                    } => {
+                        let mut out_f = SsaValFact {
+                            is_const: !srcs.is_empty() && srcs.iter().all(|&s| facts[s].is_const),
+                            vuln_class_mask: 0,
+                            char_danger_mask: CHAR_DANGER_NONE,
+                            str_val: StrAbstractVal {
+                                prefix: String::new(),
+                                url_host_locked: false,
+                                intent_component_locked: *component_locked,
+                                intent_has_uri_grant: false,
+                            },
+                            ..Default::default()
+                        };
+                        let mut g_acc: Option<GuardMask> = None;
+                        for &sv in srcs {
+                            let sf = &facts[sv];
+                            if !sf.origins.is_empty() && !sf.is_const {
+                                out_f.origins.extend(sf.origins.iter().cloned());
+                                out_f.vuln_class_mask |= sf.vuln_class_mask;
+                                out_f.char_danger_mask |= sf.char_danger_mask;
+                                out_f.taint_atoms.extend(sf.taint_atoms.iter().cloned());
+                                g_acc = Some(match g_acc {
+                                    Some(g) => g & sf.guards,
+                                    None => sf.guards,
+                                });
+                            }
+                        }
+                        out_f.guards = g_acc.unwrap_or(GUARD_NONE);
+                        facts[*dst] = out_f;
+                    }
+                    IrInst::IntentMutate {
+                        dst,
+                        base,
+                        extra_val,
+                        set_locked,
+                        add_uri_grant,
+                    } => {
+                        let mut out_f = facts[*base].clone();
+                        if let Some(lock_v) = set_locked {
+                            out_f.str_val.intent_component_locked = *lock_v;
+                        }
+                        if *add_uri_grant {
+                            out_f.str_val.intent_has_uri_grant = true;
+                        }
+                        if let Some(ev) = extra_val {
+                            let ef = &facts[*ev];
+                            if !ef.is_const {
+                                out_f.is_const = false;
+                            }
+                            if (!out_f.str_val.intent_component_locked || out_f.str_val.intent_has_uri_grant)
+                                && !ef.origins.is_empty()
+                            {
+                                out_f.origins.extend(ef.origins.iter().cloned());
+                                out_f.vuln_class_mask |= ef.vuln_class_mask;
+                                out_f.char_danger_mask |= ef.char_danger_mask;
+                                out_f.taint_atoms.extend(ef.taint_atoms.iter().cloned());
+                            }
+                        }
+                        facts[*dst] = out_f;
                     }
                     IrInst::FuncRef { dst, fn_name } => {
                         let mut targets = BTreeSet::new();
@@ -5644,29 +6684,50 @@ fn evaluate_function_ssa(
                             origs.insert(Origin::DirectSource(label.clone(), *line));
                             t_atoms.extend(bb.path_atoms.iter().cloned());
                         }
+                        let is_num = is_numeric_source_api(label);
                         facts[*dst] = SsaValFact {
                             origins: origs,
                             taint_atoms: t_atoms,
+                            vuln_class_mask: if is_num { VULN_MASK_NUMERIC_ONLY } else { VULN_MASK_ALL },
+                            char_danger_mask: if is_num { CHAR_DANGER_NONE } else { CHAR_DANGER_ALL },
                             ..Default::default()
                         };
                     }
                     IrInst::Copy { dst, srcs, add_guard } => {
                         let mut out_f = SsaValFact {
                             is_const: !srcs.is_empty() && srcs.iter().all(|&s| facts[s].is_const),
+                            vuln_class_mask: 0,
+                            char_danger_mask: CHAR_DANGER_NONE,
                             ..Default::default()
                         };
+                        if let Some(&first_sv) = srcs.first() {
+                            let f0 = &facts[first_sv];
+                            if f0.str_val.url_host_locked {
+                                out_f.str_val.prefix = f0.str_val.prefix.clone();
+                                out_f.str_val.url_host_locked = true;
+                            } else if srcs.len() == 1 {
+                                out_f.str_val = f0.str_val.clone();
+                            }
+                        }
                         let mut g_acc: Option<GuardMask> = None;
                         let mut atoms_acc: Option<BTreeSet<PathAtom>> = None;
                         for &sv in srcs {
                             let sf = &facts[sv];
                             out_f.concrete_types.extend(sf.concrete_types.iter().cloned());
                             out_f.fn_targets.extend(sf.fn_targets.iter().copied());
+                            for cb in &sf.closures {
+                                if !out_f.closures.contains(cb) {
+                                    out_f.closures.push(cb.clone());
+                                }
+                            }
                             if sf.fixed_buf_cap.is_some() {
                                 out_f.is_fixed_buffer = true;
                                 out_f.fixed_buf_cap = sf.fixed_buf_cap;
                             }
                             if !sf.origins.is_empty() {
                                 out_f.origins.extend(sf.origins.iter().cloned());
+                                out_f.vuln_class_mask |= sf.vuln_class_mask;
+                                out_f.char_danger_mask |= sf.char_danger_mask;
                                 out_f.has_partial_phi_guard |= sf.has_partial_phi_guard;
                                 if sf.has_upper_clamp {
                                     out_f.has_upper_clamp = true;
@@ -5703,6 +6764,10 @@ fn evaluate_function_ssa(
                             {
                                 eff_g |= GUARD_PATH_CANONICAL;
                             }
+                        }
+                        if out_f.origins.is_empty() && !out_f.is_const {
+                            out_f.vuln_class_mask = VULN_MASK_ALL;
+                            out_f.char_danger_mask = CHAR_DANGER_ALL;
                         }
                         out_f.guards = eff_g;
                         out_f.taint_atoms = atoms_acc.unwrap_or_default();
@@ -5921,10 +6986,17 @@ fn evaluate_function_ssa(
                             continue;
                         }
 
-                        // Resolve callees via: 0-CFA concrete receiver type (Java), indirect fn-ptr / vtable SSA target (C/IDA), or static signature
                         let mut callees: Vec<(usize, bool)> = Vec::new();
+                        let mut invoked_closure_bindings: Vec<(ClosureBinding, Vec<SsaValFact>, bool)> = Vec::new();
+
                         if !*is_constructor && f.lang == "java" {
                             if let Some(rv) = receiver {
+                                if !facts[*rv].closures.is_empty() {
+                                    let call_arg_facts: Vec<SsaValFact> = args.iter().map(|&av| facts[av].clone()).collect();
+                                    for cb in &facts[*rv].closures {
+                                        invoked_closure_bindings.push((cb.clone(), call_arg_facts.clone(), true));
+                                    }
+                                }
                                 if !facts[*rv].concrete_types.is_empty() {
                                     for ct in &facts[*rv].concrete_types {
                                         for pair in idx.resolve_callees(fid, ct, callee_name, false) {
@@ -5932,6 +7004,27 @@ fn evaluate_function_ssa(
                                                 callees.push(pair);
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            let is_zero_arg_exec = matches!(
+                                callee_name.as_str(),
+                                "execute" | "submit" | "post" | "postDelayed" | "postAtFrontOfQueue" | "runOnUiThread" | "runAsync" | "supplyAsync" | "fromCallable" | "defer"
+                            );
+                            let is_elem_hof = matches!(
+                                callee_name.as_str(),
+                                "forEach" | "map" | "flatMap" | "filter" | "ifPresent" | "onSuccess" | "subscribe" | "doOnNext" | "doOnSuccess" | "let" | "also"
+                            );
+                            if is_zero_arg_exec || is_elem_hof {
+                                let synth_args: Vec<SsaValFact> = if is_elem_hof {
+                                    receiver.map(|rv| vec![facts[rv].clone()]).unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                                let flows_ret = matches!(callee_name.as_str(), "map" | "flatMap" | "supplyAsync" | "submit" | "fromCallable" | "defer" | "let" | "also" | "doOnNext" | "doOnSuccess");
+                                for &av in args {
+                                    for cb in &facts[av].closures {
+                                        invoked_closure_bindings.push((cb.clone(), synth_args.clone(), flows_ret));
                                     }
                                 }
                             }
@@ -5997,10 +7090,10 @@ fn evaluate_function_ssa(
                             });
 
                             let mut callee_ret_cg = GUARD_NONE;
-                            for &(p_idx, cg) in &csum_chk.param_to_ret {
-                                if p_idx >= ashift {
-                                    if let Some(&caller_arg_v) = args.get(p_idx - ashift) {
-                                        callee_ret_cg |= facts[caller_arg_v].guards | cg;
+                            for (p_idx, cg, _, _, _) in &csum_chk.param_to_ret {
+                                if *p_idx >= ashift {
+                                    if let Some(&caller_arg_v) = args.get(*p_idx - ashift) {
+                                        callee_ret_cg |= facts[caller_arg_v].guards | *cg;
                                     }
                                 }
                             }
@@ -6008,6 +7101,39 @@ fn evaluate_function_ssa(
                                 None => callee_ret_cg,
                                 Some(prev) => prev & callee_ret_cg,
                             });
+                        }
+
+                        if !active_guard_callees.is_empty() {
+                            let mut must_vmask_map: Option<HashMap<usize, (VulnClassMask, CharDangerMask)>> = None;
+                            for &(cfid_chk, is_jni_chk) in &active_guard_callees {
+                                let ashift = if is_jni_chk { 2usize } else { 0usize };
+                                let mut cur_vm: HashMap<usize, (VulnClassMask, CharDangerMask)> = HashMap::new();
+                                for &(p_idx, vm, cm) in &summaries[cfid_chk].normal_exit_param_vuln_masks {
+                                    if p_idx >= ashift {
+                                        cur_vm.insert(p_idx - ashift, (vm, cm));
+                                    }
+                                }
+                                must_vmask_map = Some(match must_vmask_map {
+                                    None => cur_vm,
+                                    Some(prev) => prev
+                                        .into_iter()
+                                        .filter_map(|(k, (v1, c1))| cur_vm.get(&k).map(|&(v2, c2)| (k, (v1 | v2, c1 & c2))))
+                                        .collect(),
+                                });
+                            }
+                            if let Some(vmap) = must_vmask_map {
+                                if !vmap.is_empty() {
+                                    called_throwing_validator = true;
+                                }
+                                for (caller_arg_idx, (vm, cm)) in vmap {
+                                    if let Some(&caller_arg_v) = args.get(caller_arg_idx) {
+                                        if !facts[caller_arg_v].is_const {
+                                            facts[caller_arg_v].vuln_class_mask &= vm;
+                                            facts[caller_arg_v].char_danger_mask &= !cm;
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if let Some(must_map) = post_call_param_guards {
@@ -6056,24 +7182,266 @@ fn evaluate_function_ssa(
                             }
                         }
 
+                        let mut ret_vuln_union: VulnClassMask = 0;
+                        let mut ret_char_union: CharDangerMask = 0;
+                        let mut saw_any_ret_flow = false;
+                        let mut all_ret_host_locked = true;
+                        let mut all_ret_intent_locked = true;
+                        let mut any_ret_uri_grant = false;
+
+                        for &(cfid_cb, is_jni_cb) in &callees {
+                            let ashift_cb = if is_jni_cb { 2usize } else { 0usize };
+                            for cb_eff in &summaries[cfid_cb].callback_effects {
+                                if cb_eff.cb_param_idx >= ashift_cb {
+                                    if let Some(&cb_arg_v) = args.get(cb_eff.cb_param_idx - ashift_cb) {
+                                        let mut synth_facts = Vec::with_capacity(cb_eff.arg_specs.len());
+                                        for spec in &cb_eff.arg_specs {
+                                            let mut sf = SsaValFact {
+                                                guards: spec.guards,
+                                                vuln_class_mask: 0,
+                                                char_danger_mask: CHAR_DANGER_NONE,
+                                                str_val: spec.str_val.clone(),
+                                                ..Default::default()
+                                            };
+                                            for o in &spec.origins {
+                                                match o {
+                                                    Origin::Param(src_p) if *src_p >= ashift_cb => {
+                                                        if let Some(&outer_v) = args.get(*src_p - ashift_cb) {
+                                                            let of = &facts[outer_v];
+                                                            sf.origins.extend(of.origins.iter().cloned());
+                                                            sf.guards |= of.guards;
+                                                            sf.vuln_class_mask |= of.vuln_class_mask & spec.vuln_mask;
+                                                            sf.char_danger_mask |= of.char_danger_mask & spec.char_mask;
+                                                            sf.taint_atoms.extend(of.taint_atoms.iter().cloned());
+                                                            if of.str_val.url_host_locked {
+                                                                sf.str_val.url_host_locked = true;
+                                                            }
+                                                            if of.str_val.intent_component_locked {
+                                                                sf.str_val.intent_component_locked = true;
+                                                            }
+                                                            sf.str_val.intent_has_uri_grant |= of.str_val.intent_has_uri_grant;
+                                                        }
+                                                    }
+                                                    Origin::DirectSource(lbl, sln) => {
+                                                        sf.origins.insert(Origin::DirectSource(lbl.clone(), *sln));
+                                                        sf.vuln_class_mask |= spec.vuln_mask;
+                                                        sf.char_danger_mask |= spec.char_mask;
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            synth_facts.push(sf);
+                                        }
+                                        for cb_bind in &facts[cb_arg_v].closures {
+                                            invoked_closure_bindings.push((cb_bind.clone(), synth_facts.clone(), cb_eff.ret_flows_to_ret));
+                                        }
+                                        for &fn_fid in &facts[cb_arg_v].fn_targets {
+                                            invoked_closure_bindings.push((
+                                                ClosureBinding {
+                                                    func_id: fn_fid,
+                                                    captured_facts: Vec::new(),
+                                                },
+                                                synth_facts.clone(),
+                                                cb_eff.ret_flows_to_ret,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        for (cb_bind, cb_args, flows_to_ret) in &invoked_closure_bindings {
+                            let cb_fid = cb_bind.func_id;
+                            let cb_sum = &summaries[cb_fid];
+                            if *flows_to_ret {
+                                for (p_idx, cg, vm, cm, sv) in &cb_sum.param_to_ret {
+                                    if let Some(af) = cb_args.get(*p_idx) {
+                                        if !af.origins.is_empty() {
+                                            saw_any_ret_flow = true;
+                                            ret_fact.origins.extend(af.origins.iter().cloned());
+                                            ret_fact.guards |= af.guards | *cg;
+                                            ret_vuln_union |= af.vuln_class_mask & *vm;
+                                            ret_char_union |= af.char_danger_mask & *cm;
+                                            all_ret_host_locked &= af.str_val.url_host_locked || sv.url_host_locked;
+                                            all_ret_intent_locked &= af.str_val.intent_component_locked || sv.intent_component_locked;
+                                            any_ret_uri_grant |= af.str_val.intent_has_uri_grant || sv.intent_has_uri_grant;
+                                            if *cg != GUARD_NONE && bb_is_feasible && bb.path_atoms.is_empty() && !any_sink_saw_unguarded_taint {
+                                                verified_fn_guards |= *cg;
+                                            }
+                                        }
+                                    }
+                                }
+                                for (cap_name, cg, vm, cm) in &cb_sum.captured_to_ret {
+                                    for (bname, borigs, bg, bvm, bcm) in &cb_bind.captured_facts {
+                                        if bname == cap_name && !borigs.is_empty() {
+                                            saw_any_ret_flow = true;
+                                            ret_fact.origins.extend(borigs.iter().cloned());
+                                            ret_fact.guards |= *bg | *cg;
+                                            ret_vuln_union |= *bvm & *vm;
+                                            ret_char_union |= *bcm & *cm;
+                                            all_ret_host_locked = false;
+                                            all_ret_intent_locked = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if emit_side_effects && bb_is_feasible {
+                                for psink in &cb_sum.param_to_sinks {
+                                    if psink.hops >= max_hops {
+                                        continue;
+                                    }
+                                    if let Some(af) = cb_args.get(psink.param_idx) {
+                                        if af.is_const || af.origins.is_empty() || !are_atoms_compatible(&af.taint_atoms, &bb.path_atoms) {
+                                            continue;
+                                        }
+                                        any_sink_present = true;
+                                        any_sink_saw_taint = true;
+                                        if is_sink_blocked_by_profile_or_lock(af, psink.sink_kind, &psink.sink_api) {
+                                            if psink.sink_kind != SinkKind::IntentRedirect { pending_selective_guards |= psink.sink_kind.primary_guard_bit(); }
+                                            continue;
+                                        }
+                                        let tot_g = af.guards | psink.guards;
+                                        if (tot_g & psink.sink_kind.required_guards()) != 0 {
+                                            continue;
+                                        }
+                                        any_sink_saw_unguarded_taint = true;
+                                        for o in &af.origins {
+                                            if let Origin::DirectSource(slbl, sline) = o {
+                                                let sink_fn = &idx.funcs[psink.sink_func_id];
+                                                let mut chain = vec![
+                                                    IrWitnessStep {
+                                                        symbol: f.symbol.clone(),
+                                                        rel_path: f.rel_path.clone(),
+                                                        line: *sline,
+                                                        role: "entry_source".to_string(),
+                                                        detail: format!("reads untrusted `{slbl}`"),
+                                                    },
+                                                    IrWitnessStep {
+                                                        symbol: idx.funcs[cb_fid].symbol.clone(),
+                                                        rel_path: f.rel_path.clone(),
+                                                        line: *line,
+                                                        role: "closure_call_hop".to_string(),
+                                                        detail: format!("invokes closure `{}` via `{callee_name}`", idx.funcs[cb_fid].symbol),
+                                                    },
+                                                ];
+                                                chain.extend(psink.steps.clone());
+                                                findings.push(build_finding(
+                                                    f,
+                                                    sink_fn,
+                                                    psink.sink_kind,
+                                                    psink.sink_line,
+                                                    psink.hops + 1,
+                                                    psink.crosses_jni,
+                                                    None,
+                                                    "unguarded_closure_callback_taint_path".to_string(),
+                                                    None,
+                                                    chain,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                for fsink in &cb_sum.field_to_sinks {
+                                    if fsink.is_arg_offset.is_some() || fsink.hops >= max_hops {
+                                        continue;
+                                    }
+                                    for (bname, borigs, bg, bvm, bcm) in &cb_bind.captured_facts {
+                                        if bname == &fsink.field {
+                                            any_sink_present = true;
+                                            any_sink_saw_taint = true;
+                                            let probe_f = SsaValFact {
+                                                vuln_class_mask: *bvm,
+                                                char_danger_mask: *bcm,
+                                                ..Default::default()
+                                            };
+                                            if is_sink_blocked_by_profile_or_lock(&probe_f, fsink.sink_kind, "") {
+                                                if fsink.sink_kind != SinkKind::IntentRedirect { pending_selective_guards |= fsink.sink_kind.primary_guard_bit(); }
+                                                continue;
+                                            }
+                                            let tot_g = *bg | fsink.guards;
+                                            if (tot_g & fsink.sink_kind.required_guards()) != 0 {
+                                                continue;
+                                            }
+                                            any_sink_saw_unguarded_taint = true;
+                                            for o in borigs {
+                                                if let Origin::DirectSource(slbl, sline) = o {
+                                                    let sink_fn = &idx.funcs[fsink.sink_func_id];
+                                                    let mut chain = vec![
+                                                        IrWitnessStep {
+                                                            symbol: f.symbol.clone(),
+                                                            rel_path: f.rel_path.clone(),
+                                                            line: *sline,
+                                                            role: "entry_source".to_string(),
+                                                            detail: format!("captures tainted `{bname}` ({slbl})"),
+                                                        },
+                                                        IrWitnessStep {
+                                                            symbol: idx.funcs[cb_fid].symbol.clone(),
+                                                            rel_path: f.rel_path.clone(),
+                                                            line: *line,
+                                                            role: "closure_capture_hop".to_string(),
+                                                            detail: format!("dispatches captured `{bname}` into closure `{}`", idx.funcs[cb_fid].symbol),
+                                                        },
+                                                    ];
+                                                    chain.extend(fsink.steps.clone());
+                                                    findings.push(build_finding(
+                                                        f,
+                                                        sink_fn,
+                                                        fsink.sink_kind,
+                                                        fsink.sink_line,
+                                                        fsink.hops + 1,
+                                                        false,
+                                                        None,
+                                                        "unguarded_closure_upvalue_taint_path".to_string(),
+                                                        None,
+                                                        chain,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         for (cfid, is_jni_hop) in callees {
                             let csum = &summaries[cfid];
                             let arg_shift = if is_jni_hop { 2usize } else { 0usize };
 
-                            // 1. Compose return summaries & 0-CFA concrete return types (May-Union for origins!)
                             ret_fact.concrete_types.extend(csum.ret_concrete_types.iter().cloned());
-                            for &(p_idx, _cg) in &csum.param_to_ret {
-                                if p_idx >= arg_shift {
-                                    if let Some(&caller_arg_v) = args.get(p_idx - arg_shift) {
+                            for &rc_fid in &csum.ret_closures {
+                                let b = ClosureBinding {
+                                    func_id: rc_fid,
+                                    captured_facts: Vec::new(),
+                                };
+                                if !ret_fact.closures.contains(&b) {
+                                    ret_fact.closures.push(b);
+                                }
+                            }
+                            for (p_idx, _cg, vm, cm, sv) in &csum.param_to_ret {
+                                if *p_idx >= arg_shift {
+                                    if let Some(&caller_arg_v) = args.get(*p_idx - arg_shift) {
                                         let af = &facts[caller_arg_v];
+                                        if !af.origins.is_empty() {
+                                            saw_any_ret_flow = true;
+                                            ret_vuln_union |= af.vuln_class_mask & *vm;
+                                            ret_char_union |= af.char_danger_mask & *cm;
+                                            all_ret_host_locked &= af.str_val.url_host_locked || sv.url_host_locked;
+                                            all_ret_intent_locked &= af.str_val.intent_component_locked || sv.intent_component_locked;
+                                            any_ret_uri_grant |= af.str_val.intent_has_uri_grant || sv.intent_has_uri_grant;
+                                        }
                                         ret_fact.origins.extend(af.origins.iter().cloned());
                                         ret_fact.taint_atoms.extend(af.taint_atoms.iter().cloned());
                                     }
                                 }
                             }
-                            for (slbl, sline, sg) in &csum.source_to_ret {
+                            for (slbl, sline, sg, svm, scm) in &csum.source_to_ret {
+                                saw_any_ret_flow = true;
                                 ret_fact.origins.insert(Origin::DirectSource(slbl.clone(), *sline));
                                 ret_fact.guards |= *sg;
+                                ret_vuln_union |= *svm;
+                                ret_char_union |= *scm;
+                                all_ret_host_locked = false;
+                                all_ret_intent_locked = false;
                             }
 
                             // 1b. Compose SVF Output-Pointer Summaries (`extract_pkt(pkt, &cmd_ptr)`)
@@ -6270,6 +7638,13 @@ fn evaluate_function_ssa(
                                     };
 
                                     any_sink_saw_taint = true;
+                                    if override_vkind.is_none()
+                                        && !cap_exceeded
+                                        && is_sink_blocked_by_profile_or_lock(af, psink.sink_kind, &psink.sink_api)
+                                    {
+                                        if psink.sink_kind != SinkKind::IntentRedirect { pending_selective_guards |= psink.sink_kind.primary_guard_bit(); }
+                                        continue;
+                                    }
                                     if override_vkind.is_none() && !cap_exceeded && (total_guards & req_g) != 0 {
                                         continue;
                                     }
@@ -6334,16 +7709,41 @@ fn evaluate_function_ssa(
                             }
                         }
 
+                        if saw_any_ret_flow {
+                            ret_fact.vuln_class_mask = ret_vuln_union;
+                            ret_fact.char_danger_mask = ret_char_union;
+                            ret_fact.str_val.url_host_locked = all_ret_host_locked;
+                            ret_fact.str_val.intent_component_locked = all_ret_intent_locked;
+                            ret_fact.str_val.intent_has_uri_grant = any_ret_uri_grant;
+                        }
                         if let Some(d) = dst {
+                            if ret_fact.origins.is_empty()
+                                && matches!(
+                                    callee_name.as_str(),
+                                    "of" | "ofNullable" | "asList" | "singletonList" | "singleton" | "unmodifiableList" | "just" | "completedFuture" | "valueOf"
+                                )
+                            {
+                                for &av in args {
+                                    if !facts[av].is_const && !facts[av].origins.is_empty() {
+                                        ret_fact.origins.extend(facts[av].origins.iter().cloned());
+                                        ret_fact.guards |= facts[av].guards;
+                                        ret_fact.vuln_class_mask |= facts[av].vuln_class_mask;
+                                        ret_fact.char_danger_mask |= facts[av].char_danger_mask;
+                                        ret_fact.taint_atoms.extend(facts[av].taint_atoms.iter().cloned());
+                                    }
+                                }
+                            }
                             if let Some(rv) = receiver {
                                 if ret_fact.origins.is_empty()
                                     && matches!(
                                         callee_name.as_str(),
-                                        "getPath" | "getHost" | "getAuthority" | "getLastPathSegment" | "getExtras" | "getText" | "c_str" | "data"
+                                        "getPath" | "getHost" | "getAuthority" | "getLastPathSegment" | "getExtras" | "getText" | "c_str" | "data" | "stream" | "parallelStream" | "iterator" | "orElse" | "toString" | "trim" | "strip" | "subscribeOn" | "observeOn"
                                     )
                                 {
                                     ret_fact.origins.extend(facts[*rv].origins.iter().cloned());
                                     ret_fact.guards |= facts[*rv].guards;
+                                    ret_fact.vuln_class_mask = facts[*rv].vuln_class_mask;
+                                    ret_fact.char_danger_mask = facts[*rv].char_danger_mask;
                                     ret_fact.taint_atoms.extend(facts[*rv].taint_atoms.iter().cloned());
                                 }
                                 if matches!(callee_name.as_str(), "data" | "c_str") && !facts[*rv].alloc_sized_by.is_empty() {
@@ -6408,6 +7808,13 @@ fn evaluate_function_ssa(
                             }
                         }
                         any_sink_saw_taint = true;
+                        if override_vkind.is_none()
+                            && override_gnote.is_none()
+                            && is_sink_blocked_by_profile_or_lock(tf, *kind, sink_api)
+                        {
+                            if *kind != SinkKind::IntentRedirect { pending_selective_guards |= kind.primary_guard_bit(); }
+                            continue;
+                        }
                         if override_vkind.is_none() && override_gnote.is_none() && (tf.guards & kind.required_guards()) != 0 {
                             continue;
                         }
@@ -6474,25 +7881,58 @@ fn evaluate_function_ssa(
     }
 
     // Build modular `FuncSummary` from converged SSA `facts`!
+    if !any_sink_saw_unguarded_taint && pending_selective_guards != GUARD_NONE {
+        verified_fn_guards |= pending_selective_guards;
+    }
+
     let mut sum = FuncSummary::default();
+    let mut returned_vids: HashSet<ValueId> = HashSet::new();
 
     for bb in &f.blocks {
         if !is_atom_set_sat(&bb.path_atoms) {
             continue;
         }
         if let Terminator::Return(Some(rv), _rline) = bb.term {
+            returned_vids.insert(rv);
             let rf = &facts[rv];
             sum.ret_concrete_types.extend(rf.concrete_types.iter().cloned());
+            for cb in &rf.closures {
+                if !sum.ret_closures.contains(&cb.func_id) {
+                    sum.ret_closures.push(cb.func_id);
+                }
+            }
             for o in &rf.origins {
                 match o {
                     Origin::Param(pidx) => {
-                        if !sum.param_to_ret.iter().any(|&(p, _)| p == *pidx) {
-                            sum.param_to_ret.push((*pidx, rf.guards));
+                        if !sum.param_to_ret.iter().any(|(p, _, _, _, _)| *p == *pidx) {
+                            sum.param_to_ret.push((
+                                *pidx,
+                                rf.guards,
+                                rf.vuln_class_mask,
+                                rf.char_danger_mask,
+                                rf.str_val.clone(),
+                            ));
+                        }
+                    }
+                    Origin::ClassField(_, fld) => {
+                        if !sum.captured_to_ret.iter().any(|(fn_s, _, _, _)| fn_s == fld) {
+                            sum.captured_to_ret.push((
+                                fld.clone(),
+                                rf.guards,
+                                rf.vuln_class_mask,
+                                rf.char_danger_mask,
+                            ));
                         }
                     }
                     Origin::DirectSource(lbl, sline) => {
-                        if !sum.source_to_ret.iter().any(|(l, _, _)| l == lbl) && sum.source_to_ret.len() < 4 {
-                            sum.source_to_ret.push((lbl.clone(), *sline, rf.guards));
+                        if !sum.source_to_ret.iter().any(|(l, _, _, _, _)| l == lbl) && sum.source_to_ret.len() < 4 {
+                            sum.source_to_ret.push((
+                                lbl.clone(),
+                                *sline,
+                                rf.guards,
+                                rf.vuln_class_mask,
+                                rf.char_danger_mask,
+                            ));
                         }
                     }
                     _ => {}
@@ -6575,14 +8015,33 @@ fn evaluate_function_ssa(
                 }
                 let mut final_g = inter_g.unwrap_or(GUARD_NONE);
                 if non_bool_exits.len() == 1 {
-                    for &(rp, rg) in &sum.param_to_ret {
-                        if rp == pidx {
-                            final_g |= rg;
+                    for (rp, rg, _, _, _) in &sum.param_to_ret {
+                        if *rp == pidx {
+                            final_g |= *rg;
                         }
                     }
                 }
                 if final_g != GUARD_NONE {
                     sum.normal_exit_param_guards.push((pidx, final_g));
+                }
+                let mut union_vm: VulnClassMask = 0;
+                let mut inter_clear_cm: Option<CharDangerMask> = None;
+                for snap in &non_bool_exits {
+                    if let Some(&(_, vid)) = snap.iter().find(|&&(p, _)| p == pidx) {
+                        union_vm |= facts[vid].vuln_class_mask;
+                        let cleared = CHAR_DANGER_ALL & !facts[vid].char_danger_mask;
+                        inter_clear_cm = Some(match inter_clear_cm {
+                            Some(prev) => prev & cleared,
+                            None => cleared,
+                        });
+                    } else {
+                        union_vm = VULN_MASK_ALL;
+                        inter_clear_cm = Some(CHAR_DANGER_NONE);
+                    }
+                }
+                let eff_clear = inter_clear_cm.unwrap_or(CHAR_DANGER_NONE);
+                if union_vm != VULN_MASK_ALL || eff_clear != CHAR_DANGER_NONE {
+                    sum.normal_exit_param_vuln_masks.push((pidx, union_vm, eff_clear));
                 }
             }
         }
@@ -6664,6 +8123,9 @@ fn evaluate_function_ssa(
                         }
                     }
                     let cap_exceeded = dst_cap.map(|c| tf.has_upper_clamp && tf.hi > c as i128).unwrap_or(false);
+                    if alloc_ovf.is_none() && !cap_exceeded && is_sink_blocked_by_profile_or_lock(tf, *kind, sink_api) {
+                        continue;
+                    }
                     if alloc_ovf.is_none() && !cap_exceeded && (tf.guards & kind.required_guards()) != 0 {
                         continue;
                     }
@@ -6681,6 +8143,7 @@ fn evaluate_function_ssa(
                                     sum.param_to_sinks.push(ParamSinkPath {
                                         param_idx: *pidx,
                                         sink_kind: *kind,
+                                        sink_api: sink_api.clone(),
                                         guards: tf.guards,
                                         dst_fixed_cap: dst_cap,
                                         alloc_overflow_scale: alloc_ovf,
@@ -6728,6 +8191,7 @@ fn evaluate_function_ssa(
                     }
                 }
                 IrInst::Call {
+                    dst,
                     receiver,
                     receiver_type_hint,
                     callee_name,
@@ -6765,6 +8229,153 @@ fn evaluate_function_ssa(
                         }
                     }
 
+                    if !*is_constructor && callees.is_empty() && sum.callback_effects.len() < 4 {
+                        let cb_carrier_opt = if f.lang == "java" { *receiver } else { *indirect_callee };
+                        if let Some(cb_v) = cb_carrier_opt {
+                            if facts[cb_v].closures.is_empty() && !matches!(callee_name.as_str(), "toString" | "hashCode" | "equals" | "getClass") {
+                                for o in &facts[cb_v].origins {
+                                    if let Origin::Param(cb_pidx) = o {
+                                        let arg_specs: Vec<CallbackArgSpec> = args
+                                            .iter()
+                                            .map(|&av| {
+                                                let af = &facts[av];
+                                                CallbackArgSpec {
+                                                    origins: af.origins.clone(),
+                                                    guards: af.guards,
+                                                    vuln_mask: af.vuln_class_mask,
+                                                    char_mask: af.char_danger_mask,
+                                                    str_val: af.str_val.clone(),
+                                                }
+                                            })
+                                            .collect();
+                                        let ret_flows = dst.map(|d| returned_vids.contains(&d)).unwrap_or(false);
+                                        sum.callback_effects.push(CallbackEffect {
+                                            cb_param_idx: *cb_pidx,
+                                            arg_specs,
+                                            ret_flows_to_ret: ret_flows,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !*is_constructor && f.lang == "java" {
+                        let mut sum_closures: Vec<(ClosureBinding, Vec<ValueId>)> = Vec::new();
+                        if let Some(rv) = receiver {
+                            for cb in &facts[*rv].closures {
+                                sum_closures.push((cb.clone(), args.clone()));
+                            }
+                        }
+                        if matches!(
+                            callee_name.as_str(),
+                            "execute" | "submit" | "post" | "postDelayed" | "runOnUiThread" | "runAsync" | "supplyAsync" | "forEach" | "map" | "flatMap" | "filter" | "ifPresent"
+                        ) {
+                            let elem_args: Vec<ValueId> = if matches!(callee_name.as_str(), "forEach" | "map" | "flatMap" | "filter" | "ifPresent") {
+                                receiver.map(|rv| vec![rv]).unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            for &av in args {
+                                for cb in &facts[av].closures {
+                                    sum_closures.push((cb.clone(), elem_args.clone()));
+                                }
+                            }
+                        }
+                        for (cb_b, cb_avids) in sum_closures {
+                            let cb_sum = &summaries[cb_b.func_id];
+                            for psink in &cb_sum.param_to_sinks {
+                                if psink.hops + 1 < max_hops {
+                                    if let Some(&av) = cb_avids.get(psink.param_idx) {
+                                        let af = &facts[av];
+                                        if !af.is_const
+                                            && !is_sink_blocked_by_profile_or_lock(af, psink.sink_kind, &psink.sink_api)
+                                            && ((af.guards | psink.guards) & psink.sink_kind.required_guards()) == 0
+                                        {
+                                            let mut ns = vec![IrWitnessStep {
+                                                symbol: idx.funcs[cb_b.func_id].symbol.clone(),
+                                                rel_path: f.rel_path.clone(),
+                                                line: *line,
+                                                role: "closure_call_hop".to_string(),
+                                                detail: format!("invokes closure `{}`", idx.funcs[cb_b.func_id].symbol),
+                                            }];
+                                            ns.extend(psink.steps.clone());
+                                            for o in &af.origins {
+                                                if let Origin::Param(pidx) = o {
+                                                    if !sum.param_to_sinks.iter().any(|x| x.param_idx == *pidx && x.sink_kind == psink.sink_kind)
+                                                        && sum.param_to_sinks.len() < 12
+                                                    {
+                                                        sum.param_to_sinks.push(ParamSinkPath {
+                                                            param_idx: *pidx,
+                                                            sink_kind: psink.sink_kind,
+                                                            sink_api: psink.sink_api.clone(),
+                                                            guards: af.guards | psink.guards,
+                                                            dst_fixed_cap: None,
+                                                            alloc_overflow_scale: None,
+                                                            hops: psink.hops + 1,
+                                                            has_partial_phi_guard: af.has_partial_phi_guard,
+                                                            sink_func_id: psink.sink_func_id,
+                                                            sink_line: psink.sink_line,
+                                                            crosses_jni: psink.crosses_jni,
+                                                            steps: ns.clone(),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for fsink in &cb_sum.field_to_sinks {
+                                if fsink.is_arg_offset.is_none() && fsink.hops + 1 < max_hops {
+                                    for (bname, borigs, bg, bvm, bcm) in &cb_b.captured_facts {
+                                        if bname == &fsink.field {
+                                            let probe = SsaValFact {
+                                                vuln_class_mask: *bvm,
+                                                char_danger_mask: *bcm,
+                                                ..Default::default()
+                                            };
+                                            if !is_sink_blocked_by_profile_or_lock(&probe, fsink.sink_kind, "")
+                                                && ((*bg | fsink.guards) & fsink.sink_kind.required_guards()) == 0
+                                            {
+                                                let mut ns = vec![IrWitnessStep {
+                                                    symbol: idx.funcs[cb_b.func_id].symbol.clone(),
+                                                    rel_path: f.rel_path.clone(),
+                                                    line: *line,
+                                                    role: "closure_capture_hop".to_string(),
+                                                    detail: format!("captures `{bname}` into closure `{}`", idx.funcs[cb_b.func_id].symbol),
+                                                }];
+                                                ns.extend(fsink.steps.clone());
+                                                for o in borigs {
+                                                    if let Origin::Param(pidx) = o {
+                                                        if !sum.param_to_sinks.iter().any(|x| x.param_idx == *pidx && x.sink_kind == fsink.sink_kind)
+                                                            && sum.param_to_sinks.len() < 12
+                                                        {
+                                                            sum.param_to_sinks.push(ParamSinkPath {
+                                                                param_idx: *pidx,
+                                                                sink_kind: fsink.sink_kind,
+                                                                sink_api: String::new(),
+                                                                guards: *bg | fsink.guards,
+                                                                dst_fixed_cap: None,
+                                                                alloc_overflow_scale: None,
+                                                                hops: fsink.hops + 1,
+                                                                has_partial_phi_guard: false,
+                                                                sink_func_id: fsink.sink_func_id,
+                                                                sink_line: fsink.sink_line,
+                                                                crosses_jni: false,
+                                                                steps: ns.clone(),
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     for (cfid, is_jni_hop) in callees {
                         let csum = &summaries[cfid];
                         let arg_shift = if is_jni_hop { 2usize } else { 0usize };
@@ -6792,6 +8403,7 @@ fn evaluate_function_ssa(
                                                             sum.param_to_sinks.push(ParamSinkPath {
                                                                 param_idx: *pidx,
                                                                 sink_kind: fsink.sink_kind,
+                                                                sink_api: String::new(),
                                                                 guards: fsink.guards,
                                                                 dst_fixed_cap: None,
                                                                 alloc_overflow_scale: None,
@@ -6853,6 +8465,12 @@ fn evaluate_function_ssa(
                             if psink.alloc_overflow_scale.is_some() && !ovf_ok {
                                 continue;
                             }
+                            if psink.alloc_overflow_scale.is_none()
+                                && !cap_ex
+                                && is_sink_blocked_by_profile_or_lock(af, psink.sink_kind, &psink.sink_api)
+                            {
+                                continue;
+                            }
                             if psink.alloc_overflow_scale.is_none() && !cap_ex && (comb_g & psink.sink_kind.required_guards()) != 0 {
                                 continue;
                             }
@@ -6875,6 +8493,7 @@ fn evaluate_function_ssa(
                                             sum.param_to_sinks.push(ParamSinkPath {
                                                 param_idx: *pidx,
                                                 sink_kind: psink.sink_kind,
+                                                sink_api: psink.sink_api.clone(),
                                                 guards: comb_g,
                                                 dst_fixed_cap: psink.dst_fixed_cap,
                                                 alloc_overflow_scale: psink.alloc_overflow_scale,
@@ -6999,12 +8618,12 @@ fn build_finding(
         entry_start_line: entry_fn.start_line,
         entry_end_line: entry_fn.end_line,
         entry_language: entry_fn.lang.clone(),
-        sink_symbol: sink_fn.symbol.clone(),
+        sink_symbol: sink_fn.enclosing_parent.as_ref().map(|p| p.0.clone()).unwrap_or_else(|| sink_fn.symbol.clone()),
         sink_class: sink_fn.class_name.clone(),
-        sink_method: sink_fn.method_name.clone(),
+        sink_method: sink_fn.enclosing_parent.as_ref().map(|p| p.1.clone()).unwrap_or_else(|| sink_fn.method_name.clone()),
         sink_rel_path: sink_fn.rel_path.clone(),
-        sink_start_line: sink_fn.start_line,
-        sink_end_line: sink_fn.end_line,
+        sink_start_line: sink_fn.enclosing_parent.as_ref().map(|p| p.2).unwrap_or(sink_fn.start_line),
+        sink_end_line: sink_fn.enclosing_parent.as_ref().map(|p| p.3).unwrap_or(sink_fn.end_line),
         sink_line,
         sink_language: sink_fn.lang.clone(),
         hop_count,
@@ -7517,6 +9136,18 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
                             }
                         }
                     }
+                    IrInst::MakeClosure {
+                        target_hint,
+                        fn_name,
+                        ..
+                    } => {
+                        let is_ctor_ref = fn_name == "<init>";
+                        for (cfid, _) in gidx.resolve_callees(fid, target_hint, fn_name, is_ctor_ref) {
+                            if cfid != fid && seen_c.insert(cfid) {
+                                adj[fid].push(cfid);
+                            }
+                        }
+                    }
                     IrInst::Call {
                         receiver_type_hint,
                         callee_name,
@@ -7604,7 +9235,7 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
             if let Some(d) = disp {
                 all_disproofs.push(d);
             }
-            if v_gmask != GUARD_NONE {
+            if v_gmask != GUARD_NONE && gidx.funcs[fid].enclosing_parent.is_none() {
                 let gnames = guard_mask_to_names(v_gmask);
                 if !gnames.is_empty() {
                     let fn_meta = &gidx.funcs[fid];
@@ -7642,6 +9273,21 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         }
     }
 
+    let closures_lowered = gidx
+        .funcs
+        .iter()
+        .map(|fn_m| {
+            fn_m.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .filter(|ins| matches!(ins, IrInst::MakeClosure { .. } | IrInst::FuncRef { .. }))
+                .count()
+        })
+        .sum();
+    let callback_summaries_inferred = summaries
+        .iter()
+        .filter(|s| !s.callback_effects.is_empty())
+        .count();
     let max_chain_hops = all_findings.iter().map(|f| f.hop_count).max().unwrap_or(0);
     let stats = IrSsaStats {
         functions_lowered: n_funcs,
@@ -7656,6 +9302,8 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         verified_guard_functions_count: all_verified_guards.len(),
         polymorphic_types_indexed,
         cha_rta_call_edges,
+        closures_lowered,
+        callback_summaries_inferred,
     };
 
     let resp = IrSsaResp {

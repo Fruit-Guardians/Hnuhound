@@ -1,4 +1,4 @@
 """Hnuhound: Mathematically grounded multi-language static code preprocessor."""
 
 __all__ = ["__version__"]
-__version__ = "2.10.0"
+__version__ = "2.11.0"
