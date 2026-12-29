@@ -1419,7 +1419,7 @@ impl<'a> SsaBuilder<'a> {
             }
             if matches!(
                 callee_name.as_str(),
-                "append" | "putExtra" | "setData" | "replace" | "substring" | "trim"
+                "append" | "add" | "addAll" | "putExtra" | "setData" | "replace" | "substring" | "trim"
                     | "toString" | "parse" | "toUri" | "decode" | "encodeToString"
                     | "fromJson" | "optString" | "getAsString" | "valueOf"
                     | "resolve" | "resolveSibling" | "toAbsolutePath" | "normalize"
@@ -1447,7 +1447,7 @@ impl<'a> SsaBuilder<'a> {
                         }
                     }
                 }
-                if matches!(callee_name.as_str(), "append" | "putExtra" | "setData") {
+                if matches!(callee_name.as_str(), "append" | "add" | "addAll" | "putExtra" | "setData") {
                     if let Some(rname) = recv_opt.as_deref() {
                         let rt = rname.trim();
                         if env.contains_key(rt) {

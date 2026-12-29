@@ -1,4 +1,5 @@
-"""Pure-Python Pass 3a Android IPC Extra-key pairing, Pass 3b JNI BoundaryContracts, and Pass 3c Shannon EIG ranker."""
+"""Pure-Python Pass 3a Android IPC Extra-key pairing, Pass 3b JNI BoundaryContracts,
+Pass 3c Shannon EIG ranker, and static Auto-Verification Gate for Round-2 closed-loop solving."""
 
 from __future__ import annotations
 
@@ -6,11 +7,289 @@ import math
 from typing import Any
 
 from .domain import (
+    _PY_SINK_KIND_SIG,
     _py_bin_entropy_bits,
     _py_describe_taint_profile,
     _py_is_sink_blocked_by_profile_or_lock,
     _py_req_guards_set,
 )
+
+
+def _py_infer_external_sink_spec(owner_t: str, meth_n: str, arity: int) -> tuple[str, int] | None:
+    if arity <= 0:
+        return None
+    dot_short = owner_t.rsplit(".", 1)[-1]
+    short_own = dot_short.rsplit("::", 1)[-1]
+    if meth_n in {"execSQL", "rawQuery", "compileStatement", "createNativeQuery", "createSQLQuery"}:
+        return ("sql_raw", 0)
+    if meth_n in {"execute", "executeQuery", "executeUpdate", "batchUpdate", "query", "queryForObject", "queryForList", "update"} and short_own in {
+        "SupportSQLiteDatabase",
+        "SQLiteDatabase",
+        "JdbcTemplate",
+        "NamedParameterJdbcTemplate",
+        "Statement",
+        "Connection",
+    }:
+        return ("sql_raw", 0)
+    if meth_n in {"load", "loadAll", "loadAs"} and short_own == "Yaml" and (arity == 1 or meth_n != "loadAs"):
+        return ("deserialization", 0)
+    if meth_n == "lookup" and short_own in {"InitialContext", "DirContext", "InitialDirContext"}:
+        return ("deserialization", 0)
+    if meth_n == "setDataSourceName" and short_own == "JdbcRowSetImpl":
+        return ("deserialization", 0)
+    if meth_n == "readObject" and short_own == "XMLDecoder":
+        return ("deserialization", 0)
+    if meth_n == "load" and ("torch::jit" in owner_t or short_own == "jit"):
+        return ("path_file_io", 0)
+    if meth_n in {"writeStringToFile", "writeByteArrayToFile", "forceDelete"} and short_own == "FileUtils":
+        return ("path_file_io", 0)
+    if meth_n in {"copyFile", "copyInputStreamToFile"} and short_own == "FileUtils" and arity >= 2:
+        return ("path_file_io", 1)
+    if meth_n == "execute" and ("commons.exec" in owner_t or short_own == "DefaultExecutor"):
+        return ("command_exec", 0)
+    return None
+
+
+def _py_infer_domain_sanitizer_spec(owner_t: str, meth_n: str) -> tuple[list[str], list[str]] | None:
+    ml = meth_n.lower()
+    short_own = owner_t.rsplit(".", 1)[-1]
+    if ml.startswith(("escapehtml", "forhtml", "htmlescape", "escapexml")) or (short_own == "Builder" and meth_n == "escape"):
+        return ([], ["html_js"])
+    if ml.startswith("escapesql") or ml in {"sqlescapestring", "quoteidentifier"}:
+        return (["escape"], ["sql_quote"])
+    if ml.startswith("escapeshell") or ml in {"quoteargument", "shellquote"}:
+        return (["escape"], ["shell_meta"])
+    if ml.startswith("sanitizefilename") or ml == "cleanpath" or (short_own == "FilenameUtils" and meth_n == "getName"):
+        return (["path"], ["path_sep"])
+    if ml.startswith(("sanitize", "escape", "encode", "quote")):
+        return (["escape"], ["shell_meta", "sql_quote", "html_js"])
+    return None
+
+
+def _py_infer_domain_validator_guards(meth_n: str, arity: int) -> list[str] | None:
+    if arity <= 0:
+        return None
+    ml = meth_n.lower()
+    if not ml.startswith(
+        (
+            "isvalid",
+            "validate",
+            "verify",
+            "checkpath",
+            "checkhost",
+            "checkurl",
+            "checkdomain",
+            "checkpermission",
+            "enforcepermission",
+            "assertvalid",
+        )
+    ):
+        return None
+    if any(k in ml for k in ("path", "file", "entry", "dir")):
+        return ["path"]
+    if any(k in ml for k in ("host", "url", "domain", "origin", "uri")):
+        return ["host"]
+    if any(k in ml for k in ("sql", "cmd", "shell", "command")):
+        return ["escape"]
+    if any(k in ml for k in ("permission", "caller", "signature", "auth")):
+        return ["auth"]
+    return ["path", "host", "escape"]
+
+
+def _py_is_high_confidence_data_passthrough(owner_t: str, meth_n: str, arity: int, affected_sink_paths: int) -> bool:
+    ml = meth_n.lower()
+    if (
+        ml
+        in {
+            "equals",
+            "equalsignorecase",
+            "contains",
+            "containskey",
+            "containsvalue",
+            "startswith",
+            "endswith",
+            "isempty",
+            "isblank",
+            "matches",
+            "size",
+            "length",
+            "count",
+            "exists",
+        }
+        or ml.startswith("has")
+        or ml.startswith("is")
+    ):
+        return False
+    if affected_sink_paths >= 1:
+        return True
+    short_own = owner_t.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+    if meth_n in {
+        "GetStringFromJString",
+        "GetStringUTFChars",
+        "GetVecFromJStringArray",
+        "jstring2string",
+        "jstringToStdString",
+        "getParcelable",
+        "getParcelableExtra",
+        "getSerializable",
+        "getSerializableExtra",
+        "getOptionValue",
+        "getOptionValues",
+        "getLaunchIntentForPackage",
+        "getPathFileSaved",
+        "getPrefixFileSaved",
+        "toArray",
+        "item",
+        "getTextContent",
+        "getAttribute",
+        "readFileToString",
+        "fromJson",
+        "readTree",
+        "getAsString",
+    }:
+        return True
+    if meth_n == "toString" and short_own == "IOUtils" and arity >= 1:
+        return True
+    if arity == 0 and ml.startswith(("getpath", "geturl", "geturi", "getcommand", "getquery", "getsql", "getfile")):
+        return True
+    return False
+
+
+def rank_and_verify_py_eig_summaries(
+    all_ext_obs_py: list[dict[str, Any]],
+    user_supplied: dict[str, dict[str, Any]],
+    enable_auto_verify: bool = True,
+) -> tuple[int, list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    ext_agg_py: dict[str, list[Any]] = {}
+    for obs in all_ext_obs_py:
+        ent = ext_agg_py.setdefault(
+            obs["ext_symbol"],
+            [obs["owner_type"], obs["method_name"], obs["arity"], 0, 0, 0, set()],
+        )
+        if obs["arity"] > ent[2]:
+            ent[2] = obs["arity"]
+        if obs["sink_kind"]:
+            ent[4] += 1
+            ent[6].add(obs["sink_kind"])
+        else:
+            ent[3] += 1
+            if obs["in_branch_guard"]:
+                ent[5] += 1
+
+    pending: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    for ext_sym, (own_t, meth_n, ar_v, c_cnt, s_cnt, g_cnt, dsinks) in ext_agg_py.items():
+        ml = meth_n.lower()
+        dsinks_set = set(dsinks)
+        sink_sp = _py_infer_external_sink_spec(own_t, meth_n, ar_v)
+        san_sp = _py_infer_domain_sanitizer_spec(own_t, meth_n)
+        val_gs = _py_infer_domain_validator_guards(meth_n, ar_v)
+
+        if sink_sp is not None:
+            sk_name, s_arg = sink_sp
+            if sk_name in _PY_SINK_KIND_SIG:
+                dsinks_set.add(_PY_SINK_KIND_SIG[sk_name][1])
+            inf_role = "candidate_external_sink"
+            priors = [0.82, 0.08, 0.10]
+            p_prior = 0.64
+            sugg: dict[str, Any] = {"role": "sink", "sink_kind": sk_name, "sink_arg": s_arg}
+            ver_opt: dict[str, Any] | None = dict(sugg)
+            ver_lbl = "auto_verified_sink"
+        elif san_sp is not None:
+            g_v, c_v = san_sp
+            inf_role = "candidate_sanitizer_guard"
+            priors = [0.25, 0.65, 0.10]
+            p_prior = 0.48
+            sugg = {"role": "sanitizer", "guards": g_v, "clear_chars": c_v}
+            ver_opt = dict(sugg)
+            ver_lbl = "auto_verified_sanitizer"
+        elif val_gs is not None:
+            inf_role = "candidate_validator_predicate"
+            priors = [0.20, 0.70, 0.10]
+            p_prior = 0.45
+            sugg = {"role": "validator", "guards": val_gs}
+            ver_opt = dict(sugg)
+            ver_lbl = "auto_verified_validator"
+        elif (
+            ml.startswith(("toint", "tolong", "parseint", "parselong"))
+            or ml == "ordinal"
+            or meth_n in {"GetVecFromJLongArray", "GetVecFromJIntArray", "GetVecFromJFloatArray"}
+            or "hash" in ml
+        ):
+            inf_role = "numeric_coercion"
+            priors = [0.15, 0.60, 0.25]
+            p_prior = 0.35
+            sugg = {"role": "numeric_coercion"}
+            ver_opt = dict(sugg)
+            ver_lbl = "auto_verified_coercion"
+        else:
+            is_hi = _py_is_high_confidence_data_passthrough(own_t, meth_n, ar_v, s_cnt)
+            inf_role = "taint_passthrough"
+            priors = [0.72, 0.13, 0.15]
+            p_prior = 0.56
+            sugg = {"role": "passthrough"}
+            ver_opt = dict(sugg) if is_hi else None
+            ver_lbl = "auto_verified_passthrough" if is_hi else "candidate_unapplied"
+
+        h_before = _py_bin_entropy_bits(p_prior)
+        h_after = (
+            priors[0] * _py_bin_entropy_bits(min(p_prior + 0.36, 0.96))
+            + priors[1] * _py_bin_entropy_bits(max(p_prior * 0.12, 0.03))
+            + priors[2] * _py_bin_entropy_bits(0.02)
+        )
+        single_mi = max(h_before - h_after, 0.05)
+        imp_mult = 1.45 if dsinks_set else 0.85
+        p_weight = max(math.log1p(max(c_cnt, 1)) + 1.6 * s_cnt + 0.9 * g_cnt, 0.6)
+        eig_bits = round(single_mi * imp_mult * p_weight, 4)
+
+        short_own = own_t.rsplit(".", 1)[-1]
+        already_user = (
+            ext_sym in user_supplied
+            or f"{short_own}.{meth_n}" in user_supplied
+            or meth_n in user_supplied
+        )
+        eligible = eig_bits >= 0.25 or s_cnt >= 1 or inf_role == "candidate_external_sink"
+        final_sp = ver_opt if (enable_auto_verify and not already_user and eligible) else None
+        final_st = "user_supplied" if already_user else (ver_lbl if final_sp is not None else "candidate_unapplied")
+
+        pending.append(
+            (
+                {
+                    "rank": 0,
+                    "external_symbol": ext_sym,
+                    "owner_type": own_t,
+                    "method_name": meth_n,
+                    "arity": ar_v,
+                    "eig_bits": eig_bits,
+                    "call_sites_count": max(c_cnt, 1),
+                    "affected_sink_paths": s_cnt,
+                    "downstream_sinks": sorted(dsinks_set),
+                    "inferred_role": inf_role,
+                    "prior_probs": priors,
+                    "suggested_contract": sugg,
+                    "verification_status": final_st,
+                    "auto_applied": False,
+                    "round2_contracts_fired": 0,
+                },
+                final_sp,
+            )
+        )
+
+    pending.sort(key=lambda pair: (-pair[0]["eig_bits"], pair[0]["external_symbol"]))
+    ext_eig_total = len(pending)
+    auto_verified_map: dict[str, dict[str, Any]] = {}
+    external_eig_py: list[dict[str, Any]] = []
+    for idx_e, (rec_e, sp_opt) in enumerate(pending):
+        if sp_opt is not None:
+            if len(auto_verified_map) < 24:
+                rec_e["auto_applied"] = True
+                auto_verified_map[rec_e["external_symbol"]] = sp_opt
+            else:
+                rec_e["verification_status"] = "budget_deferred"
+        if idx_e < 32:
+            rec_e["rank"] = idx_e + 1
+            external_eig_py.append(rec_e)
+
+    return ext_eig_total, external_eig_py, auto_verified_map
 
 
 def finalize_py_contracts_and_eig(
@@ -32,6 +311,8 @@ def finalize_py_contracts_and_eig(
     closures_lowered_py: int,
     exp_short: set[str],
     unexp_short: set[str],
+    user_supplied_ext: dict[str, dict[str, Any]] | None = None,
+    enable_auto_verify: bool = True,
 ) -> dict[str, Any]:
     # Pass 3a: Cross-Component Android Intent Extra-Key & Data-URI BoundaryContract Solver
     funcs_by_short_cls_py: dict[str, list[int]] = {}
@@ -52,13 +333,6 @@ def finalize_py_contracts_and_eig(
                     continue
                 ipc_extra_pairs_matched_py += 1
                 comb_g_i = set(disp["guards"]) | set(ik_s["guards"])
-                req_g_i = {
-                    "path_file_io": "path",
-                    "web_view_load": "host",
-                    "intent_redirect": "host",
-                    "command_exec": "escape",
-                    "sql_raw": "escape",
-                }.get(ik_s["sink_kind"], "upper")
                 blocked_p = _py_is_sink_blocked_by_profile_or_lock(
                     disp["vuln_mask"],
                     disp["char_mask"],
@@ -120,7 +394,7 @@ def finalize_py_contracts_and_eig(
                         }
                     )
 
-    # Pass 3b: Record JNI BoundaryContractRecords (`jni_java_to_native` & `jni_native_to_java_upcall`)
+    # Pass 3b: Record JNI BoundaryContractRecords
     jni_upcalls_linked_py = 0
     for jl in jni_links:
         is_up = jl["binding_kind"] == "jni_upcall"
@@ -142,7 +416,7 @@ def finalize_py_contracts_and_eig(
                 for gn_s in gm_s:
                     if gn_s not in g_j:
                         g_j.append(gn_s)
-        if len(boundary_contracts_py) < 128:
+        if st_j == "active_sink_summary" or is_up or len(boundary_contracts_py) < 192:
             boundary_contracts_py.append(
                 {
                     "contract_kind": "jni_native_to_java_upcall" if is_up else "jni_java_to_native",
@@ -155,75 +429,11 @@ def finalize_py_contracts_and_eig(
                 }
             )
 
-    # Pass 3c: Shannon EIG External Library Summary Ranker
-    ext_agg_py: dict[str, list[Any]] = {}
-    for obs in all_ext_obs_py:
-        ent = ext_agg_py.setdefault(
-            obs["ext_symbol"],
-            [obs["owner_type"], obs["method_name"], obs["arity"], 0, 0, 0, set()],
-        )
-        if obs["sink_kind"]:
-            ent[4] += 1
-            ent[6].add(obs["sink_kind"])
-        else:
-            ent[3] += 1
-            if obs["in_branch_guard"]:
-                ent[5] += 1
-
-    external_eig_py: list[dict[str, Any]] = []
-    for ext_sym, (own_t, meth_n, ar_v, c_cnt, s_cnt, g_cnt, dsinks) in ext_agg_py.items():
-        ml = meth_n.lower()
-        if ml.startswith(("sanitize", "escape", "clean", "encode", "quote")):
-            inf_role = "candidate_sanitizer_guard"
-            priors = [0.25, 0.65, 0.10]
-            p_prior = 0.48
-            sugg = {"role": "sanitizer", "guards": ["escape", "path"], "clear_chars": ["shell_meta", "sql_quote", "html_js", "path_sep"]}
-        elif ml.startswith(("isvalid", "validate", "verify", "check")) or g_cnt > 0:
-            inf_role = "candidate_validator_predicate"
-            priors = [0.20, 0.70, 0.10]
-            p_prior = 0.45
-            sugg = {"role": "validator", "guards": ["path", "host", "escape"]}
-        elif ml.startswith(("toint", "parseint", "parselong")) or "hash" in ml:
-            inf_role = "numeric_coercion"
-            priors = [0.15, 0.60, 0.25]
-            p_prior = 0.35
-            sugg = {"role": "numeric_coercion"}
-        else:
-            inf_role = "taint_passthrough"
-            priors = [0.72, 0.13, 0.15]
-            p_prior = 0.56
-            sugg = {"role": "passthrough"}
-        h_before = _py_bin_entropy_bits(p_prior)
-        h_after = (
-            priors[0] * _py_bin_entropy_bits(min(p_prior + 0.36, 0.96))
-            + priors[1] * _py_bin_entropy_bits(max(p_prior * 0.12, 0.03))
-            + priors[2] * _py_bin_entropy_bits(0.02)
-        )
-        single_mi = max(h_before - h_after, 0.05)
-        imp_mult = 1.45 if dsinks else 0.85
-        p_weight = max(math.log1p(max(c_cnt, 1)) + 1.6 * s_cnt + 0.9 * g_cnt, 0.6)
-        eig_bits = round(single_mi * imp_mult * p_weight, 4)
-        external_eig_py.append(
-            {
-                "rank": 0,
-                "external_symbol": ext_sym,
-                "owner_type": own_t,
-                "method_name": meth_n,
-                "arity": ar_v,
-                "eig_bits": eig_bits,
-                "call_sites_count": max(c_cnt, 1),
-                "affected_sink_paths": s_cnt,
-                "downstream_sinks": sorted(dsinks),
-                "inferred_role": inf_role,
-                "prior_probs": priors,
-                "suggested_contract": sugg,
-            }
-        )
-    external_eig_py.sort(key=lambda r: (-r["eig_bits"], r["external_symbol"]))
-    ext_eig_total = len(external_eig_py)
-    external_eig_py = external_eig_py[:32]
-    for i_e, rec_e in enumerate(external_eig_py, start=1):
-        rec_e["rank"] = i_e
+    ext_eig_total, external_eig_py, auto_verified_map = rank_and_verify_py_eig_summaries(
+        all_ext_obs_py,
+        user_supplied_ext or {},
+        enable_auto_verify=enable_auto_verify,
+    )
 
     dedup_findings: list[dict[str, Any]] = []
     seen_k: set[tuple[str, str, str]] = set()
@@ -250,6 +460,11 @@ def finalize_py_contracts_and_eig(
             "ipc_extra_pairs_matched": ipc_extra_pairs_matched_py,
             "jni_upcalls_linked": jni_upcalls_linked_py,
             "external_eig_candidates_count": ext_eig_total,
+            "eig_auto_verified_count": len(auto_verified_map),
+            "eig_second_pass_executed": False,
+            "eig_round2_new_findings": 0,
+            "eig_round2_new_verified_guards": 0,
+            "eig_round2_contracts_activated": 0,
         },
         "findings": dedup_findings,
         "ssa_const_disproofs": disproofs,
@@ -257,5 +472,5 @@ def finalize_py_contracts_and_eig(
         "jni_links": jni_links,
         "boundary_contracts": boundary_contracts_py,
         "external_eig_summaries": external_eig_py,
+        "auto_verified_summaries": auto_verified_map,
     }
-

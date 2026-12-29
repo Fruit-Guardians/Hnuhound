@@ -1818,6 +1818,28 @@ pub(super) fn evaluate_function_ssa(
                         let had_no_resolved_callee = active_guard_callees.is_empty() && invoked_closure_bindings.is_empty();
                         if had_no_resolved_callee && !*is_constructor {
                             if let Some((matched_ext_key, ext_spec)) = idx.lookup_external_summary(f, receiver_type_hint, callee_name) {
+                                if emit_side_effects && bb_is_feasible {
+                                    let raw_u = receiver_type_hint.trim();
+                                    let clean_u = raw_u.trim_start_matches("__").trim();
+                                    let is_wf_u = !clean_u.is_empty() && clean_u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | ':'));
+                                    let ext_fq_u = if is_wf_u {
+                                        f.imports.get(clean_u).cloned().unwrap_or_else(|| clean_u.to_string())
+                                    } else {
+                                        String::new()
+                                    };
+                                    let any_t_u = args.iter().chain(receiver.iter()).any(|&v| !facts[v].is_const && (!facts[v].origins.is_empty() || !facts[v].shadow_ext_calls.is_empty()));
+                                    if !ext_fq_u.is_empty() && !raw_u.starts_with("__") && any_t_u {
+                                        ext_call_obs.push(ExternalCallObs {
+                                            ext_symbol: format!("{ext_fq_u}.{callee_name}"),
+                                            owner_type: ext_fq_u,
+                                            method_name: callee_name.clone(),
+                                            arity: args.len(),
+                                            sink_kind: None,
+                                            in_branch_guard: dst.is_none(),
+                                            tainted_arg_present: true,
+                                        });
+                                    }
+                                }
                                 let g_ext = guard_names_to_mask(&ext_spec.guards);
                                 let c_ext = char_names_to_mask(&ext_spec.clear_chars);
                                 match ext_spec.role.as_str() {
@@ -1825,10 +1847,26 @@ pub(super) fn evaluate_function_ssa(
                                         if let Some(sk) = parse_sink_kind_name(&ext_spec.sink_kind) {
                                             if let Some(&sav) = args.get(ext_spec.sink_arg) {
                                                 let sf = &facts[sav];
+                                                if emit_side_effects && bb_is_feasible && !sf.shadow_ext_calls.is_empty() {
+                                                    for (esym, eown, emeth, ear) in &sf.shadow_ext_calls {
+                                                        ext_call_obs.push(ExternalCallObs {
+                                                            ext_symbol: esym.clone(),
+                                                            owner_type: eown.clone(),
+                                                            method_name: emeth.clone(),
+                                                            arity: *ear,
+                                                            sink_kind: Some(sk),
+                                                            in_branch_guard: false,
+                                                            tainted_arg_present: true,
+                                                        });
+                                                    }
+                                                }
                                                 if emit_side_effects && bb_is_feasible && !sf.is_const && !sf.origins.is_empty()
                                                     && !is_sink_blocked_by_profile_or_lock(sf, sk, &matched_ext_key)
                                                     && (sf.guards & sk.required_guards()) == 0
                                                 {
+                                                    any_sink_present = true;
+                                                    any_sink_saw_taint = true;
+                                                    any_sink_saw_unguarded_taint = true;
                                                     ext_contracts_fired.push(BoundaryContractRecord {
                                                         contract_kind: "external_library_summary".to_string(),
                                                         source_symbol: f.symbol.clone(),
@@ -1945,29 +1983,93 @@ pub(super) fn evaluate_function_ssa(
                                 // Track shadow provenance of unresolved third-party external library calls touching tainted args!
                                 let raw_oh = receiver_type_hint.trim();
                                 let clean_oh = raw_oh.trim_start_matches("__").trim();
-                                let ext_fq = f.imports.get(clean_oh).cloned().unwrap_or_else(|| clean_oh.to_string());
-                                let short_oh = ext_fq.rsplit('.').next().unwrap_or(&ext_fq);
-                                let is_third_party_owner = !raw_oh.starts_with("__")
+                                let is_well_formed_owner = !clean_oh.is_empty()
+                                    && clean_oh
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.' | ':'));
+                                let ext_fq = if is_well_formed_owner {
+                                    f.imports.get(clean_oh).cloned().unwrap_or_else(|| clean_oh.to_string())
+                                } else {
+                                    String::new()
+                                };
+                                let dot_short_oh = ext_fq.rsplit('.').next().unwrap_or(&ext_fq);
+                                let short_oh = dot_short_oh.rsplit("::").next().unwrap_or(dot_short_oh);
+                                let is_in_project_ui_noise = idx.known_type_fqcns.contains(&ext_fq)
+                                    && matches!(
+                                        callee_name.as_str(),
+                                        "getString" | "getText" | "findViewById" | "getResources" | "getTheme" | "getContext" | "requireContext" | "requireActivity" | "getActivity" | "getLayoutInflater"
+                                    );
+                                let is_zero_channel_lifecycle = matches!(
+                                    callee_name.as_str(),
+                                    "equals"
+                                        | "equalsIgnoreCase"
+                                        | "hashCode"
+                                        | "toString"
+                                        | "length"
+                                        | "isEmpty"
+                                        | "size"
+                                        | "get"
+                                        | "put"
+                                        | "add"
+                                        | "addAll"
+                                        | "append"
+                                        | "println"
+                                        | "print"
+                                        | "info"
+                                        | "warn"
+                                        | "debug"
+                                        | "error"
+                                        | "trace"
+                                        | "super"
+                                        | "this"
+                                        | "dispose"
+                                        | "clear"
+                                        | "close"
+                                        | "flush"
+                                        | "findViewById"
+                                        | "getResources"
+                                        | "setVisibility"
+                                        | "setOnClickListener"
+                                        | "setPositiveButton"
+                                        | "setNegativeButton"
+                                        | "setNeutralButton"
+                                        | "setCancelable"
+                                        | "setTitle"
+                                        | "setText"
+                                        | "animate"
+                                        | "printHelp"
+                                        | "addOption"
+                                        | "mainThread"
+                                        | "newThread"
+                                        | "trampoline"
+                                ) || (args.is_empty() && matches!(callee_name.as_str(), "io" | "computation" | "single"));
+                                let is_third_party_owner = is_well_formed_owner
+                                    && !raw_oh.starts_with("__")
                                     && !ext_fq.is_empty()
+                                    && !is_in_project_ui_noise
+                                    && !is_zero_channel_lifecycle
                                     && !ext_fq.starts_with("java.")
-                                    && !ext_fq.starts_with("javax.")
+                                    && !(ext_fq.starts_with("javax.") && !ext_fq.starts_with("javax.naming") && !ext_fq.starts_with("javax.sql"))
                                     && !ext_fq.starts_with("kotlin.")
                                     && !ext_fq.starts_with("android.")
                                     && !ext_fq.starts_with("org.slf4j")
                                     && !matches!(
                                         short_oh,
-                                        "" | "this" | "String" | "StringBuilder" | "Object" | "Integer" | "Long" | "Boolean" | "Double" | "Float" | "Math" | "System" | "Runtime" | "ProcessBuilder" | "Thread" | "File" | "Files" | "Paths" | "URI" | "URL" | "Collections" | "Arrays" | "Objects" | "Optional" | "Stream" | "Intent" | "Uri" | "Bundle" | "Log" | "LOG" | "logger" | "Toast" | "Shell" | "DigestUtils" | "Hex" | "Jsoup" | "DatabaseUtils" | "StringEscapeUtils" | "FilenameUtils"
-                                    )
-                                    && !matches!(
-                                        callee_name.as_str(),
-                                        "equals" | "hashCode" | "toString" | "length" | "isEmpty" | "size" | "get" | "put" | "add" | "append" | "println" | "info" | "warn" | "debug" | "error"
+                                        "" | "this" | "super" | "String" | "StringBuilder" | "Object" | "Integer" | "Long" | "Boolean" | "Double" | "Float" | "Math" | "System" | "Runtime" | "ProcessBuilder" | "Thread" | "File" | "Files" | "Paths" | "URI" | "URL" | "Collections" | "Arrays" | "Objects" | "Optional" | "Stream" | "Intent" | "Uri" | "Bundle" | "Log" | "LOG" | "logger" | "Toast" | "Shell" | "DigestUtils" | "Hex" | "Jsoup" | "DatabaseUtils" | "StringEscapeUtils" | "FilenameUtils" | "JNIEnv"
                                     );
                                 if is_third_party_owner {
-                                    let any_tainted_in_call = args
+                                    let any_tainted_arg = args
                                         .iter()
-                                        .chain(receiver.iter())
-                                        .any(|&v| !facts[v].is_const && !facts[v].origins.is_empty());
-                                    if any_tainted_in_call {
+                                        .any(|&v| !facts[v].is_const && (!facts[v].origins.is_empty() || !facts[v].shadow_ext_calls.is_empty()));
+                                    let any_tainted_recv = receiver
+                                        .iter()
+                                        .any(|&v| !facts[v].is_const && (!facts[v].origins.is_empty() || !facts[v].shadow_ext_calls.is_empty()));
+                                    if any_tainted_arg || any_tainted_recv {
+                                        for &av in args.iter().chain(receiver.iter()) {
+                                            if !facts[av].is_const {
+                                                ret_fact.shadow_ext_calls.extend(facts[av].shadow_ext_calls.iter().cloned());
+                                            }
+                                        }
                                         let ext_sym = format!("{ext_fq}.{callee_name}");
                                         ret_fact.shadow_ext_calls.insert((
                                             ext_sym.clone(),
@@ -1983,6 +2085,7 @@ pub(super) fn evaluate_function_ssa(
                                                 arity: args.len(),
                                                 sink_kind: None,
                                                 in_branch_guard: dst.is_none(),
+                                                tainted_arg_present: any_tainted_arg,
                                             });
                                         }
                                     }
@@ -1994,7 +2097,7 @@ pub(super) fn evaluate_function_ssa(
                                 && had_no_resolved_callee
                                 && matches!(
                                     receiver_type_hint.rsplit('.').next().unwrap_or(receiver_type_hint),
-                                    "File" | "StringBuilder" | "StringBuffer" | "String" | "URI" | "URL" | "ClipData" | "Item"
+                                    "File" | "StringBuilder" | "StringBuffer" | "String" | "URI" | "URL" | "ClipData" | "Item" | "ArrayList" | "LinkedList" | "HashSet"
                                 );
                             if ret_fact.origins.is_empty()
                                 && (is_jdk_wrapper_ctor
@@ -2017,7 +2120,7 @@ pub(super) fn evaluate_function_ssa(
                                 if ret_fact.origins.is_empty()
                                     && matches!(
                                         callee_name.as_str(),
-                                        "getPath" | "getAbsolutePath" | "getHost" | "getAuthority" | "getLastPathSegment" | "getExtras" | "getText" | "c_str" | "data" | "stream" | "parallelStream" | "iterator" | "orElse" | "toString" | "trim" | "strip" | "replace" | "replaceAll" | "replaceFirst" | "substring" | "toLowerCase" | "toUpperCase" | "concat" | "subscribeOn" | "observeOn"
+                                        "getPath" | "getAbsolutePath" | "getHost" | "getAuthority" | "getLastPathSegment" | "getExtras" | "getText" | "c_str" | "data" | "stream" | "parallelStream" | "iterator" | "toArray" | "orElse" | "toString" | "trim" | "strip" | "replace" | "replaceAll" | "replaceFirst" | "substring" | "toLowerCase" | "toUpperCase" | "concat" | "subscribeOn" | "observeOn"
                                     )
                                 {
                                     ret_fact.origins.extend(facts[*rv].origins.iter().cloned());
@@ -2091,6 +2194,7 @@ pub(super) fn evaluate_function_ssa(
                                     arity: *ear,
                                     sink_kind: Some(*kind),
                                     in_branch_guard: false,
+                                    tainted_arg_present: true,
                                 });
                             }
                         }

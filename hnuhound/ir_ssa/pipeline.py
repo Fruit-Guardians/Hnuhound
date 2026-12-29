@@ -78,6 +78,7 @@ def run_ir_ssa_multihop_analysis(
     unexported_classes: set[str] | None = None,
     max_hops: int = 12,
     external_summaries: dict[str, dict[str, Any]] | None = None,
+    auto_eig_second_pass: bool = True,
 ) -> dict[str, Any]:
     """Run multi-core Rust (or pure-Python fallback) IR/SSA + Tarjan SCC summary engine.
 
@@ -96,6 +97,7 @@ def run_ir_ssa_multihop_analysis(
             "jni_links": [],
             "boundary_contracts": [],
             "external_eig_summaries": [],
+            "auto_verified_summaries": {},
             "pierced_unexported_classes": [],
         }
 
@@ -111,6 +113,7 @@ def run_ir_ssa_multihop_analysis(
         unexported_classes=unexp_list,
         max_hops=max_hops,
         external_summaries=external_summaries,
+        auto_eig_second_pass=auto_eig_second_pass,
     )
     backend = "rust_ir_ssa"
     if res is None:
@@ -121,6 +124,7 @@ def run_ir_ssa_multihop_analysis(
             unexp_list,
             max_hops=max_hops,
             external_summaries=external_summaries,
+            auto_eig_second_pass=auto_eig_second_pass,
         )
         backend = "python_ir_ssa_fallback"
 
@@ -295,5 +299,6 @@ def run_ir_ssa_multihop_analysis(
         "jni_links": list(res.get("jni_links") or []),
         "boundary_contracts": list(res.get("boundary_contracts") or []),
         "external_eig_summaries": list(res.get("external_eig_summaries") or []),
+        "auto_verified_summaries": dict(res.get("auto_verified_summaries") or {}),
         "pierced_unexported_classes": sorted(pierced_unexported_classes),
     }

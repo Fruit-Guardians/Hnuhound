@@ -161,6 +161,7 @@ _PY_SINK_VULN_BIT = {
     "sql_raw": _PY_VULN_SQL,
     "web_view_load": _PY_VULN_WEBVIEW,
     "intent_redirect": _PY_VULN_INTENT,
+    "deserialization": _PY_VULN_CMD,
     "arbitrary_free": _PY_VULN_FREE,
 }
 
@@ -265,6 +266,8 @@ _PY_SINK_KIND_SIG = {
     "mem_copy_unbounded_src": ("mem_copy_unbounded_src", "unsafe_mem_copy"),
     "dlopen_load": ("dlopen_load", "command_process"),
     "arbitrary_free": ("arbitrary_free", "alloc_lifecycle"),
+    "deserialization": ("deserialization", "deserialization"),
+    "format_string": ("format_string", "unsafe_mem_copy"),
 }
 
 

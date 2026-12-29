@@ -244,9 +244,11 @@ impl GlobalIrIndex {
             .get(clean_r)
             .cloned()
             .unwrap_or_else(|| clean_r.to_string());
-        let short_r = fq_r.rsplit('.').next().unwrap_or(&fq_r);
+        let dot_short = fq_r.rsplit('.').next().unwrap_or(&fq_r);
+        let short_r = dot_short.rsplit("::").next().unwrap_or(dot_short);
         for cand in [
             format!("{fq_r}.{callee_name}"),
+            format!("{dot_short}.{callee_name}"),
             format!("{short_r}.{callee_name}"),
             callee_name.to_string(),
         ] {

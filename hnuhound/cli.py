@@ -101,6 +101,7 @@ def run_preprocess(
     sort_by: str = "score",
     reachable_only: bool = False,
     external_summaries: dict[str, dict[str, Any]] | None = None,
+    auto_eig_second_pass: bool = True,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -442,6 +443,7 @@ def run_preprocess(
         non_exported_classes=non_exported_classes,
         reachable_only=reachable_only,
         external_summaries=external_summaries,
+        auto_eig_second_pass=auto_eig_second_pass,
     )
     total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -919,6 +921,7 @@ def write_outputs(
     write_fp_diagnosis: bool = False,
     state_path: Path | None = None,
     collapse_clusters: bool = True,
+    save_eig_summaries_path: Path | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_payload = {
@@ -948,6 +951,18 @@ def write_outputs(
         json.dumps(result.get("next_probes", []), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    auto_eig_map = ((result.get("theory") or {}).get("ir_ssa") or {}).get("auto_verified_summaries") or {}
+    if auto_eig_map:
+        (out_dir / "eig_summaries.json").write_text(
+            json.dumps(auto_eig_map, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    if save_eig_summaries_path is not None:
+        save_eig_summaries_path.parent.mkdir(parents=True, exist_ok=True)
+        save_eig_summaries_path.write_text(
+            json.dumps(auto_eig_map, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     cyb_state = result.get("cybernetic_state") or {}
     if state_path is not None:
         save_belief_state(state_path, cyb_state)
@@ -1150,6 +1165,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional JSON file mapping third-party external library symbols to FuncSummary contracts (role/guards/clear_chars/sink_kind)",
     )
+    p.add_argument(
+        "--no-auto-eig",
+        action="store_true",
+        help="Disable automatic Shannon EIG verification & Round-2 closed-loop external summary re-solving",
+    )
+    p.add_argument(
+        "--save-eig-summaries",
+        type=Path,
+        default=None,
+        help="Optional output JSON file path to persist auto-verified Shannon EIG external library summaries",
+    )
     p.add_argument("--out-dir", type=Path, default=Path("./preprocess_out"), help="Output directory")
     return p
 
@@ -1240,6 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
         sort_by=args.sort_by,
         reachable_only=args.reachable_only,
         external_summaries=ext_summaries_payload,
+        auto_eig_second_pass=not args.no_auto_eig,
     )
     write_outputs(
         res,
@@ -1248,6 +1275,7 @@ def main(argv: list[str] | None = None) -> int:
         write_fp_diagnosis=args.diagnose_fp,
         state_path=args.state,
         collapse_clusters=not args.expand_clusters,
+        save_eig_summaries_path=args.save_eig_summaries,
     )
 
     st = res["stats"]

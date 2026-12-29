@@ -725,6 +725,87 @@ pub(super) fn extract_function_summary(
                         }
                     }
 
+                    if callees.is_empty() && !*is_constructor {
+                        if let Some((matched_ext_key, ext_spec)) = idx.lookup_external_summary(f, receiver_type_hint, callee_name) {
+                            if ext_spec.role == "sink" {
+                                if let Some(sk) = parse_sink_kind_name(&ext_spec.sink_kind) {
+                                    if let Some(&sav) = args.get(ext_spec.sink_arg) {
+                                        let sf = &facts[sav];
+                                        if !sf.is_const
+                                            && are_atoms_compatible(&sf.taint_atoms, &bb.path_atoms)
+                                            && !is_sink_blocked_by_profile_or_lock(sf, sk, &matched_ext_key)
+                                            && (sf.guards & sk.required_guards()) == 0
+                                        {
+                                            let ext_step = vec![IrWitnessStep {
+                                                symbol: matched_ext_key.clone(),
+                                                rel_path: f.rel_path.clone(),
+                                                line: *line,
+                                                role: "external_library_sink".to_string(),
+                                                detail: format!("external summary sink `{matched_ext_key}`"),
+                                            }];
+                                            for o in &sf.origins {
+                                                match o {
+                                                    Origin::Param(pidx) => {
+                                                        if !sum.param_to_sinks.iter().any(|x| x.param_idx == *pidx && x.sink_kind == sk)
+                                                            && sum.param_to_sinks.len() < 12
+                                                        {
+                                                            sum.param_to_sinks.push(ParamSinkPath {
+                                                                param_idx: *pidx,
+                                                                sink_kind: sk,
+                                                                sink_api: matched_ext_key.clone(),
+                                                                guards: sf.guards,
+                                                                dst_fixed_cap: None,
+                                                                alloc_overflow_scale: None,
+                                                                hops: 0,
+                                                                has_partial_phi_guard: sf.has_partial_phi_guard,
+                                                                sink_func_id: fid,
+                                                                sink_line: *line,
+                                                                crosses_jni: false,
+                                                                steps: ext_step.clone(),
+                                                            });
+                                                        }
+                                                    }
+                                                    Origin::IntentExtra(ek) => {
+                                                        if !sum.intent_key_to_sinks.iter().any(|x| x.extra_key == *ek && x.sink_kind == sk)
+                                                            && sum.intent_key_to_sinks.len() < 12
+                                                        {
+                                                            sum.intent_key_to_sinks.push(IntentKeySinkPath {
+                                                                extra_key: ek.clone(),
+                                                                sink_kind: sk,
+                                                                sink_api: matched_ext_key.clone(),
+                                                                guards: sf.guards,
+                                                                hops: 0,
+                                                                sink_func_id: fid,
+                                                                sink_line: *line,
+                                                                steps: ext_step.clone(),
+                                                            });
+                                                        }
+                                                    }
+                                                    Origin::ClassField(cls, fld) => {
+                                                        if sum.field_to_sinks.len() < 8 {
+                                                            sum.field_to_sinks.push(FieldSinkPath {
+                                                                owner_class: cls.clone(),
+                                                                field: fld.clone(),
+                                                                is_arg_offset: None,
+                                                                sink_kind: sk,
+                                                                guards: sf.guards,
+                                                                hops: 0,
+                                                                sink_func_id: fid,
+                                                                sink_line: *line,
+                                                                steps: ext_step.clone(),
+                                                            });
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     for (cfid, is_jni_hop) in callees {
                         let csum = &summaries[cfid];
                         let arg_shift = if is_jni_hop { 2usize } else { 0usize };

@@ -340,7 +340,11 @@ pub(super) fn is_url_navigation_sink_api(sink_api: &str) -> bool {
 // 3. FFI Request / Response Schema
 // ============================================================================
 
-#[derive(Deserialize, Clone, Debug, Default)]
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ExternalSummarySpec {
     #[serde(default)]
     pub role: String, // "passthrough" | "sanitizer" | "validator" | "numeric_coercion" | "sink" | "kill"
@@ -370,6 +374,8 @@ pub(super) struct IrSsaReq {
     pub(super) max_hops: usize,
     #[serde(default)]
     pub(super) external_summaries: HashMap<String, ExternalSummarySpec>,
+    #[serde(default = "default_true_flag")]
+    pub(super) auto_eig_second_pass: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -397,6 +403,9 @@ pub struct ExternalEigSummaryRecord {
     pub inferred_role: String,
     pub prior_probs: [f64; 3],
     pub suggested_contract: serde_json::Value,
+    pub verification_status: String,
+    pub auto_applied: bool,
+    pub round2_contracts_fired: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -588,6 +597,11 @@ pub struct IrSsaStats {
     pub ipc_extra_pairs_matched: usize,
     pub jni_upcalls_linked: usize,
     pub external_eig_candidates_count: usize,
+    pub eig_auto_verified_count: usize,
+    pub eig_second_pass_executed: bool,
+    pub eig_round2_new_findings: usize,
+    pub eig_round2_new_verified_guards: usize,
+    pub eig_round2_contracts_activated: usize,
 }
 
 #[derive(Serialize)]
@@ -599,6 +613,7 @@ pub(super) struct IrSsaResp {
     pub(super) jni_links: Vec<JniLinkRecord>,
     pub(super) boundary_contracts: Vec<BoundaryContractRecord>,
     pub(super) external_eig_summaries: Vec<ExternalEigSummaryRecord>,
+    pub(super) auto_verified_summaries: BTreeMap<String, ExternalSummarySpec>,
 }
 
 // ============================================================================
@@ -974,6 +989,7 @@ pub(super) struct ExternalCallObs {
     pub(super) arity: usize,
     pub(super) sink_kind: Option<SinkKind>,
     pub(super) in_branch_guard: bool,
+    pub(super) tainted_arg_present: bool,
 }
 
 #[derive(Clone, Default, Debug)]

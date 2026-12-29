@@ -78,14 +78,17 @@ def _python_analyze_ir_ssa(
     unexported_classes: list[str],
     max_hops: int = 12,
     external_summaries: dict[str, dict[str, Any]] | None = None,
+    auto_eig_second_pass: bool = True,
+    _prebuilt_idx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Self-contained pure-Python v2.12.0 micro-SSA + BoundaryContract + EIG + Tarjan SCC analyzer for `HNUHOUND_DISABLE_RUST=1`."""
-    idx_ctx = build_py_ir_index(
+    """Self-contained pure-Python v2.14.0 micro-SSA + BoundaryContract + Closed-Loop EIG + Tarjan SCC analyzer."""
+    user_ext_copy: dict[str, dict[str, Any]] = dict(external_summaries or {})
+    idx_ctx = _prebuilt_idx if _prebuilt_idx is not None else build_py_ir_index(
         source_root,
         rel_files,
         exported_classes,
         unexported_classes,
-        external_summaries,
+        user_ext_copy,
     )
     if "funcs" not in idx_ctx:
         return idx_ctx
@@ -109,6 +112,7 @@ def _python_analyze_ir_ssa(
     _lookup_ext_summary_py = idx_ctx["_lookup_ext_summary_py"]
     _infer_recv_hint_py = idx_ctx["_infer_recv_hint_py"]
     resolve_callees_py = idx_ctx["resolve_callees_py"]
+    known_fqcns_py = idx_ctx.get("known_fqcns_py") or set()
 
     summaries: list[dict[str, Any]] = [
         {
@@ -1629,6 +1633,20 @@ def _python_analyze_ir_ssa(
                                         ext_hit = _lookup_ext_summary_py(f, recv_r, cname_r)
                                         if ext_hit is not None:
                                             ext_k_r, ext_sp_r = ext_hit
+                                            if sweep == 1 and (new_origs or new_shadow_ext) and not recv_r.strip().startswith("__"):
+                                                raw_u_r = recv_r.strip()
+                                                if re.fullmatch(r"[A-Za-z_$][\w$.:]*", raw_u_r):
+                                                    fq_u_r = (f.get("imports") or {}).get(raw_u_r, raw_u_r)
+                                                    all_ext_obs_py.append(
+                                                        {
+                                                            "ext_symbol": f"{fq_u_r}.{cname_r}",
+                                                            "owner_type": fq_u_r,
+                                                            "method_name": cname_r,
+                                                            "arity": len(cargs),
+                                                            "sink_kind": None,
+                                                            "in_branch_guard": False,
+                                                        }
+                                                    )
                                             role_r = str(ext_sp_r.get("role") or "")
                                             g_ext_r = {str(g) for g in (ext_sp_r.get("guards") or ()) if g}
                                             c_ext_r = 0
@@ -1666,17 +1684,39 @@ def _python_analyze_ir_ssa(
                                                         }
                                                     )
                                         else:
-                                            clean_oh_r = recv_r.lstrip("_").strip()
+                                            # Non-resolved external call on RHS: track shadow EIG provenance and withhold raw taint on unverified third-party calls!
+                                            had_rhs_taint = bool(new_origs or new_shadow_ext)
+                                            raw_oh_r = recv_r.strip()
+                                            clean_oh_r = "" if raw_oh_r.startswith("__") else raw_oh_r
+                                            is_wf_r = bool(clean_oh_r) and bool(re.fullmatch(r"[A-Za-z_$][\w$.:]*", clean_oh_r))
                                             imps_f = f.get("imports") or {}
-                                            ext_fq_r = imps_f.get(clean_oh_r, clean_oh_r)
+                                            ext_fq_r = imps_f.get(clean_oh_r, clean_oh_r) if is_wf_r else ""
+                                            short_oh_r = ext_fq_r.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+                                            is_ui_noise_r = (ext_fq_r in known_fqcns_py) and cname_r in {"getString", "getText", "findViewById", "getResources", "getTheme", "getContext", "requireContext", "requireActivity", "getActivity", "getLayoutInflater"}
+                                            is_zero_ch_r = cname_r in {"equals", "equalsIgnoreCase", "hashCode", "toString", "length", "isEmpty", "size", "get", "put", "add", "addAll", "append", "println", "print", "info", "warn", "debug", "error", "trace", "super", "this", "dispose", "clear", "close", "flush", "findViewById", "getResources", "setVisibility", "setOnClickListener", "setPositiveButton", "setNegativeButton", "setNeutralButton", "setCancelable", "setTitle", "setText", "animate", "printHelp", "addOption", "mainThread", "newThread", "trampoline"} or (not cargs and cname_r in {"io", "computation", "single"})
+                                            is_jdk_passthrough_r = short_oh_r in {"String", "StringBuilder", "StringBuffer", "File", "Files", "Paths", "URI", "URL", "Optional", "Stream", "Intent", "Uri", "Bundle", "ClipData", "Item", "ArrayList", "LinkedList", "HashSet", "PendingIntent", "PendingIntentCompat"} or cname_r in {"getPath", "getAbsolutePath", "getHost", "getAuthority", "getLastPathSegment", "getExtras", "getText", "c_str", "data", "stream", "parallelStream", "iterator", "orElse", "toString", "trim", "strip", "replace", "replaceAll", "replaceFirst", "substring", "toLowerCase", "toUpperCase", "concat", "subscribeOn", "observeOn", "of", "ofNullable", "asList", "singletonList", "valueOf", "fromJson", "readValue", "format", "getUriForFile", "fromFile", "withAppendedPath", "newRawUri", "newUri"}
+                                            is_sam_or_hof_r = is_hof_rhs or (cname_r in {"apply", "get", "call", "invoke"} and raw_rr in env)
+                                            is_third_party_r = (
+                                                bool(ext_fq_r)
+                                                and not raw_oh_r.startswith("__")
+                                                and ext_fq_r not in known_fqcns_py
+                                                and not is_ui_noise_r
+                                                and not is_zero_ch_r
+                                                and not is_sam_or_hof_r
+                                                and not ext_fq_r.startswith(("java.", "kotlin.", "android.", "org.slf4j"))
+                                                and not (ext_fq_r.startswith("javax.") and not ext_fq_r.startswith(("javax.naming", "javax.sql")))
+                                                and short_oh_r not in {"", "this", "super", "String", "StringBuilder", "StringBuffer", "Object", "Integer", "Long", "Boolean", "Double", "Float", "Math", "System", "Runtime", "ProcessBuilder", "Thread", "File", "Files", "Paths", "URI", "URL", "Collections", "Arrays", "Objects", "Optional", "Stream", "Intent", "Uri", "Bundle", "ClipData", "Item", "ArrayList", "LinkedList", "HashSet", "PendingIntent", "PendingIntentCompat", "Log", "LOG", "logger", "Toast", "Shell", "DigestUtils", "Hex", "Jsoup", "DatabaseUtils", "StringEscapeUtils", "FilenameUtils", "JNIEnv"}
+                                            )
+                                            top_pc_r = _py_parse_top_call(rhs_s)
                                             if (
-                                                ext_fq_r
-                                                and not recv_r.startswith("__")
-                                                and not ext_fq_r.startswith(("java.", "javax.", "kotlin.", "android.", "org.slf4j"))
-                                                and ext_fq_r.rsplit(".", 1)[-1] not in {"", "this", "String", "StringBuilder", "Object", "Integer", "Long", "Boolean", "Double", "Float", "Math", "System", "Runtime", "ProcessBuilder", "Thread", "File", "Files", "Paths", "URI", "URL", "Collections", "Arrays", "Objects", "Optional", "Stream", "Intent", "Uri", "Bundle", "Log", "LOG", "logger", "Toast", "Shell", "DigestUtils", "Hex", "Jsoup", "DatabaseUtils", "StringEscapeUtils", "FilenameUtils"}
-                                                and cname_r not in {"equals", "hashCode", "toString", "length", "isEmpty", "size", "get", "put", "add", "append", "println", "info", "warn", "debug", "error"}
-                                                and new_origs
+                                                is_third_party_r
+                                                and not is_jdk_passthrough_r
+                                                and top_pc_r is not None
+                                                and top_pc_r[1] == cname_r
+                                                and not _PY_SRC_API_RE.search(rhs_s)
                                             ):
+                                                new_origs.clear()
+                                            if is_third_party_r and had_rhs_taint:
                                                 esym_r = f"{ext_fq_r}.{cname_r}"
                                                 new_shadow_ext.add((esym_r, ext_fq_r, cname_r, len(cargs)))
                                                 if sweep == 1:
@@ -1954,6 +1994,18 @@ def _python_analyze_ir_ssa(
                                 env[iv_n]["char_mask"] |= dslot["char_mask"]
                             elif not env[iv_n]["intent_uri_grant"] and env[iv_n]["intent_locked"]:
                                 env[iv_n]["origins"].clear()
+
+                    # 5b. Collection / StringBuilder mutator `cmd.add(val)` / `cmd.addAll(val)` / `sb.append(val)`
+                    m_cadd = re.match(r"^([A-Za-z_$][\w$]*)\.(add|addAll|append)\s*\((.+)\)\s*;?$", st)
+                    if m_cadd and m_cadd.group(1) in env and bb_feasible:
+                        cv_n, _capi_a, ca_expr = m_cadd.group(1), m_cadd.group(2), m_cadd.group(3)
+                        for tk_a in re.findall(r"\b([A-Za-z_$][\w$]*)\b", ca_expr):
+                            if tk_a in env and not env[tk_a]["const"] and env[tk_a]["origins"]:
+                                env[cv_n]["const"] = False
+                                env[cv_n]["origins"] |= env[tk_a]["origins"]
+                                env[cv_n]["vuln_mask"] |= env[tk_a]["vuln_mask"]
+                                env[cv_n]["char_mask"] |= env[tk_a]["char_mask"]
+                                env[cv_n]["shadow_ext_calls"] |= env[tk_a].get("shadow_ext_calls", set())
 
                     # 6. Key-sensitive container mutator `m.put("k", val)` / `b.putString("k", val)` / `intent.putExtra(K, val)`
                     m_kput = re.search(r'\b([A-Za-z_$][\w$]*)\.(put|putString|putCharSequence|putInt|putLong|putExtra)\s*\(\s*([^,]+)\s*,\s*(.+)\)\s*;?$', st)
@@ -2477,7 +2529,59 @@ def _python_analyze_ir_ssa(
                                                 evm_s |= env[tk_e]["vuln_mask"]
                                                 ecm_s |= env[tk_e]["char_mask"]
                                                 ehl_s = ehl_s or env[tk_e]["url_host_locked"]
+                                        if sweep == 1:
+                                            for tk_sh in re.findall(r"\b([A-Za-z_$][\w$]*)\b", cargs[s_arg_e]):
+                                                if tk_sh in env:
+                                                    for es_h, eo_h, em_h, ea_h in env[tk_sh].get("shadow_ext_calls", set()):
+                                                        all_ext_obs_py.append(
+                                                            {
+                                                                "ext_symbol": es_h,
+                                                                "owner_type": eo_h,
+                                                                "method_name": em_h,
+                                                                "arity": ea_h,
+                                                                "sink_kind": ssig_e,
+                                                                "in_branch_guard": False,
+                                                            }
+                                                        )
                                         if eo_s and not (eg_s & req_gs_e) and not _py_is_sink_blocked_by_profile_or_lock(evm_s, ecm_s, ehl_s, False, False, sk_e, ext_k_c):
+                                            any_sink = True
+                                            any_tainted_sink = True
+                                            saw_unguarded_taint_sink = True
+                                            ext_step_py = {"symbol": ext_k_c, "rel_path": f["rel_path"], "line": ln, "role": "external_library_sink", "detail": f"external summary sink `{ext_k_c}`"}
+                                            for o_e in eo_s:
+                                                if o_e[0] == "param":
+                                                    if not any(x["param_idx"] == o_e[1] and x["sink_kind"] == sk_e for x in s_p2sinks):
+                                                        s_p2sinks.append(
+                                                            {
+                                                                "param_idx": o_e[1],
+                                                                "sink_kind": sk_e,
+                                                                "sink_sig": ssig_e,
+                                                                "sink_api": ext_k_c,
+                                                                "hops": 0,
+                                                                "sink_fid": fid,
+                                                                "sink_line": ln,
+                                                                "crosses_jni": False,
+                                                                "partial_phi": False,
+                                                                "dst_fixed_cap": None,
+                                                                "alloc_ovf": None,
+                                                                "steps": [ext_step_py],
+                                                            }
+                                                        )
+                                                elif o_e[0] == "intent_extra":
+                                                    if not any(x["extra_key"] == o_e[1] and x["sink_kind"] == sk_e for x in s_ik2sinks):
+                                                        s_ik2sinks.append(
+                                                            {
+                                                                "extra_key": o_e[1],
+                                                                "sink_kind": sk_e,
+                                                                "sink_sig": ssig_e,
+                                                                "sink_api": ext_k_c,
+                                                                "guards": set(eg_s),
+                                                                "hops": 0,
+                                                                "sink_fid": fid,
+                                                                "sink_line": ln,
+                                                                "steps": [ext_step_py],
+                                                            }
+                                                        )
                                             if sweep == 1:
                                                 boundary_contracts_py.append(
                                                     {
@@ -2497,9 +2601,43 @@ def _python_analyze_ir_ssa(
                                                             "ir_ssa_multihop_taint_to_sink",
                                                             [
                                                                 {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": o_e[2], "role": "entry_source", "detail": o_e[1]},
-                                                                {"symbol": ext_k_c, "rel_path": f["rel_path"], "line": ln, "role": "external_library_sink", "detail": f"external summary sink `{ext_k_c}`"},
+                                                                ext_step_py,
                                                             ],
                                                         )
+                            elif ext_hit_c is None and bb_feasible and sweep == 1 and "=" not in st.split("(", 1)[0]:
+                                clean_oh_v = _recv_c.lstrip("_").strip()
+                                is_wf_v = bool(clean_oh_v) and bool(re.fullmatch(r"[A-Za-z_$][\w$.:]*", clean_oh_v))
+                                imps_v = f.get("imports") or {}
+                                ext_fq_v = imps_v.get(clean_oh_v, clean_oh_v) if is_wf_v else ""
+                                short_oh_v = ext_fq_v.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+                                is_ui_v = (ext_fq_v in known_fqcns_py) and cname_c in {"getString", "getText", "findViewById", "getResources", "getTheme", "getContext", "requireContext", "requireActivity", "getActivity"}
+                                is_zero_v = cname_c in {"equals", "equalsIgnoreCase", "hashCode", "toString", "length", "isEmpty", "size", "get", "put", "add", "addAll", "append", "println", "print", "info", "warn", "debug", "error", "trace", "super", "this", "dispose", "clear", "close", "flush", "findViewById", "getResources", "setVisibility", "setOnClickListener", "setPositiveButton", "setNegativeButton", "setNeutralButton", "setCancelable", "setTitle", "setText", "animate", "printHelp", "addOption", "mainThread", "newThread", "trampoline"}
+                                any_t_v = False
+                                for ca_chk in [*cargs, _recv_c]:
+                                    for tk_chk in re.findall(r"\b([A-Za-z_$][\w$]*)\b", ca_chk):
+                                        if tk_chk in env and not env[tk_chk]["const"] and (env[tk_chk]["origins"] or env[tk_chk].get("shadow_ext_calls")):
+                                            any_t_v = True
+                                            break
+                                if (
+                                    any_t_v
+                                    and ext_fq_v
+                                    and not _recv_c.startswith("__")
+                                    and not is_ui_v
+                                    and not is_zero_v
+                                    and not ext_fq_v.startswith(("java.", "kotlin.", "android.", "org.slf4j"))
+                                    and not (ext_fq_v.startswith("javax.") and not ext_fq_v.startswith(("javax.naming", "javax.sql")))
+                                    and short_oh_v not in {"", "this", "super", "String", "StringBuilder", "Object", "Integer", "Long", "Boolean", "Double", "Float", "Math", "System", "Runtime", "ProcessBuilder", "Thread", "File", "Files", "Paths", "URI", "URL", "Collections", "Arrays", "Objects", "Optional", "Stream", "Intent", "Uri", "Bundle", "Log", "LOG", "logger", "Toast", "Shell", "DigestUtils", "Hex", "Jsoup", "DatabaseUtils", "StringEscapeUtils", "FilenameUtils", "JNIEnv"}
+                                ):
+                                    all_ext_obs_py.append(
+                                        {
+                                            "ext_symbol": f"{ext_fq_v}.{cname_c}",
+                                            "owner_type": ext_fq_v,
+                                            "method_name": cname_c,
+                                            "arity": len(cargs),
+                                            "sink_kind": None,
+                                            "in_branch_guard": st.startswith("if "),
+                                        }
+                                    )
 
                         is_libsu_shell = (
                             not is_c
@@ -3484,7 +3622,7 @@ def _python_analyze_ir_ssa(
                         )
 
 
-    return finalize_py_contracts_and_eig(
+    round1_res = finalize_py_contracts_and_eig(
         funcs=funcs,
         sccs=sccs,
         summaries=summaries,
@@ -3502,4 +3640,41 @@ def _python_analyze_ir_ssa(
         closures_lowered_py=closures_lowered_py,
         exp_short=exp_short,
         unexp_short=unexp_short,
+        user_supplied_ext=user_ext_copy,
+        enable_auto_verify=auto_eig_second_pass,
     )
+    auto_ver_map = round1_res.get("auto_verified_summaries") or {}
+    if auto_eig_second_pass and _prebuilt_idx is None and auto_ver_map:
+        ext_map_ref = idx_ctx["ext_summaries_map"]
+        for ek_a, esp_a in auto_ver_map.items():
+            ext_map_ref.setdefault(ek_a, esp_a)
+        round2_res = _python_analyze_ir_ssa(
+            source_root,
+            rel_files,
+            exported_classes,
+            unexported_classes,
+            max_hops=max_hops,
+            external_summaries=user_ext_copy,
+            auto_eig_second_pass=False,
+            _prebuilt_idx=idx_ctx,
+        )
+        r1_eigs = round1_res["external_eig_summaries"]
+        fired_by_t: dict[str, int] = {}
+        act_total = 0
+        for bc_r2 in round2_res["boundary_contracts"]:
+            if bc_r2["contract_kind"] == "external_library_summary" and bc_r2["target_symbol"] not in user_ext_copy:
+                fired_by_t[bc_r2["target_symbol"]] = fired_by_t.get(bc_r2["target_symbol"], 0) + 1
+                act_total += 1
+        for rec_r1 in r1_eigs:
+            rec_r1["round2_contracts_fired"] = fired_by_t.get(rec_r1["external_symbol"], 0)
+        round2_res["external_eig_summaries"] = r1_eigs
+        round2_res["auto_verified_summaries"] = auto_ver_map
+        st_r2 = round2_res["stats"]
+        st_r2["external_eig_candidates_count"] = round1_res["stats"]["external_eig_candidates_count"]
+        st_r2["eig_auto_verified_count"] = len(auto_ver_map)
+        st_r2["eig_second_pass_executed"] = True
+        st_r2["eig_round2_new_findings"] = max(0, len(round2_res["findings"]) - len(round1_res["findings"]))
+        st_r2["eig_round2_new_verified_guards"] = max(0, len(round2_res["verified_guards"]) - len(round1_res["verified_guards"]))
+        st_r2["eig_round2_contracts_activated"] = act_total
+        return round2_res
+    return round1_res

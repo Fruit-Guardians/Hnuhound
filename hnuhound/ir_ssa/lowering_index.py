@@ -688,8 +688,9 @@ def build_py_ir_index(
         clean_r = recv_hint.lstrip("_").strip()
         imps = caller.get("imports") or {}
         fq_r = imps.get(clean_r, clean_r)
-        short_r = fq_r.rsplit(".", 1)[-1] if fq_r else ""
-        for cand in (f"{fq_r}.{cname}", f"{short_r}.{cname}", cname):
+        dot_short_r = fq_r.rsplit(".", 1)[-1] if fq_r else ""
+        short_r = dot_short_r.rsplit("::", 1)[-1] if dot_short_r else ""
+        for cand in (f"{fq_r}.{cname}", f"{dot_short_r}.{cname}", f"{short_r}.{cname}", cname):
             if cand in ext_summaries_map:
                 return (cand, ext_summaries_map[cand])
         return None
@@ -930,7 +931,7 @@ def build_py_ir_index(
 
     # Build adjacency (including 0-CFA constructors + C function references) & Tarjan SCC
     adj: list[list[int]] = [[] for _ in funcs]
-    call_tok_re = re.compile(r"\b(?:new\s+([A-Za-z_$][\w$]*)|(?:([A-Za-z_$][\w$]*)\s*(?:\.|->)\s*)?([A-Za-z_$][\w$]*))\s*\(")
+    call_tok_re = re.compile(r"\b(?:new\s+([A-Za-z_$][\w$]*)|(?:([A-Za-z_$][\w$]*(?:::[A-Za-z_$][\w$]*)*)\s*(?:\.|->|::)\s*)?([A-Za-z_$][\w$]*))\s*\(")
     cha_rta_edges_py = 0
     for f in funcs:
         seen_c: set[int] = set()
@@ -1044,6 +1045,8 @@ def build_py_ir_index(
         "call_tok_re": call_tok_re,
         "_resolve_extra_key_py": _resolve_extra_key_py,
         "_lookup_ext_summary_py": _lookup_ext_summary_py,
+        "ext_summaries_map": ext_summaries_map,
+        "known_fqcns_py": known_fqcns_py,
         "_infer_recv_hint_py": _infer_recv_hint_py,
         "resolve_callees_py": resolve_callees_py,
     }

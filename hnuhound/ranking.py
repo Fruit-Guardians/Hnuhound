@@ -480,6 +480,7 @@ def rank_and_enrich_nodes(
     reachable_only: bool = False,
     base_rate_intercept: float = -1.65,
     external_summaries: dict[str, dict[str, Any]] | None = None,
+    auto_eig_second_pass: bool = True,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
     exp_cls_for_ssa = {
@@ -500,6 +501,7 @@ def rank_and_enrich_nodes(
         exported_classes=exp_cls_for_ssa,
         unexported_classes=unexp_cls_for_ssa,
         external_summaries=external_summaries,
+        auto_eig_second_pass=auto_eig_second_pass,
     )
 
     shards = partition_repo_shards(source_root, rel_files)
@@ -1301,8 +1303,9 @@ def rank_and_enrich_nodes(
         "ir_ssa": {
             "stats": ir_ssa_res.get("stats", {}),
             "jni_links": ir_ssa_res.get("jni_links", [])[:32],
-            "boundary_contracts": ir_ssa_res.get("boundary_contracts", [])[:64],
+            "boundary_contracts": sorted(ir_ssa_res.get("boundary_contracts", []), key=lambda b: 0 if b.get("status") in {"violated", "active_sink_summary", "guarded_by_contract", "discharged_by_profile"} else 1)[:256],
             "external_eig_summaries": ir_ssa_res.get("external_eig_summaries", [])[:32],
+            "auto_verified_summaries": ir_ssa_res.get("auto_verified_summaries", {}),
             "witness_chains": (ir_ssa_res.get("bundles") or [])[:max_chains if max_chains > 0 else 50],
         },
         "android_flows": {
