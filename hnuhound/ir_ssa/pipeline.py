@@ -8,6 +8,7 @@ from typing import Any
 
 from ..models import SurfaceNode
 from ..rust_bridge import rust_analyze_ir_ssa
+from .comparator_kernel import verify_solver_result
 from .solver import _python_analyze_ir_ssa
 
 def _read_lines_slice(root: Path, rel_path: str, start_line: int, end_line: int) -> str:
@@ -98,6 +99,7 @@ def run_ir_ssa_multihop_analysis(
             "boundary_contracts": [],
             "external_eig_summaries": [],
             "auto_verified_summaries": {},
+            "comparator_kernel": {"enabled": False, "reason": "no_candidate_files"},
             "pierced_unexported_classes": [],
         }
 
@@ -127,6 +129,10 @@ def run_ir_ssa_multihop_analysis(
             auto_eig_second_pass=auto_eig_second_pass,
         )
         backend = "python_ir_ssa_fallback"
+
+    # Trusted Comparator Kernel boundary: independently verify solver findings & auto summaries
+    user_ext_syms = set((external_summaries or {}).keys())
+    res, comparator_audit = verify_solver_result(res, user_supplied_symbols=user_ext_syms)
 
     by_file_and_line: dict[tuple[str, int], SurfaceNode] = {}
     by_file_and_method: dict[tuple[str, str], SurfaceNode] = {}
@@ -257,6 +263,7 @@ def run_ir_ssa_multihop_analysis(
             "crosses_jni": crosses_jni,
             "via_field_or_offset": fnd.get("via_field_or_offset"),
             "guard_note": fnd.get("guard_note", ""),
+            "comparator_provenance": fnd.get("comparator_provenance", "deterministic_ssa"),
             "entry_symbol": entry_node.symbol,
             "sink_symbol": sink_node.symbol,
             "steps": wchain,
@@ -300,5 +307,6 @@ def run_ir_ssa_multihop_analysis(
         "boundary_contracts": list(res.get("boundary_contracts") or []),
         "external_eig_summaries": list(res.get("external_eig_summaries") or []),
         "auto_verified_summaries": dict(res.get("auto_verified_summaries") or {}),
+        "comparator_kernel": comparator_audit,
         "pierced_unexported_classes": sorted(pierced_unexported_classes),
     }

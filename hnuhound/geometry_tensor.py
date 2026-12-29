@@ -591,3 +591,676 @@ def build_call_chain_bundles(
             }
         )
     return bundles
+
+
+# ===========================================================================
+# 6. SOURCE-TO-SINK EFFECTIVE NUMERICAL RANK (JOINT RESTRICTION RANK)
+#    (Roy & Vetterli, EUSIPCO 2007; Spectral Source-to-Sink Transport)
+# ===========================================================================
+
+
+@dataclass(slots=True)
+class ShardRestrictionRank:
+    """Per-shard Source-to-Sink effective numerical rank and Stackelberg modulation."""
+
+    shard_id: str
+    num_sources: int
+    num_sinks: int
+    nonzero_entries: int
+    effective_rank: float
+    independence_ratio: float
+    leading_energy_share: float
+    stackelberg_multiplier: float
+    dominant_sources: list[dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "shard_id": self.shard_id,
+            "num_sources": self.num_sources,
+            "num_sinks": self.num_sinks,
+            "nonzero_entries": self.nonzero_entries,
+            "effective_rank": self.effective_rank,
+            "independence_ratio": self.independence_ratio,
+            "leading_energy_share": self.leading_energy_share,
+            "stackelberg_multiplier": self.stackelberg_multiplier,
+            "dominant_sources": self.dominant_sources,
+        }
+
+
+def _symmetric_jacobi_eigen(
+    mat: list[list[float]],
+    *,
+    max_sweeps: int = 24,
+    tol: float = 1e-10,
+) -> tuple[list[float], list[list[float]]]:
+    """Deterministic cyclic Jacobi eigensolver for small symmetric PSD matrices.
+
+    Returns `(eigenvalues, eigenvectors)` sorted descending by eigenvalue, where
+    each entry of `eigenvectors` is a unit-length list of floats of length `n`.
+    """
+    n = len(mat)
+    if n == 0:
+        return [], []
+    if n == 1:
+        return [float(mat[0][0])], [[1.0]]
+
+    a = [[float(mat[i][j]) for j in range(n)] for i in range(n)]
+    v = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+
+    for _ in range(max_sweeps):
+        max_off = 0.0
+        for p in range(n - 1):
+            ap = a[p]
+            for q in range(p + 1, n):
+                apq = ap[q]
+                abs_apq = abs(apq)
+                if abs_apq > max_off:
+                    max_off = abs_apq
+                if abs_apq <= tol:
+                    continue
+                app = a[p][p]
+                aqq = a[q][q]
+                tau = (aqq - app) / (2.0 * apq)
+                if tau >= 0.0:
+                    t = 1.0 / (tau + math.sqrt(1.0 + tau * tau))
+                else:
+                    t = -1.0 / (-tau + math.sqrt(1.0 + tau * tau))
+                c = 1.0 / math.sqrt(1.0 + t * t)
+                s = t * c
+
+                a[p][p] = app - t * apq
+                a[q][q] = aqq + t * apq
+                a[p][q] = 0.0
+                a[q][p] = 0.0
+
+                for r in range(n):
+                    if r == p or r == q:
+                        continue
+                    arp = a[r][p]
+                    arq = a[r][q]
+                    nrp = c * arp - s * arq
+                    nrq = s * arp + c * arq
+                    a[r][p] = nrp
+                    a[p][r] = nrp
+                    a[r][q] = nrq
+                    a[q][r] = nrq
+
+                for r in range(n):
+                    vrp = v[r][p]
+                    vrq = v[r][q]
+                    v[r][p] = c * vrp - s * vrq
+                    v[r][q] = s * vrp + c * vrq
+
+        if max_off <= tol:
+            break
+
+    order = sorted(range(n), key=lambda idx: -a[idx][idx])
+    eigvals = [a[idx][idx] for idx in order]
+    eigvecs = [[v[row][idx] for row in range(n)] for idx in order]
+    return eigvals, eigvecs
+
+
+def compute_matrix_effective_rank(
+    matrix: list[list[float]],
+    *,
+    eps: float = 1e-9,
+) -> tuple[float, list[float], list[list[float]]]:
+    """Compute Roy-Vetterli effective numerical rank r_eff(M) = exp(H(sigma / ||sigma||_1)).
+
+    Uses exact Gram-matrix Jacobi eigen-decomposition on the smaller dimension min(m, n)
+    and recovers left singular vectors for source-side spectral transport attribution.
+    Returns `(effective_rank, positive_singular_values, left_singular_vectors)`.
+    """
+    if not matrix or not matrix[0]:
+        return 0.0, [], []
+    m = len(matrix)
+    n = len(matrix[0])
+
+    if m <= n:
+        # Gram matrix G = M M^T (m x m)
+        gram = [[0.0] * m for _ in range(m)]
+        for i in range(m):
+            mi = matrix[i]
+            for j in range(i, m):
+                mj = matrix[j]
+                val = sum(mi[k] * mj[k] for k in range(n))
+                gram[i][j] = val
+                gram[j][i] = val
+        eigvals, eigvecs = _symmetric_jacobi_eigen(gram)
+        max_lam = eigvals[0] if eigvals else 0.0
+        lam_cutoff = max(eps * eps, max_lam * 1e-12)
+        sigmas: list[float] = []
+        u_vecs: list[list[float]] = []
+        for lam, vec in zip(eigvals, eigvecs):
+            if lam > lam_cutoff:
+                sigmas.append(math.sqrt(lam))
+                u_vecs.append(vec)
+    else:
+        # Gram matrix G = M^T M (n x n)
+        gram = [[0.0] * n for _ in range(n)]
+        for i in range(n):
+            for j in range(i, n):
+                val = sum(matrix[r][i] * matrix[r][j] for r in range(m))
+                gram[i][j] = val
+                gram[j][i] = val
+        eigvals, v_vecs = _symmetric_jacobi_eigen(gram)
+        max_lam = eigvals[0] if eigvals else 0.0
+        lam_cutoff = max(eps * eps, max_lam * 1e-12)
+        sigmas = []
+        u_vecs = []
+        for lam, vvec in zip(eigvals, v_vecs):
+            if lam > lam_cutoff:
+                sig = math.sqrt(lam)
+                sigmas.append(sig)
+                inv_sig = 1.0 / sig
+                u = [sum(matrix[r][c] * vvec[c] for c in range(n)) * inv_sig for r in range(m)]
+                u_vecs.append(u)
+
+    if not sigmas:
+        return 0.0, [], []
+
+    total_sig = sum(sigmas)
+    if total_sig <= eps:
+        return 0.0, [], []
+
+    entropy = 0.0
+    for sig in sigmas:
+        p = sig / total_sig
+        if p > eps:
+            entropy -= p * math.log(p)
+    eff_rank = math.exp(entropy)
+    return eff_rank, sigmas, u_vecs
+
+
+def compute_source_sink_restriction_ranks(
+    nodes: list[SurfaceNode],
+    directed_edges: list[tuple[str, str]],
+    *,
+    max_dim: int = 48,
+) -> tuple[dict[str, ShardRestrictionRank], dict[str, Any]]:
+    """Compute per-shard Source-to-Sink effective numerical rank (Joint Restriction Rank).
+
+    Builds a non-negative dependency matrix M^(s) in R^(|S| x |T|) for each shard from:
+      1. Interprocedural IR/SSA witness chains (`ir_ssa_chains`),
+      2. Upstream call-graph callers feeding unguarded/risky sinks, and
+      3. Intraprocedural causal SCM `(source_vars -> sink)` channels.
+
+    Low effective rank (r_eff ~ 1) indicates multiple sink alerts collapse onto a single
+    shared root source; high effective rank indicates independent attack vectors, yielding
+    a bounded structural multiplier `stackelberg_multiplier in [0.70, 1.45]` that modulates
+    attacker reward R_a in `solve_stackelberg_allocation`.
+    """
+    if not nodes:
+        return {}, {
+            "enabled": False,
+            "reason": "no_nodes",
+            "shards_analyzed": 0,
+            "mean_effective_rank": 0.0,
+            "top_rank_shards": [],
+        }
+
+    by_id = {n.node_id: n for n in nodes}
+    callers_of: dict[str, list[str]] = {}
+    for u, v in directed_edges:
+        if u != v:
+            callers_of.setdefault(v, []).append(u)
+
+    # Accumulate sparse (source_key, sink_key) -> weight per shard
+    shard_edges: dict[str, dict[tuple[str, str], float]] = {}
+    all_shards = sorted({n.shard_id for n in nodes})
+    for sid in all_shards:
+        shard_edges[sid] = {}
+
+    for n in nodes:
+        status = n.logic_verdict.get("status", "UNPROVEN")
+        if status == "SATISFIED":
+            continue
+        if n.causal_analysis.get("constant_sink_only"):
+            continue
+
+        sid = n.shard_id
+        em = shard_edges.setdefault(sid, {})
+        score_scale = max(0.20, min(1.0, float(n.priority_score) / 100.0))
+        blocked = bool(n.causal_analysis.get("mediator_blocked")) or bool(n.has_guard_check)
+        base_w = (1.0 if status == "VIOLATED" else (0.35 if blocked else 0.80)) * score_scale
+
+        # Channel 1: Interprocedural IR/SSA witness chains
+        ssa_chains = (n.context or {}).get("ir_ssa_chains") or []
+        ssa_added = False
+        for ch in ssa_chains:
+            if not isinstance(ch, dict):
+                continue
+            src_origin = (
+                ch.get("source_node_id")
+                or ch.get("source_symbol")
+                or ch.get("caller")
+                or ch.get("source_var")
+                or ch.get("source")
+            )
+            sink_kind = ch.get("sink_kind") or ch.get("sink") or (n.signals[0] if n.signals else "sink")
+            if not src_origin:
+                continue
+            src_key = f"ssa:{src_origin}"
+            sink_key = f"{n.node_id}::{sink_kind}"
+            w = max(base_w, 0.90 * score_scale)
+            if w > em.get((src_key, sink_key), 0.0):
+                em[(src_key, sink_key)] = w
+            ssa_added = True
+
+        # Channel 2: Direct upstream callers (captures shared-root fan-out collapse)
+        up_callers = callers_of.get(n.node_id, ())
+        primary_sig = n.signals[0] if n.signals else "risk"
+        sink_key_node = f"{n.node_id}::{primary_sig}"
+        if up_callers:
+            for cid in up_callers[:6]:
+                caller_node = by_id.get(cid)
+                src_label = f"caller:{caller_node.symbol}" if caller_node else f"caller:{cid}"
+                if base_w > em.get((src_label, sink_key_node), 0.0):
+                    em[(src_label, sink_key_node)] = base_w
+
+        # Channel 3: Intraprocedural causal SCM source_vars -> sink
+        src_vars = n.causal_analysis.get("source_vars") or []
+        if src_vars and not up_callers and not ssa_added:
+            ace = abs(float(n.causal_analysis.get("ace", 0.0)))
+            w_scm = max(base_w, min(1.0, ace)) * score_scale
+            for sv in src_vars[:6]:
+                src_key = f"local:{n.file_path}::{n.method_name}::{sv}"
+                if w_scm > em.get((src_key, sink_key_node), 0.0):
+                    em[(src_key, sink_key_node)] = w_scm
+        elif not up_callers and not ssa_added and status == "VIOLATED":
+            # Entry-point violated sink with implicit external source
+            src_key = f"entry:{n.symbol}"
+            if base_w > em.get((src_key, sink_key_node), 0.0):
+                em[(src_key, sink_key_node)] = base_w
+
+    raw_results: dict[str, tuple[int, int, int, float, float, float, list[dict[str, Any]]]] = {}
+    pos_ranks: list[float] = []
+
+    for sid in all_shards:
+        em = shard_edges.get(sid, {})
+        if not em:
+            raw_results[sid] = (0, 0, 0, 0.0, 0.0, 0.0, [])
+            continue
+
+        # Cap to top max_dim sources and sinks by total incident weight for O(d^3) safety
+        src_weights: Counter[str] = Counter()
+        sink_weights: Counter[str] = Counter()
+        for (u, v), w in em.items():
+            src_weights[u] += w
+            sink_weights[v] += w
+
+        top_sources = [k for k, _ in sorted(src_weights.items(), key=lambda kv: (-kv[1], kv[0]))[:max_dim]]
+        top_sinks = [k for k, _ in sorted(sink_weights.items(), key=lambda kv: (-kv[1], kv[0]))[:max_dim]]
+        s_map = {k: i for i, k in enumerate(top_sources)}
+        t_map = {k: j for j, k in enumerate(top_sinks)}
+
+        mat = [[0.0] * len(top_sinks) for _ in range(len(top_sources))]
+        nnz = 0
+        for (u, v), w in em.items():
+            si = s_map.get(u)
+            tj = t_map.get(v)
+            if si is not None and tj is not None and w > 0.0:
+                mat[si][tj] = w
+                nnz += 1
+
+        eff_rank, sigmas, u_vecs = compute_matrix_effective_rank(mat)
+        min_dim = max(1, min(len(top_sources), len(top_sinks)))
+        indep_ratio = eff_rank / float(min_dim) if eff_rank > 0.0 else 0.0
+        frob_sq = sum(s * s for s in sigmas)
+        lead_share = (sigmas[0] * sigmas[0] / frob_sq) if (sigmas and frob_sq > 1e-12) else 0.0
+
+        # Spectral back-transport: rank top sources by energy across top-3 singular modes
+        dom_sources: list[dict[str, Any]] = []
+        if sigmas and u_vecs and frob_sq > 1e-12:
+            top_k_modes = min(3, len(sigmas))
+            src_energy: list[tuple[float, str, int]] = []
+            for idx_u, src_name in enumerate(top_sources):
+                energy = sum(
+                    (sigmas[m] * sigmas[m] / frob_sq) * (u_vecs[m][idx_u] ** 2)
+                    for m in range(top_k_modes)
+                )
+                fanout = sum(1 for val in mat[idx_u] if val > 0.0)
+                src_energy.append((energy, src_name, fanout))
+            src_energy.sort(key=lambda x: (-x[0], x[1]))
+            for energy, src_name, fanout in src_energy[:3]:
+                if energy > 1e-4:
+                    dom_sources.append(
+                        {
+                            "source": src_name,
+                            "spectral_share": round(energy, 4),
+                            "sink_fanout": fanout,
+                        }
+                    )
+
+        if eff_rank > 0.0:
+            pos_ranks.append(eff_rank)
+        raw_results[sid] = (
+            len(top_sources),
+            len(top_sinks),
+            nnz,
+            round(eff_rank, 4),
+            round(indep_ratio, 4),
+            round(lead_share, 4),
+            dom_sources,
+        )
+
+    mean_rank = (sum(pos_ranks) / float(len(pos_ranks))) if pos_ranks else 1.0
+    denom_log = math.log1p(max(1e-6, mean_rank))
+
+    reports: dict[str, ShardRestrictionRank] = {}
+    for sid in all_shards:
+        n_src, n_snk, nnz, eff_r, indep_r, lead_sh, dom_src = raw_results[sid]
+        if eff_r <= 0.0:
+            mult = 0.85
+        else:
+            raw_mult = 0.75 + 0.25 * (math.log1p(eff_r) / denom_log)
+            mult = min(1.45, max(0.70, raw_mult))
+        reports[sid] = ShardRestrictionRank(
+            shard_id=sid,
+            num_sources=n_src,
+            num_sinks=n_snk,
+            nonzero_entries=nnz,
+            effective_rank=eff_r,
+            independence_ratio=indep_r,
+            leading_energy_share=lead_sh,
+            stackelberg_multiplier=round(mult, 4),
+            dominant_sources=dom_src,
+        )
+
+    top_shards = [
+        rep.to_dict()
+        for rep in sorted(reports.values(), key=lambda r: (-r.effective_rank, r.shard_id))[:10]
+        if rep.effective_rank > 0.0
+    ]
+    summary = {
+        "enabled": bool(pos_ranks),
+        "shards_analyzed": len(all_shards),
+        "active_shards": len(pos_ranks),
+        "mean_effective_rank": round(mean_rank, 4) if pos_ranks else 0.0,
+        "max_effective_rank": round(max(pos_ranks), 4) if pos_ranks else 0.0,
+        "top_rank_shards": top_shards,
+    }
+    return reports, summary
+
+
+# ===========================================================================
+# 7. LOCAL-TO-GLOBAL OBSTRUCTION (CELLULAR SHEAF COHOMOLOGY H^1)
+#    (Tate-Shafarevich Sha Obstruction Analogy via Discrete Sheaf Laplacian)
+# ===========================================================================
+
+_SHEAF_DOMAINS = ("auth", "path", "escape", "bounds")
+
+_SIGNAL_TO_SHEAF_DOMAIN: dict[str, str] = {
+    "ipc_deserialization": "auth",
+    "access_control_gate": "auth",
+    "dynamic_ipc_receiver": "auth",
+    "exported_entry_lifecycle": "auth",
+    "intent_ipc": "auth",
+    "pending_intent_mutability": "auth",
+    "file_path_toctou": "path",
+    "path_file_zip": "path",
+    "path_fs_io": "path",
+    "path_file_upload": "path",
+    "sql_provider": "escape",
+    "sql_query": "escape",
+    "sql_nosql_query": "escape",
+    "command_exec": "escape",
+    "command_process": "escape",
+    "webview_config": "escape",
+    "webview_js_bridge": "escape",
+    "xxe_xml_parser": "escape",
+    "integer_arith_alloc": "bounds",
+    "unsafe_mem_copy": "bounds",
+    "unbounded_loop_growth": "bounds",
+    "stream_archive_decode": "bounds",
+    "kernel_driver_io": "bounds",
+}
+
+
+def _node_sheaf_posture(node: SurfaceNode) -> list[float]:
+    """Build 4-channel local contract posture vector x_v in [-1, 1]^4 over (auth, path, escape, bounds).
+
+    +1.0: node verifies/supplies a guard in domain d
+    -1.0: node requires a guard in domain d (unproven/violated unguarded sink)
+     0.0: domain inactive at node v
+    """
+    ctx = node.context or {}
+    status = node.logic_verdict.get("status", "UNPROVEN")
+    vec = [0.0, 0.0, 0.0, 0.0]
+    dom_idx = {d: i for i, d in enumerate(_SHEAF_DOMAINS)}
+
+    # Guard domains explicitly supplied/verified by this node
+    supplied: set[str] = set()
+    for g in ctx.get("ir_ssa_verified_guards") or ():
+        gl = str(g).lower()
+        if gl in dom_idx:
+            supplied.add(gl)
+        elif gl == "host":
+            supplied.add("escape")
+    cg_discharged = (ctx.get("caller_guarded") or {}).get("discharged_guards") or ()
+    for g in cg_discharged:
+        gl = str(g).lower()
+        if gl in dom_idx:
+            supplied.add(gl)
+    for g in ctx.get("iris_mined_guards") or ():
+        gl = str(g).lower()
+        if any(k in gl for k in ("perm", "auth", "caller", "uid", "role", "token")):
+            supplied.add("auth")
+        if any(k in gl for k in ("path", "file", "canon", "real", "dir")):
+            supplied.add("path")
+        if any(k in gl for k in ("sql", "html", "shell", "escap", "sanit", "host", "url")):
+            supplied.add("escape")
+        if any(k in gl for k in ("size", "len", "bound", "limit", "cap", "overflow")):
+            supplied.add("bounds")
+
+    # Domains required by this node's sink signals
+    active_doms: set[str] = set()
+    for sig in node.signals:
+        d = _SIGNAL_TO_SHEAF_DOMAIN.get(sig)
+        if d:
+            active_doms.add(d)
+
+    for d in supplied:
+        vec[dom_idx[d]] = 1.0
+
+    for d in active_doms:
+        idx = dom_idx[d]
+        if status == "SATISFIED" or d in supplied:
+            vec[idx] = 1.0
+        elif node.has_guard_check and not (status == "VIOLATED"):
+            # Locally guarded, but K3 is still UNPROVEN -> partial local supply (+0.35)
+            vec[idx] = max(vec[idx], 0.35)
+        else:
+            # Unguarded requirement -> relies on caller/global contract (-1.0)
+            vec[idx] = -1.0
+
+    return vec
+
+
+def compute_sheaf_h1_obstructions(
+    nodes: list[SurfaceNode],
+    directed_edges: list[tuple[str, str]],
+    *,
+    relax_iters: int = 8,
+    step_size: float = 0.20,
+    obstruction_threshold: float = 0.45,
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """Detect local-to-global contract obstructions via Cellular Sheaf H^1 Harmonic Energy.
+
+    Models cross-function / cross-shard security assumptions as a 4-domain cellular sheaf
+    F(v) = R^4 over (auth, path, escape, bounds). On every directed call edge e = (u -> v),
+    the coboundary defect measures unsatisfied contract assumptions where callee v requires
+    domain d (x_v[d] < 0) while caller u fails to supply domain d (x_u[d] <= 0), including
+    "domain-mismatch" cases where u is locally guarded in d' != d.
+
+    Running pinned Sheaf Laplacian relaxation L_F = delta^T W delta (with unguarded entry
+    sources and proven sinks pinned) isolates irreducible H^1 obstructions where no global
+    consistent guard section exists. Emits a conservative bounded LLR in [0, 0.32] only for
+    UNPROVEN nodes with high irreducible H^1 obstruction energy.
+    """
+    if len(nodes) < 2 or not directed_edges:
+        return {}, {
+            "enabled": False,
+            "reason": "insufficient_graph",
+            "sheaf_edges_analyzed": 0,
+            "obstruction_nodes": 0,
+            "cross_shard_obstructions": 0,
+            "max_h1_energy": 0.0,
+            "top_obstructions": [],
+        }
+
+    by_id = {n.node_id: n for n in nodes}
+    # Deduplicate valid directed call edges
+    edges: list[tuple[str, str, float, bool]] = []
+    seen_e: set[tuple[str, str]] = set()
+    in_deg: Counter[str] = Counter()
+    for u, v in directed_edges:
+        if u == v or u not in by_id or v not in by_id or (u, v) in seen_e:
+            continue
+        seen_e.add((u, v))
+        cross_shard = by_id[u].shard_id != by_id[v].shard_id
+        w_e = 1.35 if cross_shard else 1.0
+        edges.append((u, v, w_e, cross_shard))
+        in_deg[v] += 1
+
+    if not edges:
+        return {}, {
+            "enabled": False,
+            "reason": "no_valid_edges",
+            "sheaf_edges_analyzed": 0,
+            "obstruction_nodes": 0,
+            "cross_shard_obstructions": 0,
+            "max_h1_energy": 0.0,
+            "top_obstructions": [],
+        }
+
+    # Initial 0-cochain x^(0): node_id -> 4-dim contract posture
+    x_state: dict[str, list[float]] = {nid: _node_sheaf_posture(n) for nid, n in by_id.items()}
+
+    # Pin boundary conditions: entry callers (in_deg == 0 or exported) and proven SATISFIED/VIOLATED nodes
+    pinned: set[str] = set()
+    for nid, n in by_id.items():
+        st = n.logic_verdict.get("status", "UNPROVEN")
+        if st in {"SATISFIED", "VIOLATED"} or in_deg[nid] == 0 or bool((n.context or {}).get("exported")):
+            pinned.add(nid)
+
+    # Active adjacency for damped Sheaf Laplacian relaxation over interior unpinned nodes
+    adj_w: dict[str, list[tuple[str, float]]] = {}
+    deg_w: dict[str, float] = {}
+    for u, v, w_e, _ in edges:
+        adj_w.setdefault(u, []).append((v, w_e))
+        adj_w.setdefault(v, []).append((u, w_e))
+        deg_w[u] = deg_w.get(u, 0.0) + w_e
+        deg_w[v] = deg_w.get(v, 0.0) + w_e
+
+    for _ in range(relax_iters):
+        next_x: dict[str, list[float]] = {}
+        for nid, vec in x_state.items():
+            if nid in pinned or nid not in adj_w:
+                next_x[nid] = vec
+                continue
+            dw = deg_w[nid]
+            nbrs = adj_w[nid]
+            updated = [0.0, 0.0, 0.0, 0.0]
+            for d in range(4):
+                # Only relax non-negative supply channels (never erase explicit sink demand < 0)
+                if vec[d] < 0.0:
+                    updated[d] = vec[d]
+                    continue
+                lap = sum(w * (vec[d] - max(0.0, x_state[nb][d])) for nb, w in nbrs) / dw
+                updated[d] = max(0.0, min(1.0, vec[d] - step_size * lap))
+            next_x[nid] = updated
+        x_state = next_x
+
+    # Evaluate residual H^1 coboundary obstruction energy on each directed edge u -> v
+    node_h1_sum: dict[str, float] = {}
+    node_edge_cnt: Counter[str] = Counter()
+    node_mismatch_doms: dict[str, set[str]] = {}
+    node_cross_shard: dict[str, bool] = {}
+    node_local_mismatch: dict[str, bool] = {}
+
+    for u, v, w_e, cross_shard in edges:
+        xu = x_state[u]
+        xv = x_state[v]
+        edge_energy = 0.0
+        mismatched: list[str] = []
+        u_has_other_guard = any(xu[k] >= 0.35 for k in range(4))
+        for d_i, d_name in enumerate(_SHEAF_DOMAINS):
+            if xv[d_i] < -1e-6:
+                # Callee v demands domain d_name; caller u supplies max(0, xu[d_i])
+                defect = max(0.0, (-xv[d_i]) - max(0.0, xu[d_i]))
+                if defect > 1e-4:
+                    # Extra local-to-global penalty when caller IS locally guarded in a DIFFERENT domain
+                    dom_mismatch_mult = 1.15 if (u_has_other_guard and xu[d_i] <= 0.0) else 1.0
+                    edge_energy += w_e * dom_mismatch_mult * (defect * defect)
+                    mismatched.append(d_name)
+        node_edge_cnt[v] += 1
+        if edge_energy > 0.0:
+            node_h1_sum[v] = node_h1_sum.get(v, 0.0) + edge_energy
+            node_mismatch_doms.setdefault(v, set()).update(mismatched)
+            if cross_shard:
+                node_cross_shard[v] = True
+            if u_has_other_guard:
+                node_local_mismatch[v] = True
+
+    node_llr: dict[str, float] = {}
+    obstructions: list[dict[str, Any]] = []
+    cross_shard_cnt = 0
+    max_h1 = 0.0
+
+    for nid, h1_tot in node_h1_sum.items():
+        cnt = max(1, node_edge_cnt[nid])
+        h1_avg = round(h1_tot / float(cnt), 4)
+        if h1_avg > max_h1:
+            max_h1 = h1_avg
+        n = by_id[nid]
+        is_cross = bool(node_cross_shard.get(nid))
+        is_dom_mismatch = bool(node_local_mismatch.get(nid))
+        doms = sorted(node_mismatch_doms.get(nid, set()))
+
+        llr_boost = 0.0
+        if h1_avg >= obstruction_threshold and n.logic_verdict.get("status") == "UNPROVEN":
+            raw_boost = 0.14 + 0.12 * min(1.5, h1_avg - obstruction_threshold)
+            if is_cross:
+                raw_boost += 0.05
+            if is_dom_mismatch:
+                raw_boost += 0.04
+            llr_boost = round(min(0.32, raw_boost), 4)
+            node_llr[nid] = llr_boost
+
+        if h1_avg >= obstruction_threshold:
+            if is_cross:
+                cross_shard_cnt += 1
+            n.context["sheaf_h1_obstruction"] = {
+                "h1_energy": h1_avg,
+                "mismatched_domains": doms,
+                "cross_shard_mismatch": is_cross,
+                "caller_other_domain_guarded": is_dom_mismatch,
+                "obstruction_llr": llr_boost,
+            }
+            obstructions.append(
+                {
+                    "node_id": nid,
+                    "symbol": n.symbol,
+                    "file_path": n.file_path,
+                    "k3_status": n.logic_verdict.get("status", "UNPROVEN"),
+                    "h1_energy": h1_avg,
+                    "mismatched_domains": doms,
+                    "cross_shard_mismatch": is_cross,
+                    "caller_other_domain_guarded": is_dom_mismatch,
+                    "obstruction_llr": llr_boost,
+                }
+            )
+
+    obstructions.sort(key=lambda o: (-o["h1_energy"], -int(o["cross_shard_mismatch"]), o["node_id"]))
+    meta = {
+        "enabled": True,
+        "sheaf_edges_analyzed": len(edges),
+        "obstruction_threshold": obstruction_threshold,
+        "obstruction_nodes": len(obstructions),
+        "cross_shard_obstructions": cross_shard_cnt,
+        "llr_boosted_nodes": len(node_llr),
+        "max_h1_energy": round(max_h1, 4),
+        "top_obstructions": obstructions[:12],
+    }
+    return node_llr, meta

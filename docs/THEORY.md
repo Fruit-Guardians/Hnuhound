@@ -149,6 +149,16 @@ $$F^{\#}(e) = 4 - \deg(u) - \deg(v) + 3\cdot\#\triangle(e), \qquad F^{\#}(v) = \
 ### 8.3 三阶稀疏张量 CP-ALS 重构残差异常（Kolda & Bader, *SIAM Review* 2009）
 构造三阶计数张量 $\mathcal{X} \in \mathbb{R}^{|\text{Shards}|\times|\text{Signals}|\times 4}$（状态维：`VIOLATED`、`UNPROVEN_UNBLOCKED`、`UNPROVEN_GUARDED`、`SATISFIED`），以纯 Python 交替最小二乘（CP-ALS）求低秩近似 $\hat{\mathcal{X}} = \sum_{r=1}^R \mathbf{a}_r \circ \mathbf{b}_r \circ \mathbf{c}_r$，高正残差（$Z > 1.5$）的非安全单元格即为偏离全仓低秩流形的高阶三维结构异常。
 
+### 8.4 源-汇依赖矩阵的有效数值秩（Joint Restriction Rank）与 Stackelberg 联动（Roy & Vetterli, 2007）
+对每个分片 $s$，由跨过程 IR/SSA 见证链、上游调用者扇出边与过程内 SCM 源-汇通道构造非负依赖矩阵 $M^{(s)} \in \mathbb{R}_{\ge 0}^{|S_s|\times|T_s|}$（排除 `SATISFIED` 与纯常量汇点），在较小维度 $\min(|S_s|,|T_s|)$ 的 Gram 矩阵上用纯 Python 确定性循环 Jacobi 特征分解求精确奇异值 $\{\sigma_k\}$，计算谱熵有效数值秩（Effective Rank）与主导源谱能量回传：
+
+$$p_k = \frac{\sigma_k}{\sum_j \sigma_j}, \qquad r_{\text{eff}}\bigl(M^{(s)}\bigr) = \exp\!\left(-\sum_{k} p_k \ln p_k\right) \in [1, \min(|S_s|,|T_s|)]$$
+
+再以全仓均值 $\bar{r}_{\text{eff}}$ 为基准构造有界结构调制因子 $\alpha_{\text{rank}}(s) = \operatorname{clip}\!\bigl(0.75 + 0.25 \cdot \frac{\ln(1 + r_{\text{eff}}(s))}{\ln(1 + \bar{r}_{\text{eff}})},\; 0.70,\; 1.45\bigr)$ 调制 Stackelberg 攻击者收益 $R_a^{\text{rank}}(s) = R_a(s)\cdot\alpha_{\text{rank}}(s)$：单源扇出导致的秩-1 冗余告警自动压缩配额，多独立源驱动的高秩攻击面自动获得更高防御覆盖率 $x_s^*$ 与审查配额。
+
+### 8.5 局部-全局契约障碍（离散层上同调 $H^1$ / $\Sha$ 思想）
+受 Tate–Shafarevich 群 $\Sha$ 刻画“处处局部有解、全局无法拼接”的启发，在调用图上构造 4 维安全契约离散层 $\mathcal{F}(v) \cong \mathbb{R}^4$（对应 `auth`、`path`、`escape`、`bounds` 四域）：对每条有向边 $e=(u\to v)$，计算被调方 $v$ 的未满足需求与调用方 $u$ 供给之间的 1-上链残差 $(\delta x)_e^{(d)} = \max(0, -x_v^{(d)} - \max(0, x_u^{(d)}))$，在固定入口与已证边界后执行层拉普拉斯 $L_{\mathcal{F}} = \delta^\top W \delta$ 阻尼松弛，提取不可消除的调和 $H^1$ 障碍能量 $h^1(v)$。当调用方局部做了“错域校验”或跨分片边界缺失必需域守卫时，对 `UNPROVEN` 节点施加有界正向 LLR（$\le 0.32$），精准浮出跨边界假设错配漏洞。
+
 ---
 
 ## 9. 漏洞数据工程、配对学习排序与反馈变体挖掘（`hnuhound/data_pipeline.py`）
@@ -198,6 +208,10 @@ $$F^{\#}(e) = 4 - \deg(u) - \deg(v) + 3\cdot\#\triangle(e), \qquad F^{\#}(v) = \
 3. **期望信息增益主动探测（`recommend_next_probes` → `next_probes.json`）**：
    $$\text{EIG}(i) = \sigma_i(t) \cdot \frac{\text{Impact}_i}{100} \cdot \Big(0.35 + 0.65 \cdot 4 P_i(t)\big(1 - P_i(t)\big)\Big)$$
    优先把动态测试/插桩/Fuzz 预算投向“潜在危害高 × 决策边界最模糊 × 认知不确定度最大”的节点，驱动下一轮观测采集。
+4. **双图截断能量差冲突检测与 EIG 触发器（`detect_two_graph_energy_conflicts`）**：
+   - 将节点风险对数几率截断至固定高度 $s_H(v) = \operatorname{clip}(\text{logit}\,P(v), -H, H)$（默认 $H=3.0$），分别在**近图 $G_{\text{local}}$**（同文件兄弟方法 + 同骨架簇）与**远图 $G_{\text{global}}$**（跨函数调用图 + IR/SSA 跨过程链）上以 $O(|V|+|E|)$ 精确计算局部/全局 Dirichlet 能量 $e_{\text{local}}(v), e_{\text{global}}(v)$ 及单位反事实偏移响应 $\Delta e_{\text{local}}(v), \Delta e_{\text{global}}(v)$：
+     $$g_{\text{2G}}(v) = \frac{|e_{\text{local}}(v) - e_{\text{global}}(v)|}{4H^2} + 0.5\cdot\frac{|\Delta e_{\text{local}}(v) - \Delta e_{\text{global}}(v)|}{4H^2}$$
+   - 将 $g_{\text{2G}}(v)$ 注入 `evidence_balance` 账本，并以调制因子 $1 + \min(0.85,\; 1.6\cdot g_{\text{2G}}(v))$ 放大 EIG，优先把探测/契约核验预算导向局部与全局语义撕裂的冲突节点。
 
 ---
 

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .comparator_kernel import filter_verified_external_summaries
 from .contracts_eig import finalize_py_contracts_and_eig
 from .domain import (
     _PY_CHAR_ALL,
@@ -3643,7 +3644,9 @@ def _python_analyze_ir_ssa(
         user_supplied_ext=user_ext_copy,
         enable_auto_verify=auto_eig_second_pass,
     )
-    auto_ver_map = round1_res.get("auto_verified_summaries") or {}
+    raw_auto_ver_map = round1_res.get("auto_verified_summaries") or {}
+    auto_ver_map, _rej_r1_auto = filter_verified_external_summaries(raw_auto_ver_map, trust_tier="auto_eig")
+    round1_res["auto_verified_summaries"] = auto_ver_map
     if auto_eig_second_pass and _prebuilt_idx is None and auto_ver_map:
         ext_map_ref = idx_ctx["ext_summaries_map"]
         for ek_a, esp_a in auto_ver_map.items():

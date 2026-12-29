@@ -17,7 +17,8 @@ import unittest
 from pathlib import Path
 
 from hnuhound.cli import main as cli_main
-from hnuhound.cybernetics import run_internal_fixed_point_refinement
+from hnuhound.cybernetics import recommend_next_probes, run_internal_fixed_point_refinement
+from hnuhound.disproof import attach_evidence_balance, detect_two_graph_energy_conflicts
 from hnuhound.models import SurfaceNode
 
 
@@ -272,6 +273,73 @@ void Cold::OpenCold(const char *p) {
         if len(trace) >= 2:
             self.assertLessEqual(trace[-1], trace[0])
 
+
+    def test_two_graph_energy_gap_conflict_and_eig_trigger(self) -> None:
+        def _mk(nid: str, fpath: str, meth: str, score: float, k3: str = "UNPROVEN") -> SurfaceNode:
+            return SurfaceNode(
+                node_id=nid,
+                language="java",
+                file_path=fpath,
+                module_name="app",
+                class_name="Svc",
+                method_name=meth,
+                start_line=1,
+                end_line=15,
+                line_count=15,
+                priority_score=score,
+                impact_score=75.0,
+                posterior_probability=score / 100.0,
+                signals=["sql_query"],
+                logic_verdict={"status": k3},
+                context={"cybernetics": {"uncertainty_sigma": 1.2, "rounds_observed": 0}},
+            )
+
+        # Case A (Global Tear vs Local Calm):
+        # `n_tear` (score=55) sits among calm siblings (score=55) in `tear.java`,
+        # yet its interprocedural call neighbors are extreme (score=98) -> large global energy vs 0 local energy.
+        n_tear = _mk("tear_target", "app/tear.java", "handleQuery", 55.0)
+        n_tear_sib1 = _mk("tear_sib1", "app/tear.java", "helperA", 55.0)
+        n_tear_sib2 = _mk("tear_sib2", "app/tear.java", "helperB", 55.0)
+        n_glob_hot = _mk("glob_hot", "app/hot.java", "rawExec", 98.0, "VIOLATED")
+        n_glob_hot_sib = _mk("glob_hot_sib", "app/hot.java", "rawExec2", 98.0, "VIOLATED")
+
+        # Case B (Dual-Graph Consistent):
+        # `n_calm` has the EXACT SAME score=55, impact=75, sigma=1.2 as `n_tear`,
+        # and both its local siblings and global caller agree at score=55 -> energy_gap == 0.
+        n_calm = _mk("calm_target", "app/calm.java", "normalQuery", 55.0)
+        n_calm_sib = _mk("calm_sib", "app/calm.java", "normalHelper", 55.0)
+        n_calm_caller = _mk("calm_caller", "app/caller.java", "dispatch", 55.0)
+
+        nodes = [
+            n_tear, n_tear_sib1, n_tear_sib2, n_glob_hot, n_glob_hot_sib,
+            n_calm, n_calm_sib, n_calm_caller,
+        ]
+        edges = [("n_tear_caller_unused", "x"), ("tear_target", "glob_hot"), ("calm_caller", "calm_target")]
+
+        reports, meta = detect_two_graph_energy_conflicts(nodes, edges, clip_height=3.0, gap_threshold=0.15)
+        self.assertTrue(meta["enabled"])
+        self.assertIn("tear_target", reports)
+        self.assertIn("calm_target", reports)
+
+        rep_tear = reports["tear_target"]
+        rep_calm = reports["calm_target"]
+        self.assertAlmostEqual(rep_calm["energy_gap"], 0.0, places=4)
+        self.assertFalse(rep_calm["is_conflict"])
+        self.assertGreater(rep_tear["energy_gap"], 0.20)
+        self.assertTrue(rep_tear["is_conflict"])
+        self.assertEqual(rep_tear["conflict_type"], "global_tear_vs_local_calm")
+
+        # Evidence balance surfaces two_graph_energy_gap
+        attach_evidence_balance(nodes)
+        self.assertTrue(n_tear.context["evidence_balance"]["two_graph_conflict"])
+        self.assertFalse(n_calm.context["evidence_balance"]["two_graph_conflict"])
+
+        # EIG probe recommender must strictly prioritize `tear_target` over identical-score `calm_target`
+        probes = recommend_next_probes([n_calm, n_tear], max_probes=5)
+        self.assertEqual(probes[0]["node_id"], "tear_target")
+        self.assertGreater(probes[0]["eig_score"], probes[1]["eig_score"])
+        self.assertTrue(probes[0]["two_graph_conflict"])
+        self.assertEqual(probes[0]["recommended_probe"], "verify_cross_boundary_contract_or_caller_guard")
 
 if __name__ == "__main__":
     unittest.main()

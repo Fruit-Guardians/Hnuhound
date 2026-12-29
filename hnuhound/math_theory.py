@@ -874,6 +874,28 @@ _XXE_LITERAL_ROOT_WRAP_RE = re.compile(
     r"""\.append\s*\(\s*"<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>"\s*\)|"""
     r"""String\.format\s*\(\s*"(?:<\?xml[^"]*\?>\s*)?<[A-Za-z_][\w:-]*(?:\s[^>"]*)?>%s)"""
 )
+_XXE_OTHER_FACTORY_RE = re.compile(
+    r"\b(?:SAXParserFactory|XMLInputFactory|TransformerFactory|SchemaFactory|SAXBuilder|SAXReader)\s*\.\s*newInstance\s*\("
+)
+_XXE_DOM_CREATE_RE = re.compile(r"\.\s*newDocument\s*\(\s*\)")
+_XXE_PARSE_CALL_RE = re.compile(
+    r"\.\s*(?:parse|createXMLStreamReader|createXMLEventReader|createFilteredReader|"
+    r"newSAXParser|newXMLReader|newTransformer|newSchema|newValidator|transform|read)\s*\("
+)
+_XXE_RETURN_BUILDER_RE = re.compile(r"\breturn\b[^;\n]*(?:Factory|Builder|newDocumentBuilder)")
+
+
+def is_xxe_dom_create_only(code: str) -> bool:
+    """True when DocumentBuilderFactory is used solely to build a blank DOM (`newDocument()`) without parsing XML."""
+    if not _XXE_DOM_CREATE_RE.search(code):
+        return False
+    if _XXE_OTHER_FACTORY_RE.search(code):
+        return False
+    if _XXE_PARSE_CALL_RE.search(code):
+        return False
+    if _XXE_RETURN_BUILDER_RE.search(code):
+        return False
+    return True
 
 
 def _has_zip_slip_entry_name_flow(code: str) -> bool:
@@ -1446,7 +1468,12 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("android_intent_grant_uri_redirect")
 
     # Java XXE: XML parser factory without disallow-doctype-decl / FEATURE_SECURE_PROCESSING
-    if _XXE_FACTORY_RE.search(code) and not _XXE_GUARD_RE.search(code) and not _XXE_LITERAL_ROOT_WRAP_RE.search(code):
+    if (
+        _XXE_FACTORY_RE.search(code)
+        and not _XXE_GUARD_RE.search(code)
+        and not _XXE_LITERAL_ROOT_WRAP_RE.search(code)
+        and not is_xxe_dom_create_only(code)
+    ):
         explicit_violations.append("java_xxe_insecure_factory")
 
     # v2.7.0 IR/SSA Constant-Overwrite Disproof vs Multi-Hop / JNI / IDA-C SSA Violations

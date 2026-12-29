@@ -711,5 +711,53 @@ int32_t WorkerB::OpenCrossRootPath(const std::string &path) {
             )
 
 
+    def test_v2150_xxe_dom_new_document_only_not_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ResXmlPatcher.java").write_text(
+                """
+package brut.androlib.res.xml;
+
+import java.io.File;
+import java.io.InputStream;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+
+public class ResXmlPatcher {
+    public static void modNetworkSecurityConfig(File file) throws Exception {
+        DocumentBuilderFactory documentFactory = DocumentBuilderFactory.newInstance();
+        DocumentBuilder documentBuilder = documentFactory.newDocumentBuilder();
+        Document document = documentBuilder.newDocument();
+        Element root = document.createElement("network-security-config");
+        document.appendChild(root);
+        saveDocument(file, document);
+    }
+
+    public static Document parseUntrustedXml(InputStream input) throws Exception {
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        DocumentBuilder builder = factory.newDocumentBuilder();
+        return builder.parse(input);
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            res = run_preprocess(root, languages="java", use_git_churn=False)
+            by_sym = {n.symbol: n for n in res["nodes"]}
+            # Pure DOM creation via newDocument() must NOT be flagged as XXE or K3 VIOLATED
+            if "ResXmlPatcher.modNetworkSecurityConfig" in by_sym:
+                dom_node = by_sym["ResXmlPatcher.modNetworkSecurityConfig"]
+                self.assertNotIn("xxe_xml_parser", dom_node.signals)
+                self.assertNotIn("java_xxe_insecure_factory", dom_node.logic_verdict.get("explicit_violations", []))
+                self.assertNotEqual(dom_node.logic_verdict.get("status"), "VIOLATED")
+            # True XML parsing without XXE guards MUST remain K3 VIOLATED
+            self.assertIn("ResXmlPatcher.parseUntrustedXml", by_sym)
+            xxe_node = by_sym["ResXmlPatcher.parseUntrustedXml"]
+            self.assertIn("xxe_xml_parser", xxe_node.signals)
+            self.assertEqual(xxe_node.logic_verdict["status"], "VIOLATED")
+            self.assertIn("java_xxe_insecure_factory", xxe_node.logic_verdict["explicit_violations"])
+
 if __name__ == "__main__":
     unittest.main()

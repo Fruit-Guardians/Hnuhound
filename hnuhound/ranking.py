@@ -52,6 +52,7 @@ from .data_pipeline import (
 from .disproof import (
     attach_evidence_balance,
     compute_infeasibility_disproofs,
+    detect_two_graph_energy_conflicts,
     diagnose_false_positives,
     propagate_caller_guards,
 )
@@ -60,6 +61,8 @@ from .geometry_tensor import (
     build_call_chain_bundles,
     compute_cp_tensor_anomalies,
     compute_forman_ricci_curvature,
+    compute_sheaf_h1_obstructions,
+    compute_source_sink_restriction_ranks,
     find_h1_call_cycles,
     mine_repo_private_guards,
 )
@@ -170,6 +173,7 @@ class ModuleShard:
     radon_nikodym_density: float = 1.0
     coupled_shards: list[dict[str, Any]] = field(default_factory=list)
     stackelberg: dict[str, Any] = field(default_factory=dict)
+    joint_restriction_rank: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -180,6 +184,7 @@ class ModuleShard:
             "radon_nikodym_density": self.radon_nikodym_density,
             "coupled_shards": self.coupled_shards,
             "stackelberg": self.stackelberg,
+            "joint_restriction_rank": self.joint_restriction_rank,
         }
 
 
@@ -910,6 +915,12 @@ def rank_and_enrich_nodes(
         if nid in llr_by_node:
             llr_by_node[nid]["tensor_cp_anomaly"] = t_llr
 
+    # Cellular Sheaf H^1 Local-to-Global Obstruction Detection (Sha-inspired contract mismatch)
+    sheaf_llrs, sheaf_h1_meta = compute_sheaf_h1_obstructions(nodes, directed_edges)
+    for nid, s_llr in sheaf_llrs.items():
+        if nid in llr_by_node:
+            llr_by_node[nid]["sheaf_h1_obstruction"] = s_llr
+
     churn_files_hit = 0
     if use_git_churn and nodes:
         churn_map = compute_git_churn_prior(source_root)
@@ -1104,6 +1115,7 @@ def rank_and_enrich_nodes(
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
     # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
+    _, two_graph_meta = detect_two_graph_energy_conflicts(all_nodes_for_chains, directed_edges)
     evidence_meta = attach_evidence_balance(all_nodes_for_chains)
     for n in all_nodes_for_chains:
         imp, rsk, tier = compute_impact_and_risk_scores(n)
@@ -1137,10 +1149,18 @@ def rank_and_enrich_nodes(
             shard_guarded_counts[n.shard_id] += 1
 
     rn_densities = compute_radon_nikodym_density(shard_risk_mass, shard_code_mass)
+    restriction_ranks, restriction_rank_meta = compute_source_sink_restriction_ranks(
+        nodes, directed_edges
+    )
     shard_payoffs: dict[str, tuple[float, float]] = {}
     for sid, sh in shards.items():
         sh.radon_nikodym_density = rn_densities.get(sid, 1.0)
-        r_a = max(1.0, shard_risk_mass.get(sid, 0.0) / max(1.0, math.sqrt(len(sh.files))))
+        rank_rep = restriction_ranks.get(sid)
+        rank_mult = rank_rep.stackelberg_multiplier if rank_rep is not None else 1.0
+        if rank_rep is not None:
+            sh.joint_restriction_rank = rank_rep.to_dict()
+        base_r_a = shard_risk_mass.get(sid, 0.0) / max(1.0, math.sqrt(len(sh.files)))
+        r_a = max(1.0, base_r_a * rank_mult)
         guard_ratio = shard_guarded_counts[sid] / float(max(1, sh.node_count))
         c_a = round(5.0 + 25.0 * guard_ratio, 3)
         shard_payoffs[sid] = (r_a, c_a)
@@ -1155,7 +1175,12 @@ def rank_and_enrich_nodes(
     stackelberg_shard_weights: dict[str, float] = {}
     for sid, alloc in stackelberg_allocs.items():
         if sid in shards:
-            shards[sid].stackelberg = alloc.to_dict()
+            st_dict = alloc.to_dict()
+            rank_rep = restriction_ranks.get(sid)
+            if rank_rep is not None:
+                st_dict["effective_rank"] = rank_rep.effective_rank
+                st_dict["rank_multiplier"] = rank_rep.stackelberg_multiplier
+            shards[sid].stackelberg = st_dict
             stackelberg_shard_weights[sid] = alloc.defense_coverage
 
     # Aggregated File-Level Risk Ranking (Concave Tail + Top-5 Noisy-OR)
@@ -1273,8 +1298,10 @@ def rank_and_enrich_nodes(
             "choke_points_count": len(forman_rep.choke_point_ids),
             "h1_call_cycles_count": len(unique_cycles),
             "nodes_in_h1_cycles": len(h1_cycles),
+            "sheaf_h1_obstruction": sheaf_h1_meta,
         },
         "tensor_cp_als": tensor_meta,
+        "joint_restriction_rank": restriction_rank_meta,
         "git_counterfactual_mining": git_feature_mining,
         "root_cause_clustering": cluster_meta,
         "vendored_duplicates_collapsed": vendored_dups_collapsed,
@@ -1283,6 +1310,7 @@ def rank_and_enrich_nodes(
             "caller_guard_propagation": caller_guard_meta,
             "infeasibility_disproofs": infeas_meta,
             "evidence_balance": evidence_meta,
+            "two_graph_energy_gap": two_graph_meta,
         },
         "fp_diagnosis": {k: v for k, v in fp_diagnosis.items() if k != "fp_cases"},
         "fp_diagnosis_full": fp_diagnosis,
@@ -1306,6 +1334,7 @@ def rank_and_enrich_nodes(
             "boundary_contracts": sorted(ir_ssa_res.get("boundary_contracts", []), key=lambda b: 0 if b.get("status") in {"violated", "active_sink_summary", "guarded_by_contract", "discharged_by_profile"} else 1)[:256],
             "external_eig_summaries": ir_ssa_res.get("external_eig_summaries", [])[:32],
             "auto_verified_summaries": ir_ssa_res.get("auto_verified_summaries", {}),
+            "comparator_kernel": ir_ssa_res.get("comparator_kernel", {}),
             "witness_chains": (ir_ssa_res.get("bundles") or [])[:max_chains if max_chains > 0 else 50],
         },
         "android_flows": {

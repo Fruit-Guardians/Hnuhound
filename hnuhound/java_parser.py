@@ -9,6 +9,7 @@ from typing import Any
 
 from .android_flows import is_empty_or_noop_java_method
 from .manifest_parser import ManifestComponent, ManifestInfo
+from .math_theory import is_xxe_dom_create_only
 from .models import SurfaceNode
 
 PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][\w.]*)(?:\s*;|[ \t]*(?://[^\r\n]*)?\r?$)", re.MULTILINE)
@@ -885,6 +886,8 @@ def parse_java_file(
                 if sig_name == "dynamic_ipc_receiver" and is_local_broadcast_only:
                     continue
                 if sig_name == "mutable_pending_intent" and "FLAG_IMMUTABLE" in match_body and "FLAG_MUTABLE" not in match_body:
+                    continue
+                if sig_name == "xxe_xml_parser" and is_xxe_dom_create_only(match_body):
                     continue
                 signals.append(sig_name)
                 base_score += weight

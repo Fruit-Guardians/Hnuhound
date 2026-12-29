@@ -825,6 +825,12 @@ def apply_cybernetic_control(
 def _suggest_probe_action(node: SurfaceNode) -> str:
     sigs = set(node.signals)
     ctx = node.context or {}
+    tge = ctx.get("two_graph_energy") or {}
+    if tge.get("is_conflict"):
+        if tge.get("conflict_type") == "global_tear_vs_local_calm":
+            return "verify_cross_boundary_contract_or_caller_guard"
+        if tge.get("conflict_type") == "local_spike_vs_global_calm":
+            return "audit_local_vs_sibling_guard_discrepancy"
     if sigs & {"sql_provider", "sql_query", "sql_nosql_query", "webview_config", "webview_js_bridge", "command_exec", "command_process"}:
         return "hook_args_measure_entropy_and_taint"
     if sigs & {"unbounded_loop_growth", "stream_archive_decode", "integer_arith_alloc"}:
@@ -859,6 +865,11 @@ def recommend_next_probes(
         # Bernoulli variance 4*P*(1-P) peaks at P=0.5 (maximum decision uncertainty)
         boundary_var = 4.0 * p * (1.0 - p)
         eig = sigma * (impact / 100.0) * (0.35 + 0.65 * boundary_var)
+        # Two-Graph Clipped-Score Energy Gap trigger: prioritize local-vs-global conflict nodes
+        tge = (n.context or {}).get("two_graph_energy") or {}
+        tge_gap = float(tge.get("energy_gap", 0.0))
+        if tge_gap > 0.0:
+            eig *= 1.0 + min(0.85, 1.6 * tge_gap)
         # Mild boost for nodes not yet observed dynamically
         if int(cyb.get("rounds_observed", 0)) == 0:
             eig *= 1.15
@@ -868,6 +879,7 @@ def recommend_next_probes(
     out: list[dict[str, Any]] = []
     for idx, (eig, n) in enumerate(scored[:max_probes], start=1):
         cyb = n.context.get("cybernetics") or {}
+        tge = (n.context or {}).get("two_graph_energy") or {}
         out.append(
             {
                 "probe_rank": idx,
@@ -879,6 +891,9 @@ def recommend_next_probes(
                 "score": n.priority_score,
                 "impact_score": n.impact_score,
                 "uncertainty_sigma": cyb.get("uncertainty_sigma", 1.5),
+                "two_graph_energy_gap": tge.get("energy_gap", 0.0),
+                "two_graph_conflict": bool(tge.get("is_conflict")),
+                "conflict_type": tge.get("conflict_type", "consistent"),
                 "k3_status": n.logic_verdict.get("status", "UNPROVEN"),
                 "signals": n.signals,
                 "recommended_probe": _suggest_probe_action(n),

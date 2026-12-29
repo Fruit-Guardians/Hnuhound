@@ -486,5 +486,69 @@ class TestV2140EigAutoVerificationClosedLoop(unittest.TestCase):
                         self.assertFalse(summary_no["theory"]["ir_ssa"]["stats"]["eig_second_pass_executed"])
 
 
+
+    def test_comparator_kernel_quarantines_untrusted_proposals_and_bad_witnesses(self) -> None:
+        """Comparator Kernel must reject malformed external summaries & unwitnessed/contradictory
+        findings while accepting grounded witnesses with provenance tracking."""
+        from hnuhound.ir_ssa.comparator_kernel import (
+            verify_external_summary_spec,
+            verify_solver_result,
+        )
+
+        # 1. External summary schema gate
+        ok_sink, _ = verify_external_summary_spec("SupportSQLiteDatabase.execSQL", {"role": "sink", "sink_kind": "sql_raw", "sink_arg": 0})
+        self.assertTrue(ok_sink)
+        bad_role, _ = verify_external_summary_spec("Evil.magic", {"role": "suppress_all"})
+        self.assertFalse(bad_role)
+        bad_sk, _ = verify_external_summary_spec("Evil.sink", {"role": "sink", "sink_kind": "made_up_sink", "sink_arg": 0})
+        self.assertFalse(bad_sk)
+        bad_arg, _ = verify_external_summary_spec("Evil.sink2", {"role": "sink", "sink_kind": "sql_raw", "sink_arg": -1})
+        self.assertFalse(bad_arg)
+        bad_san, _ = verify_external_summary_spec("Evil.clean", {"role": "sanitizer", "guards": [], "clear_chars": []})
+        self.assertFalse(bad_san)
+        bad_guard, _ = verify_external_summary_spec("Evil.check", {"role": "validator", "guards": ["wildcard_all"]})
+        self.assertFalse(bad_guard)
+
+        # 2. Solver result verification: valid witness accepted, empty/contradictory witnesses quarantined
+        valid_finding = {
+            "violation_kind": "ir_ssa_intra_taint_to_sink",
+            "sink_kind": "sql_raw",
+            "sink_signal": "sql_provider",
+            "entry_symbol": "DbHelper.run",
+            "sink_symbol": "DbHelper.run",
+            "entry_rel_path": "DbHelper.java",
+            "sink_rel_path": "DbHelper.java",
+            "entry_start_line": 10,
+            "entry_end_line": 25,
+            "sink_start_line": 10,
+            "sink_end_line": 25,
+            "sink_line": 18,
+            "hop_count": 1,
+            "guard_note": "external_sink_summary",
+            "witness_chain": [
+                {"symbol": "DbHelper.run", "role": "entry_source", "detail": "reads user input"},
+                {"symbol": "SupportSQLiteDatabase.execSQL", "role": "external_sink", "detail": "SupportSQLiteDatabase.execSQL"},
+            ],
+        }
+        empty_witness = dict(valid_finding, entry_symbol="Bad.empty", witness_chain=[])
+        contradictory = dict(valid_finding, entry_symbol="Bad.guarded", guard_note="guarded_by_contract")
+        bad_lines = dict(valid_finding, entry_symbol="Bad.lines", entry_start_line=30, entry_end_line=10)
+
+        raw_res = {
+            "auto_verified_summaries": {
+                "SupportSQLiteDatabase.execSQL": {"role": "sink", "sink_kind": "sql_raw", "sink_arg": 0},
+                "BadLib.hack": {"role": "suppress_all"},
+            },
+            "findings": [valid_finding, empty_witness, contradictory, bad_lines],
+        }
+        verified, audit = verify_solver_result(raw_res)
+        self.assertTrue(audit["enabled"])
+        self.assertEqual(audit["summaries_accepted"], 1)
+        self.assertEqual(audit["summaries_rejected"], 1)
+        self.assertEqual(audit["findings_accepted"], 1)
+        self.assertEqual(audit["findings_rejected"], 3)
+        self.assertEqual(len(verified["findings"]), 1)
+        self.assertEqual(verified["findings"][0]["comparator_provenance"], "auto_eig_round2")
+
 if __name__ == "__main__":
     unittest.main()

@@ -56,6 +56,22 @@
     - **10 万文件规模无截断 + OpenHarmony/Android CRTP IPC 继承解析**：单遍全仓索引高达 `100,000` 文件的类继承/接口实现图（自动解包 `IRemoteStub<T>` / `IRemoteProxy<T>` / `BnInterface<T>` / `BpInterface<T>` 与智能指针/泛型字段）及全仓方法签名表。
     - **类型感知调用图（含 ProGuard/R8 短混淆名 `a()`/`b()` 解析）**：调用图建边基于 AST 调用节点与接收者类型/继承树解析具体实现类（自动排除 `*Proxy` 并免疫注释/字符串中的伪调用），在接收者类型明确时可安全穿透 1~3 字符混淆方法名建边。
     - **4-hop 反向污点链 + 跨方法成员字段流 + 返回值辅助传播**：不仅穿透中间无风险胶水函数与结构体字段传递，还自动追踪**同对象成员字段跨生命周期中转**（如 `onCreate` 写 `this.mUrl` → `initWebView` 读 `mUrl` 进 `loadUrl`）与**返回值辅助函数污点传递**，并完整导出至 `chains.json` 的 `deep_context`（`cegar_taint_chains` & `field_taint_flow`）。
+14. **IR/SSA v3 跨过程污点求解、二轮 EIG 闭环与四项高阶结构数学机制（`hnuhound/ir_ssa/` + `geometry_tensor.py` + `disproof.py` + `cybernetics.py`，`v2.11.0`–`v2.15.0`）**：
+    - **IR/SSA v3 + IntentFlagFact 位域格 + 二轮 Shannon EIG 闭环**：支持闭包降级、高阶回调摘要、CHA/RTA 多态分派、Android Intent 组件锁定与 `PendingIntent`/`FLAG_GRANT_*` 位域掩码格，以及 5 类外部库摘要（`sink`/`sanitizer`/`validator`/`numeric_coercion`/`passthrough`）的自动推导与二轮闭环重求解（`--no-auto-eig` 可关）。
+    - **源-汇有效数值秩（Joint Restriction Rank）与 Stackelberg 联动**：在分片级源-汇依赖矩阵上用纯 Python 确定性 Jacobi Gram-SVD 计算谱熵有效秩 $r_{\text{eff}}(M^{(s)})$ 与主导源谱能量回传，以有界调制因子 $\alpha_{\text{rank}}(s) \in [0.70, 1.45]$ 压缩单源扇出冗余配额、向多独立源高秩攻击面倾斜防御预算。
+    - **近图 vs 远图双图截断能量差（Two-Graph Energy Gap）**：在截断对数几率场 $s_H(v) = \operatorname{clip}(\operatorname{logit} P(v), -H, H)$ 上以 $O(|V|+|E|)$ 精确比较同文件/同簇近图与跨过程调用/SSA 远图的 Dirichlet 能量及反事实偏移响应差 $g_{\text{2G}}(v)$，直接作为 `recommend_next_probes` 的 EIG 触发器。
+    - **极小可信核验内核（Trusted Comparator Kernel，`comparator_kernel.py`）**：将 Rust/Python 求解器输出与 Round-1 自动摘要提案严格视为不可信数据，通过封闭世界模式闸门与独立见证链核验，隔离非法/无见证/矛盾提案并标注 `comparator_provenance`（`deterministic_ssa` / `auto_eig_round2`）。
+    - **局部-全局契约障碍（离散层上同调 $H^1$ / $\Sha$ 思想）**：在 4 域（`auth`/`path`/`escape`/`bounds`）安全契约离散层上执行边界固定拉普拉斯松弛，捕捉调用方局部做了错域校验或跨分片边界缺失守卫的不可消除 $H^1$ 障碍并施加有界正向 LLR（$\le 0.32$）。
+
+## 真实 CVE 反事实命中与开源仓库实测（`v2.15.0`）
+
+| 开源仓库 / 真实漏洞 | `v2.15.0` 命中排名与状态 | 补丁后反事实验证 / 源码人工核验结论 |
+| :--- | :--- | :--- |
+| **Jadx ZipSlip**（修复前 vs `a74bb07d`） | **Top-1** `[VIOLATED]`（87.96 分，`JadxZipSecurity.isValidEntryName`） | 官方补丁后自动降出 Top-30（100% 反事实消退） |
+| **AWS DJL CVE-2025-0851**（修复前 vs `7415cc5f7`） | **Top-3** `ZipUtils.unzip`（92.07 分）& **Top-4** `TarUtils.untar`（91.79 分） | 官方补丁后两者均降出 Top-30；Round-2 发现通过 Comparator 核验 |
+| **NewPipe**（`5e7ad6ffd`） | **Top-1** `[VIOLATED]`（97.43 分，`StateSaver.tryToRestore`） | 源码核实：`ObjectInputStream.readObject()` 无白名单反序列化 `SavedState` 路径 |
+| **Amaze File Manager**（`7b2a38bf9`） | **Top-2** `DbViewerFragment.onCreateView` & **Top-5** `CompressedHelper.isEntryPathValid` | 源码核实：SQL `rawQuery` 直接拼接 `tableName`；ZipSlip 校验仅查前缀 `startsWith("../")` 可绕过 |
+| **Apktool**（`e5c88ece`） | **Top-1** `[VIOLATED]`（87.70 分，`FileDirectory.getFileOutputLocal`） | 全库唯一 `[VIOLATED]` 精准锁定路径穿越写文件面（已收紧纯 `newDocument()` DOM 构造误报，消除原 Top-2 `modNetworkSecurityConfig`） |
 
 ## 单文件、多文件与多源根模式
 

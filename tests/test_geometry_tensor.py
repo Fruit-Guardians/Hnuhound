@@ -12,10 +12,14 @@ from hnuhound.geometry_tensor import (
     build_call_chain_bundles,
     compute_cp_tensor_anomalies,
     compute_forman_ricci_curvature,
+    compute_matrix_effective_rank,
+    compute_sheaf_h1_obstructions,
+    compute_source_sink_restriction_ranks,
     cp_als_3d_decompose,
     find_h1_call_cycles,
     mine_repo_private_guards,
 )
+from hnuhound.math_theory import solve_stackelberg_allocation
 from hnuhound.models import SurfaceNode
 
 
@@ -141,6 +145,153 @@ class TestGeometryTensorAndIris(unittest.TestCase):
             chains = json.loads((out / "chains.json").read_text(encoding="utf-8"))
             self.assertGreaterEqual(len(chains), 1)
 
+
+    def test_matrix_effective_rank_rank1_vs_full_rank(self) -> None:
+        # Rank-1 outer product matrix: all rows proportional -> r_eff == 1.0
+        rank1 = [
+            [1.0, 2.0, 3.0, 4.0],
+            [2.0, 4.0, 6.0, 8.0],
+            [0.5, 1.0, 1.5, 2.0],
+        ]
+        r1, sig1, u1 = compute_matrix_effective_rank(rank1)
+        self.assertAlmostEqual(r1, 1.0, places=4)
+        self.assertEqual(len(sig1), 1)
+        self.assertEqual(len(u1), 1)
+
+        # Full-rank 4x4 diagonal matrix with equal singular values -> r_eff == 4.0
+        diag4 = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+        r4, sig4, u4 = compute_matrix_effective_rank(diag4)
+        self.assertAlmostEqual(r4, 4.0, places=4)
+        self.assertEqual(len(sig4), 4)
+        self.assertEqual(len(u4), 4)
+
+    def test_joint_restriction_rank_and_stackelberg_linkage(self) -> None:
+        # Shard A ("shared_root"): 4 risky sinks all driven by 1 single upstream caller -> Rank-1
+        # Shard B ("independent_surface"): 4 risky sinks driven by 4 disjoint callers -> Rank-4
+        nodes: list[SurfaceNode] = []
+        edges: list[tuple[str, str]] = []
+
+        # Single shared root caller for shard_a
+        nodes.append(
+            SurfaceNode(
+                node_id="a_root", language="java", file_path="a/Entry.java",
+                module_name="a", class_name="Entry", method_name="onIntent",
+                start_line=1, end_line=10, line_count=10,
+                signals=["intent_ipc"], has_guard_check=False, priority_score=50.0,
+                shard_id="shard_a", logic_verdict={"status": "SATISFIED"},
+            )
+        )
+        for k in range(4):
+            nid = f"a_sink_{k}"
+            nodes.append(
+                SurfaceNode(
+                    node_id=nid, language="java", file_path="a/Sinks.java",
+                    module_name="a", class_name="Sinks", method_name=f"exec{k}",
+                    start_line=20 + k * 10, end_line=28 + k * 10, line_count=9,
+                    signals=["command_process"], has_guard_check=False, priority_score=80.0,
+                    shard_id="shard_a", logic_verdict={"status": "VIOLATED"},
+                )
+            )
+            edges.append(("a_root", nid))
+
+        # 4 independent callers for shard_b (same risk mass & file count as shard_a)
+        for k in range(4):
+            cid = f"b_src_{k}"
+            sid = f"b_sink_{k}"
+            nodes.append(
+                SurfaceNode(
+                    node_id=cid, language="java", file_path="b/Entries.java",
+                    module_name="b", class_name="Entries", method_name=f"api{k}",
+                    start_line=1 + k * 5, end_line=4 + k * 5, line_count=4,
+                    signals=["intent_ipc"], has_guard_check=False, priority_score=50.0,
+                    shard_id="shard_b", logic_verdict={"status": "SATISFIED"},
+                )
+            )
+            nodes.append(
+                SurfaceNode(
+                    node_id=sid, language="java", file_path="b/Sinks.java",
+                    module_name="b", class_name="Sinks", method_name=f"exec{k}",
+                    start_line=30 + k * 10, end_line=38 + k * 10, line_count=9,
+                    signals=["command_process"], has_guard_check=False, priority_score=80.0,
+                    shard_id="shard_b", logic_verdict={"status": "VIOLATED"},
+                )
+            )
+            edges.append((cid, sid))
+
+        reports, meta = compute_source_sink_restriction_ranks(nodes, edges)
+        self.assertTrue(meta["enabled"])
+        rep_a = reports["shard_a"]
+        rep_b = reports["shard_b"]
+
+        # Shard A collapses to effective rank 1.0; Shard B has full effective rank 4.0
+        self.assertAlmostEqual(rep_a.effective_rank, 1.0, places=3)
+        self.assertAlmostEqual(rep_b.effective_rank, 4.0, places=3)
+        self.assertGreater(rep_b.stackelberg_multiplier, rep_a.stackelberg_multiplier)
+        # Back-transported dominant source in shard_a must identify Entry.onIntent with fanout 4
+        self.assertEqual(len(rep_a.dominant_sources), 1)
+        self.assertIn("onIntent", rep_a.dominant_sources[0]["source"])
+        self.assertEqual(rep_a.dominant_sources[0]["sink_fanout"], 4)
+
+        # Feed equal base payoff modulated by rank_multiplier into Stackelberg allocation
+        base_r = 100.0
+        payoffs = {
+            "shard_a": (base_r * rep_a.stackelberg_multiplier, 5.0),
+            "shard_b": (base_r * rep_b.stackelberg_multiplier, 5.0),
+        }
+        allocs = solve_stackelberg_allocation(payoffs, total_budget=0.9, total_slots=100)
+        self.assertGreater(allocs["shard_b"].defense_coverage, allocs["shard_a"].defense_coverage)
+        self.assertGreater(allocs["shard_b"].recommended_slots, allocs["shard_a"].recommended_slots)
+
+    def test_sheaf_h1_local_to_global_obstruction_vs_global_section(self) -> None:
+        # Path 1 (Consistent Global Section): caller supplies `path` guard -> callee requires `path` -> h1 == 0
+        c_good = SurfaceNode(
+            node_id="c_good", language="java", file_path="a/GoodCaller.java",
+            module_name="a", class_name="GoodCaller", method_name="handle",
+            start_line=1, end_line=15, line_count=15, signals=["path_file_zip"],
+            has_guard_check=True, priority_score=30.0, shard_id="sh_entry",
+            logic_verdict={"status": "SATISFIED"},
+            context={"ir_ssa_verified_guards": ["path"]},
+        )
+        s_good = SurfaceNode(
+            node_id="s_good", language="java", file_path="b/GoodSink.java",
+            module_name="b", class_name="GoodSink", method_name="extract",
+            start_line=1, end_line=15, line_count=15, signals=["path_file_zip"],
+            has_guard_check=False, priority_score=65.0, shard_id="sh_io",
+            logic_verdict={"status": "UNPROVEN"},
+        )
+
+        # Path 2 (Local-to-Global Obstruction / Domain Mismatch):
+        # Caller is locally guarded in `auth` (looks safe locally!), but calls cross-shard `path` sink
+        # without any `path` guard -> irreducible H^1 obstruction > 1.0 & positive bounded LLR boost!
+        c_mismatch = SurfaceNode(
+            node_id="c_mis", language="java", file_path="a/AuthCaller.java",
+            module_name="a", class_name="AuthCaller", method_name="onIpc",
+            start_line=1, end_line=15, line_count=15, signals=["ipc_deserialization"],
+            has_guard_check=True, priority_score=35.0, shard_id="sh_entry",
+            logic_verdict={"status": "SATISFIED"},
+            context={"ir_ssa_verified_guards": ["auth"], "exported": True},
+        )
+        s_mismatch = SurfaceNode(
+            node_id="s_mis", language="java", file_path="b/BadSink.java",
+            module_name="b", class_name="BadSink", method_name="writeZip",
+            start_line=20, end_line=35, line_count=16, signals=["path_file_zip"],
+            has_guard_check=False, priority_score=65.0, shard_id="sh_io",
+            logic_verdict={"status": "UNPROVEN"},
+        )
+
+        llrs, meta = compute_sheaf_h1_obstructions(
+            [c_good, s_good, c_mismatch, s_mismatch],
+            [("c_good", "s_good"), ("c_mis", "s_mis")],
+        )
+        self.assertTrue(meta["enabled"])
+        self.assertNotIn("s_good", llrs)
+        self.assertIn("s_mis", llrs)
+        self.assertGreater(llrs["s_mis"], 0.15)
+        self.assertLessEqual(llrs["s_mis"], 0.32)
+        obs_info = s_mismatch.context["sheaf_h1_obstruction"]
+        self.assertEqual(obs_info["mismatched_domains"], ["path"])
+        self.assertTrue(obs_info["cross_shard_mismatch"])
+        self.assertTrue(obs_info["caller_other_domain_guarded"])
 
 if __name__ == "__main__":
     unittest.main()

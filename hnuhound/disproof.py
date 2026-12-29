@@ -22,6 +22,7 @@ and systematic false-positive diagnosis, grounded in:
 from __future__ import annotations
 
 import re
+import math
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -545,12 +546,17 @@ def attach_evidence_balance(nodes: list[SurfaceNode]) -> dict[str, Any]:
             disproofs.append("stale_callee_risk_withdrawn")
 
         n.context["disproofs"] = disproofs
-        n.context["evidence_balance"] = {
+        tge = (n.context or {}).get("two_graph_energy") or {}
+        eb_obj: dict[str, Any] = {
             "positive_llr": pos_llr,
             "negative_llr": neg_llr,
             "net_llr": round(pos_llr + neg_llr, 3),
             "disproof_count": len(disproofs),
         }
+        if tge:
+            eb_obj["two_graph_energy_gap"] = tge.get("energy_gap", 0.0)
+            eb_obj["two_graph_conflict"] = bool(tge.get("is_conflict"))
+        n.context["evidence_balance"] = eb_obj
         if disproofs:
             nodes_with_disproofs += 1
             for tag in disproofs:
@@ -713,3 +719,204 @@ def diagnose_false_positives(
         "recommendations": recommendations,
         "fp_cases": per_fp_cases[:30],
     }
+
+
+# ===========================================================================
+# 5. TWO-GRAPH CLIPPED-SCORE ENERGY GAP CONFLICT DETECTOR
+#    (Near Graph: File/Cluster Siblings vs. Far Graph: Interprocedural Call/SSA)
+# ===========================================================================
+
+
+def _clipped_log_odds(priority_score: float, clip_height: float) -> float:
+    p = max(0.01, min(0.99, float(priority_score) / 100.0))
+    lo = math.log(p / (1.0 - p))
+    return max(-clip_height, min(clip_height, lo))
+
+
+def detect_two_graph_energy_conflicts(
+    nodes: list[SurfaceNode],
+    directed_edges: list[tuple[str, str]],
+    *,
+    clip_height: float = 3.0,
+    shift_delta: float = 1.0,
+    gap_threshold: float = 0.18,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Detect local-vs-global semantic conflicts via Two-Graph Clipped-Score Energy Gap.
+
+    For each node v with clipped risk log-odds s_H(v) = clip(logit(P(v)), -H, H):
+      - Near Graph G_local: same-file sibling methods (w=1.0) & same-cluster peers (w=1.2).
+      - Far Graph G_global: interprocedural call-graph edges (w=1.0) & IR/SSA links (w=1.25).
+
+    Computes exact O(|V| + |E|) local and global Dirichlet energies e_local(v), e_global(v)
+    and counterfactual perturbation responses Δe_local(v), Δe_global(v) under a clipped shift
+    s_H(v) -> clip(s_H(v) - δ, -H, H). A large normalized energy gap:
+
+        g_2G(v) = |e_local(v) - e_global(v)| / (4 H^2)
+                  + 0.5 * |Δe_local(v) - Δe_global(v)| / (4 H^2)
+
+    signals a cross-view tear (e.g., missing third-party contract or sibling guard anomaly)
+    and feeds directly into `cybernetics.recommend_next_probes` as an EIG trigger.
+    """
+    if len(nodes) < 2:
+        return {}, {
+            "enabled": False,
+            "reason": "insufficient_nodes",
+            "clip_height": clip_height,
+            "dual_view_nodes": 0,
+            "conflict_nodes": 0,
+            "max_energy_gap": 0.0,
+            "top_conflicts": [],
+        }
+
+    h = max(0.5, float(clip_height))
+    norm_denom = 4.0 * h * h
+    by_id = {n.node_id: n for n in nodes}
+    s_val: dict[str, float] = {n.node_id: _clipped_log_odds(n.priority_score, h) for n in nodes}
+
+    # Exact O(|V|) sufficient statistics for Near Graph (file groups + cluster groups)
+    file_stats: dict[str, list[float]] = {}
+    cluster_stats: dict[str, list[float]] = {}
+    for n in nodes:
+        sv = s_val[n.node_id]
+        fs = file_stats.setdefault(n.file_path, [0.0, 0.0, 0.0])  # [count, sum_s, sum_s2]
+        fs[0] += 1.0
+        fs[1] += sv
+        fs[2] += sv * sv
+
+        cid = str((n.context or {}).get("cluster_id") or "")
+        if cid:
+            cs = cluster_stats.setdefault(cid, [0.0, 0.0, 0.0])
+            cs[0] += 1.0
+            cs[1] += sv
+            cs[2] += sv * sv
+
+    # Far Graph adjacency: undirected call-graph edges + IR/SSA interprocedural links
+    far_adj: dict[str, dict[str, float]] = {}
+    for u, v in directed_edges:
+        if u == v or u not in by_id or v not in by_id:
+            continue
+        far_adj.setdefault(u, {})[v] = max(far_adj.get(u, {}).get(v, 0.0), 1.0)
+        far_adj.setdefault(v, {})[u] = max(far_adj.get(v, {}).get(u, 0.0), 1.0)
+
+    for n in nodes:
+        nid = n.node_id
+        for ch in (n.context or {}).get("ir_ssa_chains") or ():
+            if not isinstance(ch, dict):
+                continue
+            src_id = ch.get("source_node_id")
+            if src_id and src_id != nid and src_id in by_id:
+                far_adj.setdefault(nid, {})[src_id] = max(far_adj.get(nid, {}).get(src_id, 0.0), 1.25)
+                far_adj.setdefault(src_id, {})[nid] = max(far_adj.get(src_id, {}).get(nid, 0.0), 1.25)
+
+    def _energy_from_moments(sv: float, w_sum: float, s1: float, s2: float) -> float:
+        if w_sum <= 1e-9:
+            return 0.0
+        val = (w_sum * sv * sv - 2.0 * sv * s1 + s2) / w_sum
+        return max(0.0, val)
+
+    node_reports: dict[str, dict[str, Any]] = {}
+    conflicts: list[dict[str, Any]] = []
+    dual_view_count = 0
+    max_gap = 0.0
+
+    for n in nodes:
+        nid = n.node_id
+        sv = s_val[nid]
+        # Shift toward 0 (counterfactual neutral perturbation) clipped to [-H, H]
+        shift_dir = -shift_delta if sv >= 0.0 else shift_delta
+        sv_shift = max(-h, min(h, sv + shift_dir))
+
+        # Near Graph moments (excluding self)
+        w_loc = 0.0
+        s1_loc = 0.0
+        s2_loc = 0.0
+        fs = file_stats.get(n.file_path)
+        if fs and fs[0] > 1.0:
+            w_f = 1.0
+            w_loc += w_f * (fs[0] - 1.0)
+            s1_loc += w_f * (fs[1] - sv)
+            s2_loc += w_f * (fs[2] - sv * sv)
+        cid = str((n.context or {}).get("cluster_id") or "")
+        if cid:
+            cs = cluster_stats.get(cid)
+            if cs and cs[0] > 1.0:
+                w_c = 1.2
+                w_loc += w_c * (cs[0] - 1.0)
+                s1_loc += w_c * (cs[1] - sv)
+                s2_loc += w_c * (cs[2] - sv * sv)
+
+        # Far Graph moments
+        nbrs = far_adj.get(nid)
+        w_glob = 0.0
+        s1_glob = 0.0
+        s2_glob = 0.0
+        if nbrs:
+            for nb_id, w_e in nbrs.items():
+                sn = s_val[nb_id]
+                w_glob += w_e
+                s1_glob += w_e * sn
+                s2_glob += w_e * sn * sn
+
+        if w_loc <= 1e-9 or w_glob <= 1e-9:
+            continue
+
+        dual_view_count += 1
+        e_loc = _energy_from_moments(sv, w_loc, s1_loc, s2_loc)
+        e_glob = _energy_from_moments(sv, w_glob, s1_glob, s2_glob)
+        e_loc_s = _energy_from_moments(sv_shift, w_loc, s1_loc, s2_loc)
+        e_glob_s = _energy_from_moments(sv_shift, w_glob, s1_glob, s2_glob)
+
+        de_loc = abs(e_loc_s - e_loc)
+        de_glob = abs(e_glob_s - e_glob)
+
+        gap = abs(e_loc - e_glob) / norm_denom + 0.5 * abs(de_loc - de_glob) / norm_denom
+        gap = round(gap, 4)
+        if gap > max_gap:
+            max_gap = gap
+
+        is_conflict = gap >= gap_threshold
+        if e_glob > e_loc:
+            ctype = "global_tear_vs_local_calm"
+        elif e_loc > e_glob:
+            ctype = "local_spike_vs_global_calm"
+        else:
+            ctype = "consistent"
+
+        rep = {
+            "clipped_logit": round(sv, 4),
+            "local_energy": round(e_loc, 4),
+            "global_energy": round(e_glob, 4),
+            "delta_local_energy": round(de_loc, 4),
+            "delta_global_energy": round(de_glob, 4),
+            "energy_gap": gap,
+            "is_conflict": is_conflict,
+            "conflict_type": ctype if is_conflict else "consistent",
+        }
+        n.context["two_graph_energy"] = rep
+        node_reports[nid] = rep
+        if is_conflict:
+            conflicts.append(
+                {
+                    "node_id": nid,
+                    "symbol": n.symbol,
+                    "file_path": n.file_path,
+                    "score": n.priority_score,
+                    "k3_status": n.logic_verdict.get("status", "UNPROVEN"),
+                    "energy_gap": gap,
+                    "conflict_type": ctype,
+                    "local_energy": rep["local_energy"],
+                    "global_energy": rep["global_energy"],
+                }
+            )
+
+    conflicts.sort(key=lambda c: (-c["energy_gap"], -c["score"], c["node_id"]))
+    meta = {
+        "enabled": dual_view_count > 0,
+        "clip_height": h,
+        "gap_threshold": gap_threshold,
+        "dual_view_nodes": dual_view_count,
+        "conflict_nodes": len(conflicts),
+        "max_energy_gap": round(max_gap, 4),
+        "top_conflicts": conflicts[:15],
+    }
+    return node_reports, meta
