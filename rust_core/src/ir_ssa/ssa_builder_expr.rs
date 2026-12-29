@@ -391,10 +391,22 @@ impl<'a> SsaBuilder<'a> {
             let v = self.alloc_val(true);
             if let Some(slit) = extract_string_lit(expr) {
                 self.blocks[bb].insts.push(IrInst::ConstStr { dst: v, lit: slit });
+            } else if let Some(fbits) = parse_single_flag_atom(expr, false) {
+                self.blocks[bb].insts.push(IrInst::ConstFlag { dst: v, bits: fbits });
             } else {
                 self.blocks[bb].insts.push(IrInst::Const { dst: v });
             }
             return v;
+        }
+
+        if self.is_java {
+            if let Some(fbits) = parse_single_flag_atom(expr, false) {
+                if !env.contains_key(expr) {
+                    let v = self.alloc_val(true);
+                    self.blocks[bb].insts.push(IrInst::ConstFlag { dst: v, bits: fbits });
+                    return v;
+                }
+            }
         }
 
         // Direct variable lookup in current SSA environment
@@ -607,12 +619,20 @@ impl<'a> SsaBuilder<'a> {
                     fv = rv;
                 }
             }
+            let is_sdk_t = is_sdk_version_condition(c_part);
+            if is_sdk_t {
+                self.has_sdk_version_branch = true;
+            }
             let dst = self.alloc_val(self.is_const_val[tv] && self.is_const_val[fv]);
-            self.blocks[bb].insts.push(IrInst::Copy {
-                dst,
-                srcs: vec![tv, fv],
-                add_guard: GUARD_NONE,
-            });
+            if is_sdk_t {
+                self.blocks[bb].insts.push(IrInst::FlagSdkJoin { dst, tv, fv });
+            } else {
+                self.blocks[bb].insts.push(IrInst::Copy {
+                    dst,
+                    srcs: vec![tv, fv],
+                    add_guard: GUARD_NONE,
+                });
+            }
             return dst;
         }
 
@@ -799,6 +819,20 @@ impl<'a> SsaBuilder<'a> {
                     }
                 }
             }
+        }
+
+        // 3b. Top-level bitwise flag operations (`a | b`, Kotlin `a or b`, `a & ~b`, `a & b`)
+        if let Some((b_lhs, b_op, b_rhs)) = split_top_level_bitwise_op(expr) {
+            let lv = self.lower_expr_text(b_lhs, bb, env, line);
+            let rv = self.lower_expr_text(b_rhs, bb, env, line);
+            let dst = self.alloc_val(self.is_const_val[lv] && self.is_const_val[rv]);
+            self.blocks[bb].insts.push(IrInst::FlagBitOp {
+                dst,
+                lhs: lv,
+                rhs: rv,
+                op: b_op,
+            });
+            return dst;
         }
 
         // 4. Top-level string/arithmetic concatenation `a + b`
@@ -1167,23 +1201,123 @@ impl<'a> SsaBuilder<'a> {
                 return dst;
             }
 
+            // Kotlin constructor `Intent(...)` (without `new` keyword)
+            if self.is_java && recv_opt.is_none() && callee_name == "Intent" {
+                let target_cls = arg_strs
+                    .iter()
+                    .find_map(|a| extract_explicit_class_target(a))
+                    .unwrap_or_default();
+                let comp_locked = !target_cls.is_empty();
+                let data_uri_val = if !comp_locked && arg_vids.len() == 2 && !self.is_const_val[arg_vids[1]] {
+                    Some(arg_vids[1])
+                } else {
+                    None
+                };
+                let cp = self.alloc_val(!arg_vids.is_empty() && arg_vids.iter().all(|&v| self.is_const_val[v]));
+                self.blocks[bb].insts.push(IrInst::IntentInit {
+                    dst: cp,
+                    srcs: arg_vids,
+                    component_locked: comp_locked,
+                    target_cls,
+                    data_uri_val,
+                });
+                return cp;
+            }
+
+            // Incoming Activity `getIntent()` handle
+            if self.is_java && callee_name == "getIntent" && arg_vids.is_empty() {
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::IncomingIntent { dst });
+                return dst;
+            }
+
+            // `PendingIntent.getActivity/getBroadcast/getService/getForegroundService` & `PendingIntentCompat.*`
+            if self.is_java
+                && matches!(
+                    callee_name.as_str(),
+                    "getActivity" | "getActivities" | "getBroadcast" | "getService" | "getForegroundService"
+                )
+                && recv_opt
+                    .as_deref()
+                    .map(|r| {
+                        let rs = r.trim().rsplit('.').next().unwrap_or(r.trim());
+                        rs == "PendingIntent" || rs == "PendingIntentCompat"
+                    })
+                    .unwrap_or(false)
+                && arg_vids.len() >= 4
+            {
+                let is_compat = recv_opt
+                    .as_deref()
+                    .map(|r| r.trim().ends_with("PendingIntentCompat"))
+                    .unwrap_or(false);
+                let compat_mutable = if is_compat && arg_strs.len() >= 5 {
+                    let mut_arg = arg_strs.last().map(|s| s.trim()).unwrap_or("");
+                    if mut_arg == "false" {
+                        Some(false)
+                    } else if mut_arg == "true" {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let dst = self.alloc_val(false);
+                self.blocks[bb].insts.push(IrInst::PendingIntentCheck {
+                    dst,
+                    intent_val: arg_vids[2],
+                    flags_val: arg_vids[3],
+                    compat_mutable,
+                    api_name: format!(
+                        "{}.{}",
+                        recv_opt.as_deref().unwrap_or("PendingIntent").trim().rsplit('.').next().unwrap_or("PendingIntent"),
+                        callee_name
+                    ),
+                    line,
+                });
+                return dst;
+            }
+
             if self.is_java
                 && recv_vid.is_some()
                 && matches!(
                     callee_name.as_str(),
-                    "setClass" | "setClassName" | "setComponent" | "setPackage" | "addFlags" | "setFlags" | "setType"
+                    "setClass" | "setClassName" | "setComponent" | "setPackage" | "addFlags" | "setFlags" | "removeFlags" | "setType" | "setClipData"
                 )
             {
                 let r_v = recv_vid.unwrap();
                 let set_locked = match callee_name.as_str() {
                     "setClass" => Some(arg_strs.get(1).map(|s| s.trim().ends_with(".class") || s.trim().ends_with("::class.java")).unwrap_or(false)),
                     "setClassName" => Some(arg_vids.iter().all(|&v| self.is_const_val[v])),
-                    "setComponent" | "setPackage" => Some(arg_vids.iter().all(|&v| self.is_const_val[v])),
+                    "setComponent" => Some(arg_vids.iter().all(|&v| self.is_const_val[v])),
+                    "setPackage" => Some(
+                        arg_vids.iter().all(|&v| self.is_const_val[v])
+                            || arg_strs.first().map(|s| s.contains("getPackageName") || s.trim() == "packageName").unwrap_or(false),
+                    ),
                     _ => None,
                 };
+                let flag_mut = if matches!(callee_name.as_str(), "addFlags" | "setFlags" | "removeFlags") && !arg_vids.is_empty() {
+                    let mut f_vid = arg_vids[0];
+                    if let Some(raw_f_str) = arg_strs.first() {
+                        if let Some(ctx_bits) = parse_single_flag_atom(raw_f_str, true) {
+                            if ctx_bits != IFLAG_NONE {
+                                let cv = self.alloc_val(true);
+                                self.blocks[bb].insts.push(IrInst::ConstFlag { dst: cv, bits: ctx_bits });
+                                f_vid = cv;
+                            }
+                        }
+                    }
+                    let mop = match callee_name.as_str() {
+                        "setFlags" => IntentFlagMutOp::SetFlags,
+                        "addFlags" => IntentFlagMutOp::AddFlags,
+                        _ => IntentFlagMutOp::RemoveFlags,
+                    };
+                    Some((mop, f_vid))
+                } else {
+                    None
+                };
                 let add_uri_grant = matches!(callee_name.as_str(), "addFlags" | "setFlags")
-                    && (arg_strs.iter().any(|s| s.contains("FLAG_GRANT_"))
-                        || arg_vids.iter().any(|&v| !self.is_const_val[v]));
+                    && arg_strs.iter().any(|s| s.contains("FLAG_GRANT_"));
                 let set_target_cls = match callee_name.as_str() {
                     "setClass" => arg_strs.get(1).and_then(|s| extract_explicit_class_target(s)),
                     "setClassName" if arg_vids.iter().all(|&v| self.is_const_val[v]) => arg_strs
@@ -1194,8 +1328,15 @@ impl<'a> SsaBuilder<'a> {
                     _ => None,
                 };
                 let all_args_const = arg_vids.iter().all(|&v| self.is_const_val[v]);
-                let comp_taint_v = if set_locked == Some(false) {
+                let comp_taint_v = if callee_name == "setClipData" {
+                    arg_vids.first().copied()
+                } else if set_locked == Some(false) {
                     arg_vids.iter().copied().find(|&v| !self.is_const_val[v])
+                } else {
+                    None
+                };
+                let extra_key_opt = if callee_name == "setClipData" {
+                    Some("__DATA_URI__".to_string())
                 } else {
                     None
                 };
@@ -1203,11 +1344,12 @@ impl<'a> SsaBuilder<'a> {
                 self.blocks[bb].insts.push(IrInst::IntentMutate {
                     dst,
                     base: r_v,
-                    extra_key: None,
+                    extra_key: extra_key_opt,
                     extra_val: comp_taint_v,
                     set_locked,
                     set_target_cls,
                     add_uri_grant,
+                    flag_mut,
                 });
                 if let Some(r_str) = recv_opt.as_deref() {
                     let rt = r_str.trim();
@@ -1243,6 +1385,7 @@ impl<'a> SsaBuilder<'a> {
                             set_locked: None,
                             set_target_cls: None,
                             add_uri_grant: false,
+                            flag_mut: None,
                         });
                         if env.contains_key(r_str.trim()) {
                             self.bind_var(env, r_str.trim(), dst);
@@ -1264,6 +1407,7 @@ impl<'a> SsaBuilder<'a> {
                     set_locked: None,
                     set_target_cls: None,
                     add_uri_grant: false,
+                    flag_mut: None,
                 });
                 if let Some(rname) = recv_opt.as_deref() {
                     let rt = rname.trim();
@@ -1736,6 +1880,17 @@ impl<'a> SsaBuilder<'a> {
                         dst_buf: None,
                         line,
                         sink_api: callee.to_string(),
+                    });
+                }
+            }
+            "setResult" => {
+                if args.len() >= 2 {
+                    self.blocks[bb].insts.push(IrInst::DirectSink {
+                        kind: SinkKind::IntentRedirect,
+                        tainted_val: args[1],
+                        dst_buf: None,
+                        line,
+                        sink_api: "setResult".to_string(),
                     });
                 }
             }

@@ -548,7 +548,7 @@ public class FallbackProxyActivity extends Activity {
 
             info = get_rust_backend_info()
             if info and info.get("available"):
-                self.assertIn(info.get("version"), ("2.6.0", "2.8.0", "2.9.0", "2.10.0", "2.12.0"))
+                self.assertIn(info.get("version"), ("2.6.0", "2.8.0", "2.9.0", "2.10.0", "2.12.0", "2.13.0"))
                 rels = [
                     "smali/com/acme/smaliapp/SmaliProxyActivity.smali",
                     "smali/com/acme/smaliapp/SmaliDataProvider.smali",

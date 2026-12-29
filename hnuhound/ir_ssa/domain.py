@@ -503,3 +503,128 @@ def _py_extract_closures_from_java_body(
     f_dict["body"] = body
     return spawned
 
+
+
+# Android Intent & PendingIntent Bitfield Lattice (`_PY_IFLAG_*`)
+_PY_IFLAG_NONE = 0
+_PY_IFLAG_GRANT_READ_URI = 1 << 0
+_PY_IFLAG_GRANT_WRITE_URI = 1 << 1
+_PY_IFLAG_GRANT_PERSISTABLE_URI = 1 << 2
+_PY_IFLAG_GRANT_PREFIX_URI = 1 << 3
+_PY_IFLAG_PI_IMMUTABLE = 1 << 4
+_PY_IFLAG_PI_MUTABLE = 1 << 5
+_PY_IFLAG_PI_UPDATE_CURRENT = 1 << 6
+_PY_IFLAG_PI_ONE_SHOT = 1 << 7
+_PY_IFLAG_GRANT_ANY_URI = (
+    _PY_IFLAG_GRANT_READ_URI
+    | _PY_IFLAG_GRANT_WRITE_URI
+    | _PY_IFLAG_GRANT_PERSISTABLE_URI
+    | _PY_IFLAG_GRANT_PREFIX_URI
+)
+
+
+def _py_is_sdk_cond(cond: str) -> bool:
+    return any(k in cond for k in ("SDK_INT", "Build.VERSION", "VERSION_CODES", "BuildCompat.isAtLeast"))
+
+
+def _py_parse_flag_atom(raw: str, in_intent_ctx: bool = False) -> int | None:
+    t = raw.strip()
+    if not t:
+        return None
+    tail = t.rsplit(".", 1)[-1].strip()
+    table = {
+        "FLAG_IMMUTABLE": _PY_IFLAG_PI_IMMUTABLE,
+        "FLAG_MUTABLE": _PY_IFLAG_PI_MUTABLE,
+        "FLAG_UPDATE_CURRENT": _PY_IFLAG_PI_UPDATE_CURRENT,
+        "FLAG_ONE_SHOT": _PY_IFLAG_PI_ONE_SHOT,
+        "FLAG_GRANT_READ_URI_PERMISSION": _PY_IFLAG_GRANT_READ_URI,
+        "FLAG_GRANT_WRITE_URI_PERMISSION": _PY_IFLAG_GRANT_WRITE_URI,
+        "FLAG_GRANT_PERSISTABLE_URI_PERMISSION": _PY_IFLAG_GRANT_PERSISTABLE_URI,
+        "FLAG_GRANT_PREFIX_URI_PERMISSION": _PY_IFLAG_GRANT_PREFIX_URI,
+    }
+    if tail in table:
+        return table[tail]
+    if tail.startswith("FLAG_") and re.match(r"^[A-Z0-9_]+$", tail):
+        return 0
+    ts = re.sub(r"[uUlL]+$", "", t)
+    try:
+        n = int(ts, 0)
+    except ValueError:
+        return None
+    if n < 0:
+        return None
+    if n == 0:
+        return 0
+    m = 0
+    if n & 0x04000000:
+        m |= _PY_IFLAG_PI_IMMUTABLE
+    if n & 0x02000000:
+        m |= _PY_IFLAG_PI_MUTABLE
+    if n & 0x08000000:
+        m |= _PY_IFLAG_PI_UPDATE_CURRENT
+    if n & 0x40000000:
+        m |= _PY_IFLAG_PI_ONE_SHOT
+    if in_intent_ctx:
+        if n & 0x01:
+            m |= _PY_IFLAG_GRANT_READ_URI
+        if n & 0x02:
+            m |= _PY_IFLAG_GRANT_WRITE_URI
+        if n & 0x40:
+            m |= _PY_IFLAG_GRANT_PERSISTABLE_URI
+        if n & 0x80:
+            m |= _PY_IFLAG_GRANT_PREFIX_URI
+    return m if (m != 0 or in_intent_ctx) else None
+
+
+def _py_flag_exact(bits: int) -> dict[str, Any]:
+    return {"must": bits, "may": bits, "sdk_imm": False, "cleared": 0}
+
+
+def _py_flag_or(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    may = a["may"] | b["may"]
+    return {
+        "must": a["must"] | b["must"],
+        "may": may,
+        "sdk_imm": (a["sdk_imm"] or b["sdk_imm"]) and ((may & _PY_IFLAG_PI_MUTABLE) == 0),
+        "cleared": (a["cleared"] & ~b["may"]) | (b["cleared"] & ~a["may"]),
+    }
+
+
+def _py_flag_clear(a: dict[str, Any], rem: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "must": a["must"] & ~rem["may"],
+        "may": a["may"] & ~rem["must"],
+        "sdk_imm": a["sdk_imm"] and ((rem["may"] & _PY_IFLAG_PI_IMMUTABLE) == 0),
+        "cleared": a["cleared"] | rem["must"],
+    }
+
+
+def _py_flag_set_overwrite(nf: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "must": nf["must"],
+        "may": nf["may"],
+        "sdk_imm": nf["sdk_imm"],
+        "cleared": _PY_IFLAG_GRANT_ANY_URI & ~nf["may"],
+    }
+
+
+def _py_flag_join(items: list[dict[str, Any]], is_sdk_branch: bool) -> dict[str, Any]:
+    if not items:
+        return _py_flag_exact(0)
+    must = items[0]["must"]
+    may = 0
+    cleared = items[0]["cleared"]
+    any_sdk = False
+    for it in items:
+        must &= it["must"]
+        may |= it["may"]
+        cleared &= it["cleared"]
+        any_sdk = any_sdk or bool(it["sdk_imm"])
+    sdk_imm = ((may & _PY_IFLAG_PI_MUTABLE) == 0) and ((may & _PY_IFLAG_PI_IMMUTABLE) != 0) and (is_sdk_branch or any_sdk)
+    return {"must": must, "may": may, "sdk_imm": sdk_imm, "cleared": cleared}
+
+
+def _py_flag_is_immutable(ff: dict[str, Any]) -> bool:
+    return ((ff["may"] & _PY_IFLAG_PI_MUTABLE) == 0) and (
+        bool(ff["must"] & _PY_IFLAG_PI_IMMUTABLE) or bool(ff["sdk_imm"])
+    )

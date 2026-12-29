@@ -25,6 +25,9 @@ pub(super) const GUARD_SHELL_SQL_ESCAPE: GuardMask = 1 << 2;
 pub(super) const GUARD_LOWER_BOUND: GuardMask = 1 << 3;
 pub(super) const GUARD_UPPER_BOUND: GuardMask = 1 << 4;
 pub(super) const GUARD_CALLER_AUTH: GuardMask = 1 << 5;
+pub(super) const GUARD_PI_IMMUTABLE: GuardMask = 1 << 6;
+pub(super) const GUARD_URI_GRANT_CLEARED: GuardMask = 1 << 7;
+pub(super) const GUARD_URI_GRANT_BENIGN_PICKER: GuardMask = 1 << 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +110,134 @@ pub(super) const CHAR_DANGER_URL_SCHEME_HOST: CharDangerMask = 1 << 3;
 pub(super) const CHAR_DANGER_HTML_JS: CharDangerMask = 1 << 4;
 pub(super) const CHAR_DANGER_ALL: CharDangerMask = 0x1F;
 
+// Android `Intent` & `PendingIntent` Semantic Bitfield Lattice (`IntentFlagMask`)
+pub(super) type IntentFlagMask = u32;
+pub(super) const IFLAG_NONE: IntentFlagMask = 0;
+pub(super) const IFLAG_GRANT_READ_URI: IntentFlagMask = 1 << 0;
+pub(super) const IFLAG_GRANT_WRITE_URI: IntentFlagMask = 1 << 1;
+pub(super) const IFLAG_GRANT_PERSISTABLE_URI: IntentFlagMask = 1 << 2;
+pub(super) const IFLAG_GRANT_PREFIX_URI: IntentFlagMask = 1 << 3;
+pub(super) const IFLAG_PI_IMMUTABLE: IntentFlagMask = 1 << 4;
+pub(super) const IFLAG_PI_MUTABLE: IntentFlagMask = 1 << 5;
+pub(super) const IFLAG_PI_UPDATE_CURRENT: IntentFlagMask = 1 << 6;
+pub(super) const IFLAG_PI_ONE_SHOT: IntentFlagMask = 1 << 7;
+pub(super) const IFLAG_GRANT_ANY_URI: IntentFlagMask =
+    IFLAG_GRANT_READ_URI | IFLAG_GRANT_WRITE_URI | IFLAG_GRANT_PERSISTABLE_URI | IFLAG_GRANT_PREFIX_URI;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlagBitOp {
+    Or,
+    And,
+    AndNot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IntentFlagMutOp {
+    SetFlags,
+    AddFlags,
+    RemoveFlags,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct IntentFlagFact {
+    pub(super) must_bits: IntentFlagMask,
+    pub(super) may_bits: IntentFlagMask,
+    pub(super) sdk_gated_immutable: bool,
+    pub(super) cleared_bits: IntentFlagMask,
+}
+
+impl IntentFlagFact {
+    pub(super) fn exact(bits: IntentFlagMask) -> Self {
+        Self {
+            must_bits: bits,
+            may_bits: bits,
+            sdk_gated_immutable: false,
+            cleared_bits: 0,
+        }
+    }
+
+    pub(super) fn bit_or(self, other: Self) -> Self {
+        let must = self.must_bits | other.must_bits;
+        let may = self.may_bits | other.may_bits;
+        Self {
+            must_bits: must,
+            may_bits: may,
+            sdk_gated_immutable: (self.sdk_gated_immutable || other.sdk_gated_immutable)
+                && (may & IFLAG_PI_MUTABLE) == 0,
+            cleared_bits: (self.cleared_bits & !other.may_bits) | (other.cleared_bits & !self.may_bits),
+        }
+    }
+
+    pub(super) fn bit_and(self, other: Self) -> Self {
+        let must = self.must_bits & other.must_bits;
+        let may = self.may_bits & other.may_bits;
+        Self {
+            must_bits: must,
+            may_bits: may,
+            sdk_gated_immutable: false,
+            cleared_bits: self.cleared_bits | (IFLAG_GRANT_ANY_URI & !other.may_bits),
+        }
+    }
+
+    pub(super) fn bit_clear(self, rem: Self) -> Self {
+        let must = self.must_bits & !rem.may_bits;
+        let may = self.may_bits & !rem.must_bits;
+        Self {
+            must_bits: must,
+            may_bits: may,
+            sdk_gated_immutable: self.sdk_gated_immutable && (rem.may_bits & IFLAG_PI_IMMUTABLE) == 0,
+            cleared_bits: self.cleared_bits | rem.must_bits,
+        }
+    }
+
+    pub(super) fn set_overwrite(new_f: Self) -> Self {
+        Self {
+            must_bits: new_f.must_bits,
+            may_bits: new_f.may_bits,
+            sdk_gated_immutable: new_f.sdk_gated_immutable,
+            cleared_bits: IFLAG_GRANT_ANY_URI & !new_f.may_bits,
+        }
+    }
+
+    pub(super) fn phi_join(items: &[Self], is_sdk_branch: bool) -> Self {
+        if items.is_empty() {
+            return Self::default();
+        }
+        let mut must = items[0].must_bits;
+        let mut may = 0u32;
+        let mut cleared = items[0].cleared_bits;
+        let mut any_sdk_imm = false;
+        for it in items {
+            must &= it.must_bits;
+            may |= it.may_bits;
+            cleared &= it.cleared_bits;
+            any_sdk_imm |= it.sdk_gated_immutable;
+        }
+        let sdk_imm = (may & IFLAG_PI_MUTABLE) == 0
+            && (may & IFLAG_PI_IMMUTABLE) != 0
+            && (is_sdk_branch || any_sdk_imm);
+        Self {
+            must_bits: must,
+            may_bits: may,
+            sdk_gated_immutable: sdk_imm,
+            cleared_bits: cleared,
+        }
+    }
+
+    pub(super) fn is_effectively_immutable(self) -> bool {
+        (self.may_bits & IFLAG_PI_MUTABLE) == 0
+            && ((self.must_bits & IFLAG_PI_IMMUTABLE) != 0 || self.sdk_gated_immutable)
+    }
+
+    pub(super) fn has_any_uri_grant(self) -> bool {
+        (self.may_bits & IFLAG_GRANT_ANY_URI) != 0
+    }
+
+    pub(super) fn cleared_read_uri_grant(self) -> bool {
+        (self.cleared_bits & IFLAG_GRANT_READ_URI) != 0 && (self.may_bits & IFLAG_GRANT_READ_URI) == 0
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct IntentExtraSlotFact {
     pub(super) origins: BTreeSet<Origin>,
@@ -121,6 +252,8 @@ pub(super) struct StrAbstractVal {
     pub(super) prefix: String,
     pub(super) url_host_locked: bool,
     pub(super) intent_component_locked: bool,
+    pub(super) intent_is_implicit: bool,
+    pub(super) is_incoming_intent: bool,
     pub(super) intent_has_uri_grant: bool,
     pub(super) intent_target_cls: String,
     pub(super) intent_extra_slots: BTreeMap<String, IntentExtraSlotFact>,
@@ -352,6 +485,15 @@ pub(super) fn guard_mask_to_names(m: GuardMask) -> Vec<String> {
     if (m & GUARD_CALLER_AUTH) != 0 {
         out.push("auth".to_string());
     }
+    if (m & GUARD_PI_IMMUTABLE) != 0 {
+        out.push("pending_intent_immutable".to_string());
+    }
+    if (m & GUARD_URI_GRANT_CLEARED) != 0 {
+        out.push("uri_grant_cleared".to_string());
+    }
+    if (m & GUARD_URI_GRANT_BENIGN_PICKER) != 0 {
+        out.push("intent_grant_benign_picker".to_string());
+    }
     out
 }
 
@@ -365,6 +507,9 @@ pub(super) fn guard_names_to_mask(names: &[String]) -> GuardMask {
             "lower" => m |= GUARD_LOWER_BOUND,
             "upper" => m |= GUARD_UPPER_BOUND,
             "auth" => m |= GUARD_CALLER_AUTH,
+            "pending_intent_immutable" => m |= GUARD_PI_IMMUTABLE,
+            "uri_grant_cleared" => m |= GUARD_URI_GRANT_CLEARED,
+            "intent_grant_benign_picker" => m |= GUARD_URI_GRANT_BENIGN_PICKER,
             _ => {}
         }
     }
@@ -512,12 +657,39 @@ pub(super) struct PhiNode {
     pub(super) dst: ValueId,
     pub(super) _var_name: String,
     pub(super) incoming: Vec<(BlockId, ValueId)>,
+    pub(super) is_sdk_branch: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum IrInst {
     Const {
         dst: ValueId,
+    },
+    ConstFlag {
+        dst: ValueId,
+        bits: IntentFlagMask,
+    },
+    FlagBitOp {
+        dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        op: FlagBitOp,
+    },
+    FlagSdkJoin {
+        dst: ValueId,
+        tv: ValueId,
+        fv: ValueId,
+    },
+    IncomingIntent {
+        dst: ValueId,
+    },
+    PendingIntentCheck {
+        dst: ValueId,
+        intent_val: ValueId,
+        flags_val: ValueId,
+        compat_mutable: Option<bool>,
+        api_name: String,
+        line: usize,
     },
     ConstStr {
         dst: ValueId,
@@ -554,6 +726,7 @@ pub(super) enum IrInst {
         set_locked: Option<bool>,
         set_target_cls: Option<String>,
         add_uri_grant: bool,
+        flag_mut: Option<(IntentFlagMutOp, ValueId)>,
     },
     IntentExtraSource {
         dst: ValueId,
@@ -691,6 +864,7 @@ pub(super) struct LoweredFunction {
     pub(super) normal_exit_param_vids: Vec<(Option<bool>, Vec<(usize, ValueId)>)>,
     pub(super) positive_return_vals: Vec<ValueId>,
     pub(super) has_throw_exit: bool,
+    pub(super) has_sdk_version_branch: bool,
     pub(super) declared_return_type: String,
     pub(super) is_disabled_noop_stub: bool,
     pub(super) enclosing_parent: Option<(String, String, usize, usize)>,
@@ -822,6 +996,11 @@ pub(super) struct FuncSummary {
     pub(super) field_to_sinks: Vec<FieldSinkPath>,
     pub(super) intent_key_to_sinks: Vec<IntentKeySinkPath>,
     pub(super) param_to_ipc_dispatches: Vec<ParamIpcDispatch>,
+    pub(super) has_ret_flag_summary: bool,
+    pub(super) ret_flag_fact: IntentFlagFact,
+    pub(super) ret_flag_or_params: Vec<usize>,
+    pub(super) ret_intent_is_implicit: bool,
+    pub(super) normal_exit_param_flag_facts: Vec<(usize, IntentFlagFact)>,
 }
 
 #[derive(Clone, Debug)]
@@ -848,6 +1027,7 @@ pub(super) struct SsaValFact {
     pub(super) bool_guard_on_origins: Vec<(BTreeSet<Origin>, GuardMask)>,
     pub(super) shadow_ext_calls: BTreeSet<(String, String, String, usize)>, // (ext_sym, owner, method, arity)
     pub(super) has_partial_phi_guard: bool,
+    pub(super) flag_fact: IntentFlagFact,
 }
 
 impl Default for SsaValFact {
@@ -875,6 +1055,7 @@ impl Default for SsaValFact {
             bool_guard_on_origins: Vec::new(),
             shadow_ext_calls: BTreeSet::new(),
             has_partial_phi_guard: false,
+            flag_fact: IntentFlagFact::default(),
         }
     }
 }

@@ -335,7 +335,7 @@ def _find_brace_py(text: str, ob: int) -> int:
     return -1
 
 
-_PY_IMPORT_RE = re.compile(r"(?m)^\s*import\s+([A-Za-z_][\w.]*\.[A-Za-z_$][\w$]*)\s*;?")
+_PY_IMPORT_RE = re.compile(r"(?m)^\s*import\s+(?:static\s+)?([A-Za-z_][\w.]*\.[A-Za-z_$][\w$]*)\s*;?")
 _PY_JDK_NOISE_TYPES = {
     "Object", "Runnable", "Callable", "Comparator", "Comparable", "Iterable", "Iterator",
     "Collection", "List", "Set", "Map", "Entry", "Stream", "Consumer", "BiConsumer",

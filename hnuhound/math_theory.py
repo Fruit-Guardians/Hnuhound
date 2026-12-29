@@ -865,7 +865,7 @@ _ZIP_SLIP_GUARD_RE = re.compile(
     re.DOTALL,
 )
 _GRANT_URI_FLAG_RE = re.compile(r"\bFLAG_GRANT_(?:READ|WRITE)_URI_PERMISSION\b")
-_INTENT_REDIRECT_SRC_RE = re.compile(r"\b(?:getIntent|getParcelableExtra|Intent\.parseUri|setResult)\s*\(")
+_INTENT_REDIRECT_SRC_RE = re.compile(r"\b(?:getIntent|getParcelableExtra|Intent\.parseUri)\s*\(")
 _CALLER_VERIFY_RE = re.compile(r"\b(?:getCallingPackage|checkCallingPermission|enforceCallingPermission|verifySignature|checkSignature)\b")
 _XXE_FACTORY_RE = re.compile(r"\b(?:DocumentBuilderFactory|SAXParserFactory|XMLInputFactory)\s*\.\s*newInstance\s*\(")
 _XXE_GUARD_RE = re.compile(r"(?:disallow-doctype-decl|ACCESS_EXTERNAL_DTD|FEATURE_SECURE_PROCESSING|SUPPORT_DTD)")
@@ -1253,7 +1253,7 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append("unvalidated_file_scheme_uri_upload")
 
     # Android CWE-927 Implicit + Mutable PendingIntent Hijacking (empty/action-only Intent + missing FLAG_IMMUTABLE)
-    if "mutable_pending_intent" in signals and "FLAG_IMMUTABLE" not in code:
+    if "mutable_pending_intent" in signals and "pending_intent_immutable" not in ssa_verified_guards and "FLAG_IMMUTABLE" not in code:
         for im in re.finditer(r'\b(?:Intent\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+)?Intent\s*\(\s*(?:"[^"]*"|[A-Z][A-Z0-9_.]*)?\s*\)', code):
             ivar = im.group(1)
             if re.search(rf"\bPendingIntent\.get(?:Activity|Broadcast|Service|ForegroundService)\s*\([^;]*\b{re.escape(ivar)}\b", code):
@@ -1290,9 +1290,13 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append("android_intent_redirection")
 
     # v2.6.0 (3) Android `setResult(..., getIntent()/data)` Grant-URI-Permission ContentProvider Leak
-    if ctx.get("manifest_has_grant_uri_provider") and (is_exposed_entry or ctx.get("component_class_exported") or ctx.get("exported")):
+    if (
+        ctx.get("manifest_has_grant_uri_provider")
+        and (is_exposed_entry or ctx.get("component_class_exported") or ctx.get("exported"))
+        and "uri_grant_cleared" not in ssa_verified_guards
+    ):
         if re.search(r"\bsetResult\s*\([^;\n]{0,60},\s*(?:getIntent\s*\(\s*\)|data\b)\s*\)", code):
-            if not re.search(r"\b(?:removeFlags|Intent\.FLAG_GRANT_READ_URI_PERMISSION)\b", code):
+            if not re.search(r"\bremoveFlags\s*\([^)]*FLAG_GRANT_READ_URI_PERMISSION|\bsetFlags\s*\(\s*0\s*\)", code):
                 explicit_violations.append("android_set_result_uri_grant_leak")
 
     # v2.6.0 (4) DeepLink / CookieJar Weak Host Suffix (`endsWith(BASE_DOMAIN)` without `.` boundary) or `.contains("domain")` Bypass
@@ -1432,7 +1436,13 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("java_arbitrary_file_write")
 
     # Android Intent Redirection + FLAG_GRANT_READ/WRITE_URI_PERMISSION without caller verification
-    if _GRANT_URI_FLAG_RE.search(code) and _INTENT_REDIRECT_SRC_RE.search(code) and not _CALLER_VERIFY_RE.search(code):
+    if (
+        "uri_grant_cleared" not in ssa_verified_guards
+        and "intent_grant_benign_picker" not in ssa_verified_guards
+        and _GRANT_URI_FLAG_RE.search(code)
+        and _INTENT_REDIRECT_SRC_RE.search(code)
+        and not _CALLER_VERIFY_RE.search(code)
+    ):
         explicit_violations.append("android_intent_grant_uri_redirect")
 
     # Java XXE: XML parser factory without disallow-doctype-decl / FEATURE_SECURE_PROCESSING
@@ -1478,6 +1488,10 @@ def evaluate_hoare_k3_logic(
         ob_name, pred_re = spec
         if explicit_violations:
             val = "VIOLATED"
+        elif sig == "mutable_pending_intent" and "pending_intent_immutable" in ssa_verified_guards:
+            val = "SATISFIED"
+        elif sig == "intent_redirection" and ("uri_grant_cleared" in ssa_verified_guards or "intent_grant_benign_picker" in ssa_verified_guards):
+            val = "SATISFIED"
         else:
             m_pred = pred_re.search(code)
             if m_pred is not None:

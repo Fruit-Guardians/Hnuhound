@@ -4,6 +4,7 @@ use regex::Regex;
 use std::sync::OnceLock;
 use tree_sitter::Node;
 
+use super::domain::*;
 use super::file_lowering::{clean_java_type_ref, parse_params_with_types};
 
 // ============================================================================
@@ -143,7 +144,7 @@ pub(super) fn ir_patterns() -> &'static IrPatterns {
     static P: OnceLock<IrPatterns> = OnceLock::new();
     P.get_or_init(|| IrPatterns {
         pkg_decl: Regex::new(r"(?m)^\s*package\s+([A-Za-z_][\w.]*)(?:\s*;|\s*$)").unwrap(),
-        import_decl: Regex::new(r"(?m)^\s*import\s+([A-Za-z_][\w.]*\.[A-Za-z_$][\w$]*)\s*;?").unwrap(),
+        import_decl: Regex::new(r"(?m)^\s*import\s+(?:static\s+)?([A-Za-z_][\w.]*\.[A-Za-z_$][\w$]*)\s*;?").unwrap(),
         java_native_decl: Regex::new(
             r"(?m)^[ \t]*(?:(?:public|protected|private|static|final|synchronized)\s+)*native\s+[\w$.<>\[\]]+\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)\s*;|^[ \t]*(?:(?:public|protected|private|internal|override)\s+)*external\s+fun\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)",
         )
@@ -1121,3 +1122,152 @@ pub(super) fn find_matching_brace(text: &str, open_idx: usize) -> Option<usize> 
     None
 }
 
+
+pub(super) fn is_sdk_version_condition(cond: &str) -> bool {
+    cond.contains("SDK_INT")
+        || cond.contains("Build.VERSION")
+        || cond.contains("VERSION_CODES")
+        || cond.contains("BuildCompat.isAtLeast")
+}
+
+pub(super) fn parse_single_flag_atom(raw: &str, in_intent_flag_ctx: bool) -> Option<IntentFlagMask> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.') {
+        let tail = t.rsplit('.').next().unwrap_or(t).trim();
+        match tail {
+            "FLAG_IMMUTABLE" => return Some(IFLAG_PI_IMMUTABLE),
+        "FLAG_MUTABLE" => return Some(IFLAG_PI_MUTABLE),
+        "FLAG_UPDATE_CURRENT" => return Some(IFLAG_PI_UPDATE_CURRENT),
+        "FLAG_ONE_SHOT" => return Some(IFLAG_PI_ONE_SHOT),
+        "FLAG_GRANT_READ_URI_PERMISSION" => return Some(IFLAG_GRANT_READ_URI),
+        "FLAG_GRANT_WRITE_URI_PERMISSION" => return Some(IFLAG_GRANT_WRITE_URI),
+        "FLAG_GRANT_PERSISTABLE_URI_PERMISSION" => return Some(IFLAG_GRANT_PERSISTABLE_URI),
+        "FLAG_GRANT_PREFIX_URI_PERMISSION" => return Some(IFLAG_GRANT_PREFIX_URI),
+            _ if tail.starts_with("FLAG_") && tail.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()) => {
+                return Some(IFLAG_NONE);
+            }
+            _ => {}
+        }
+    }
+    if let Some(n) = parse_int_any(t) {
+        if n == 0 {
+            return Some(IFLAG_NONE);
+        }
+        let mut mask = IFLAG_NONE;
+        if (n & 0x0400_0000) != 0 {
+            mask |= IFLAG_PI_IMMUTABLE;
+        }
+        if (n & 0x0200_0000) != 0 {
+            mask |= IFLAG_PI_MUTABLE;
+        }
+        if (n & 0x0800_0000) != 0 {
+            mask |= IFLAG_PI_UPDATE_CURRENT;
+        }
+        if (n & 0x4000_0000) != 0 {
+            mask |= IFLAG_PI_ONE_SHOT;
+        }
+        if in_intent_flag_ctx {
+            if (n & 0x01) != 0 {
+                mask |= IFLAG_GRANT_READ_URI;
+            }
+            if (n & 0x02) != 0 {
+                mask |= IFLAG_GRANT_WRITE_URI;
+            }
+            if (n & 0x40) != 0 {
+                mask |= IFLAG_GRANT_PERSISTABLE_URI;
+            }
+            if (n & 0x80) != 0 {
+                mask |= IFLAG_GRANT_PREFIX_URI;
+            }
+        }
+        if mask != IFLAG_NONE || in_intent_flag_ctx {
+            return Some(mask);
+        }
+    }
+    None
+}
+
+pub(super) fn split_top_level_bitwise_op(expr: &str) -> Option<(&str, FlagBitOp, &str)> {
+    let bytes = expr.as_bytes();
+    let n = bytes.len();
+    let mut depth = 0i32;
+    let mut in_q = 0u8;
+    let mut i = 0usize;
+    let mut found_or: Option<(usize, usize)> = None;
+    let mut found_and: Option<(usize, usize)> = None;
+
+    while i < n {
+        let b = bytes[i];
+        if in_q != 0 {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == in_q {
+                in_q = 0;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_q = b,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = (depth - 1).max(0),
+            b'|' if depth == 0 => {
+                let prev_pipe = i > 0 && bytes[i - 1] == b'|';
+                let next_pipe = i + 1 < n && bytes[i + 1] == b'|';
+                let next_eq = i + 1 < n && bytes[i + 1] == b'=';
+                if !prev_pipe && !next_pipe && !next_eq {
+                    found_or = Some((i, i + 1));
+                }
+            }
+            b'&' if depth == 0 => {
+                let prev_amp = i > 0 && bytes[i - 1] == b'&';
+                let next_amp = i + 1 < n && bytes[i + 1] == b'&';
+                let next_eq = i + 1 < n && bytes[i + 1] == b'=';
+                if !prev_amp && !next_amp && !next_eq && i > 0 {
+                    found_and = Some((i, i + 1));
+                }
+            }
+            b' ' | b'\t' if depth == 0 => {
+                if expr[i..].starts_with(" or ") || expr[i..].starts_with("\tor ") {
+                    found_or = Some((i, i + 4));
+                    i += 4;
+                    continue;
+                }
+                if expr[i..].starts_with(" and ") || expr[i..].starts_with("\tand ") {
+                    found_and = Some((i, i + 5));
+                    i += 5;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if let Some((s_idx, e_idx)) = found_or {
+        let lhs = expr[..s_idx].trim();
+        let rhs = expr[e_idx..].trim();
+        if !lhs.is_empty() && !rhs.is_empty() {
+            return Some((lhs, FlagBitOp::Or, rhs));
+        }
+    }
+    if let Some((s_idx, e_idx)) = found_and {
+        let lhs = expr[..s_idx].trim();
+        let rhs_raw = expr[e_idx..].trim();
+        if !lhs.is_empty() && !rhs_raw.is_empty() {
+            if let Some(stripped_not) = rhs_raw.strip_prefix('~') {
+                return Some((lhs, FlagBitOp::AndNot, stripped_not.trim()));
+            }
+            if let Some(stripped_inv) = rhs_raw.strip_suffix(".inv()") {
+                return Some((lhs, FlagBitOp::AndNot, stripped_inv.trim()));
+            }
+            return Some((lhs, FlagBitOp::And, rhs_raw));
+        }
+    }
+    None
+}

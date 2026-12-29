@@ -35,6 +35,18 @@ from .domain import (
     _py_is_strict_alnum_regex,
     _py_lcp,
     _py_lookup_jni_offset,
+    _PY_IFLAG_GRANT_ANY_URI,
+    _PY_IFLAG_GRANT_READ_URI,
+    _PY_IFLAG_PI_IMMUTABLE,
+    _PY_IFLAG_PI_MUTABLE,
+    _py_flag_clear,
+    _py_flag_exact,
+    _py_flag_is_immutable,
+    _py_flag_join,
+    _py_flag_or,
+    _py_flag_set_overwrite,
+    _py_is_sdk_cond,
+    _py_parse_flag_atom,
     _py_req_guards_set,
 )
 from .lexer_utils import (
@@ -126,6 +138,10 @@ def _python_analyze_ir_ssa(
             "ret_intent_extra_slots": {},
             "intent_key_to_sinks": [],
             "param_to_ipc_dispatches": [],
+            "has_ret_flag": False,
+            "ret_flag_fact": _py_flag_exact(0),
+            "ret_flag_or_params": set(),
+            "ret_intent_implicit": False,
         }
         for _ in funcs
     ]
@@ -194,6 +210,9 @@ def _python_analyze_ir_ssa(
         intent_extra_slots: dict[str, dict[str, Any]] | None = None,
         shadow_ext_calls: set[tuple[str, str, str, int]] | None = None,
         closures: list[tuple[int, dict[str, dict[str, Any]]]] | None = None,
+        intent_implicit: bool = False,
+        incoming_intent: bool = False,
+        flag_fact: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return {
             "origins": set(origins or ()),
@@ -220,6 +239,9 @@ def _python_analyze_ir_ssa(
             "intent_extra_slots": dict(intent_extra_slots or {}),
             "shadow_ext_calls": set(shadow_ext_calls or ()),
             "closures": list(closures or ()),
+            "intent_implicit": intent_implicit,
+            "incoming_intent": incoming_intent,
+            "flag_fact": dict(flag_fact) if flag_fact is not None else _py_flag_exact(0),
         }
 
     for sweep in range(2):
@@ -262,6 +284,14 @@ def _python_analyze_ir_ssa(
                 non_bool_exit_guards: list[dict[int, set[str]]] = []
                 verified_fn_guards: set[str] = set()
                 pending_selective_guards: set[str] = set()
+                has_sdk_branch_py = _py_is_sdk_cond(f["body"])
+                s_ret_flag_facts: list[dict[str, Any]] = []
+                s_ret_flag_or_params: set[int] = set()
+                s_ret_intent_implicit = False
+                saw_safe_pi_py = False
+                saw_vuln_pi_py = False
+                saw_benign_picker_py = False
+                saw_tainted_uri_grant_py = False
                 ended_with_terminal = False
 
                 # Check static final boolean/int class constants in enclosing file
@@ -370,16 +400,23 @@ def _python_analyze_ir_ssa(
                                 elif ch_v == ")":
                                     dp_v -= 1
                             return dp_v
+                        def _needs_cont_py(cur_s: str, nxt_s: str, pd_i: int) -> bool:
+                            if pd_i > 0:
+                                return True
+                            ct_s = cur_s.rstrip()
+                            tr_eq = ct_s.endswith("=") and not ct_s.endswith(("==", "!=", "<=", ">="))
+                            return tr_eq or ct_s.endswith(("|", " or", "+")) or nxt_s.startswith(".")
+
                         _pd = _pdepth_py(_acc)
                         _jcnt = 0
-                        while _pd > 0 and _li_p + 1 < len(raw_lines_f) and _jcnt < 12:
+                        while _li_p + 1 < len(raw_lines_f) and _jcnt < 16:
                             _nxt = raw_lines_f[_li_p + 1].strip()
-                            if _nxt in {"{", "}"}:
+                            if _nxt in {"{", "}"} or not _needs_cont_py(_acc, _nxt, _pd):
                                 break
                             _li_p += 1
                             _jcnt += 1
                             if _nxt:
-                                _acc = _acc + " " + _nxt
+                                _acc = (_acc + _nxt) if _nxt.startswith(".") else (_acc + " " + _nxt)
                                 _pd = _pdepth_py(_acc)
                     logical_lines_py.append((_li_p, _acc))
                     _li_p += 1
@@ -395,6 +432,55 @@ def _python_analyze_ir_ssa(
                     if active_case_atom is not None:
                         ats.add(active_case_atom)
                     return ats
+
+                def _eval_flag_expr_py(expr_f: str, in_intent_ctx: bool = False) -> dict[str, Any]:
+                    ef = expr_f.strip().rstrip(";")
+                    while _py_matching_outer_parens(ef):
+                        ef = ef[1:-1].strip()
+                    if "?" in ef and ":" in ef:
+                        qi = ef.find("?")
+                        ci = ef.rfind(":")
+                        if 0 < qi < ci:
+                            cp_f, tp_f, fp_f = ef[:qi].strip(), ef[qi + 1 : ci].strip(), ef[ci + 1 :].strip()
+                            return _py_flag_join(
+                                [_eval_flag_expr_py(tp_f, in_intent_ctx), _eval_flag_expr_py(fp_f, in_intent_ctx)],
+                                _py_is_sdk_cond(cp_f),
+                            )
+                    # Split top-level `|` or Kotlin ` or `
+                    or_parts = re.split(r"\s*(?:\|(?!\|)|\bor\b)\s*", ef)
+                    if len(or_parts) > 1 and "(" not in ef:
+                        acc_f = _eval_flag_expr_py(or_parts[0], in_intent_ctx)
+                        for op_p in or_parts[1:]:
+                            acc_f = _py_flag_or(acc_f, _eval_flag_expr_py(op_p, in_intent_ctx))
+                        return acc_f
+                    if "&" in ef and "&&" not in ef and "(" not in ef:
+                        lhs_a, rhs_a = ef.split("&", 1)
+                        rhs_t = rhs_a.strip()
+                        if rhs_t.startswith("~"):
+                            return _py_flag_clear(_eval_flag_expr_py(lhs_a, in_intent_ctx), _eval_flag_expr_py(rhs_t[1:], in_intent_ctx))
+                    atom_b = _py_parse_flag_atom(ef, in_intent_ctx)
+                    if atom_b is not None:
+                        return _py_flag_exact(atom_b)
+                    if ef in env:
+                        return dict(env[ef]["flag_fact"])
+                    tc = _py_parse_top_call(ef)
+                    if tc is not None:
+                        rc_f, mn_f, args_f = tc
+                        r_hint_f = _infer_recv_hint_py(f, rc_f, local_types) if f["lang"] == "java" else rc_f
+                        targs_f = resolve_callees_py(fid, r_hint_f, mn_f, False)
+                        cf_list: list[dict[str, Any]] = []
+                        for tfid_f, is_j_f in targs_f:
+                            ash_f = 2 if is_j_f else 0
+                            cs_f = summaries[tfid_f]
+                            if cs_f.get("has_ret_flag"):
+                                cur_cf = dict(cs_f["ret_flag_fact"])
+                                for rp_f in cs_f.get("ret_flag_or_params", ()):
+                                    if rp_f >= ash_f and (rp_f - ash_f) < len(args_f):
+                                        cur_cf = _py_flag_or(cur_cf, _eval_flag_expr_py(args_f[rp_f - ash_f], in_intent_ctx))
+                                cf_list.append(cur_cf)
+                        if cf_list:
+                            return _py_flag_join(cf_list, False)
+                    return _py_flag_exact(0)
 
                 for l_off, raw_ln in logical_lines_py:
                     ln = f["start_line"] + l_off + 1
@@ -952,7 +1038,16 @@ def _python_analyze_ir_ssa(
                                 re.search(r"\bIntent\s*\([^;\n]*(?:\.class\b|::class\.java\b)", rexpr)
                                 or re.search(r"\.setClass\s*\([^;\n]*(?:\.class\b|::class\.java\b)", rexpr)
                             )
-                            ret_uri_g = "FLAG_GRANT_" in rexpr
+                            r_ff = _eval_flag_expr_py(rexpr, False)
+                            s_ret_flag_facts.append(r_ff)
+                            for t_rf in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
+                                if t_rf in param_idx_by_name:
+                                    s_ret_flag_or_params.add(param_idx_by_name[t_rf])
+                                if t_rf in env and env[t_rf].get("intent_implicit") and not env[t_rf].get("intent_locked"):
+                                    s_ret_intent_implicit = True
+                            if re.search(r"\bIntent\s*\(", rexpr) and not re.search(r"\bIntent\s*\([^;\n]*(?:\.class\b|::class\.java\b)", rexpr):
+                                s_ret_intent_implicit = True
+                            ret_uri_g = bool(r_ff["may"] & _PY_IFLAG_GRANT_ANY_URI) or ("FLAG_GRANT_" in rexpr)
                             ret_url_l = False
                             m_rlit = re.match(r'^\s*"([^"]+)"', rexpr)
                             if m_rlit and _py_is_locked_http_url_prefix(m_rlit.group(1)):
@@ -1143,8 +1238,13 @@ def _python_analyze_ir_ssa(
                             new_intent_locked = bool(new_intent_target_cls) or bool(
                                 re.search(r"\bIntent\s*\([^;\n]*(?:\.class\b|::class\.java\b)", rhs_s)
                                 or re.search(r"\.setClass\s*\([^;\n]*(?:\.class\b|::class\.java\b)", rhs_s)
+                                or re.search(r"\.setPackage\s*\(", rhs_s)
                             )
-                            new_intent_uri_grant = "FLAG_GRANT_" in rhs_s
+                            is_intent_ctor_rhs = bool(re.match(r"^(?:new\s+)?Intent\s*\(", rhs_s.strip()))
+                            new_intent_implicit = is_intent_ctor_rhs and not new_intent_locked
+                            new_incoming_intent = bool(re.match(r"^(?:(?:this|getActivity\(\)|requireActivity\(\))\.)?getIntent\s*\(\s*\)$", rhs_s.strip()))
+                            new_flag_fact = _eval_flag_expr_py(rhs_s, False)
+                            new_intent_uri_grant = bool(new_flag_fact["may"] & _PY_IFLAG_GRANT_ANY_URI) or ("FLAG_GRANT_" in rhs_s)
                             taint_atoms: set[tuple[str, bool, str]] = set(cur_atoms) if bb_feasible else {("__DEAD__", True, "1")}
                             prev_branch_state = env.get(vname) if (post_cond_depth > 0 and vname in env and not op_plus_eq) else None
 
@@ -1780,6 +1880,9 @@ def _python_analyze_ir_ssa(
                                 intent_extra_slots=new_intent_extra_slots,
                                 shadow_ext_calls=new_shadow_ext,
                                 closures=new_closures,
+                                intent_implicit=new_intent_implicit,
+                                incoming_intent=new_incoming_intent,
+                                flag_fact=new_flag_fact,
                             )
                             if bb_feasible and vname in (f.get("class_fields") or {}) and new_origs:
                                 for ro_cf in new_origs:
@@ -1805,29 +1908,52 @@ def _python_analyze_ir_ssa(
                                 if not ev["const"] and ev["origins"] == dom_origs:
                                     env[ek] = {**ev, "vuln_mask": ev["vuln_mask"] & keep_vm_b, "char_mask": 0}
 
-                    # Intent component/flag mutators `intent.setClass(...)` / `setComponent(...)` / `setClassName(...)` / `addFlags(...)`
-                    m_imut = re.match(r"^([A-Za-z_$][\w$]*)\.(setClass|setClassName|setComponent|setPackage|addFlags|setFlags)\s*\((.+)\)\s*;?$", st)
+                    # Intent component/flag mutators `intent.setClass(...)` / `setPackage(...)` / `addFlags(...)` / `setFlags(...)` / `removeFlags(...)` / `setClipData(...)`
+                    m_imut = re.match(r"^([A-Za-z_$][\w$]*)\.(setClass|setClassName|setComponent|setPackage|addFlags|setFlags|removeFlags|setClipData)\s*\((.+)\)\s*;?$", st)
                     if m_imut and m_imut.group(1) in env and bb_feasible:
                         iv_n, im_api, im_args_s = m_imut.group(1), m_imut.group(2), m_imut.group(3)
                         im_args = _py_split_top_args(im_args_s)
                         if im_api == "setClass":
                             tcls_im = _py_extract_explicit_cls_target(im_args[1]) if len(im_args) >= 2 else ""
                             env[iv_n]["intent_locked"] = bool(tcls_im)
+                            env[iv_n]["intent_implicit"] = not bool(tcls_im)
                             if tcls_im:
                                 env[iv_n]["intent_target_cls"] = tcls_im
                         elif im_api in {"setClassName", "setComponent", "setPackage"}:
-                            all_c = all(_PY_CONST_RE.match(a) for a in im_args)
-                            env[iv_n]["intent_locked"] = (im_api == "setClassName" and len(im_args) >= 2 and all_c)
-                            if not all_c:
+                            all_c = bool(im_args) and all(_PY_CONST_RE.match(a) for a in im_args)
+                            pkg_self = im_api == "setPackage" and ("getPackageName" in im_args_s or im_args_s.strip() == "packageName")
+                            locked_here = (im_api == "setClassName" and len(im_args) >= 2 and all_c) or (im_api in {"setComponent", "setPackage"} and (all_c or pkg_self))
+                            env[iv_n]["intent_locked"] = locked_here
+                            env[iv_n]["intent_implicit"] = not locked_here
+                            if not locked_here:
                                 for a_im in im_args:
                                     for t_im in re.findall(r"\b([A-Za-z_$][\w$]*)\b", a_im):
                                         if t_im in env and not env[t_im]["const"]:
                                             env[iv_n]["origins"] |= env[t_im]["origins"]
                                             env[iv_n]["vuln_mask"] |= env[t_im]["vuln_mask"]
                                             env[iv_n]["char_mask"] |= env[t_im]["char_mask"]
-                        elif im_api in {"addFlags", "setFlags"}:
-                            if "FLAG_GRANT_" in im_args_s:
-                                env[iv_n]["intent_uri_grant"] = True
+                        elif im_api == "setClipData":
+                            for t_cd in re.findall(r"\b([A-Za-z_$][\w$]*)\b", im_args_s):
+                                if t_cd in env and not env[t_cd]["const"]:
+                                    env[iv_n]["origins"] |= env[t_cd]["origins"]
+                                    env[iv_n]["vuln_mask"] |= env[t_cd]["vuln_mask"]
+                                    env[iv_n]["char_mask"] |= env[t_cd]["char_mask"]
+                        elif im_api in {"addFlags", "setFlags", "removeFlags"}:
+                            arg_ff_py = _eval_flag_expr_py(im_args[0] if im_args else im_args_s, True)
+                            if im_api == "setFlags":
+                                env[iv_n]["flag_fact"] = _py_flag_set_overwrite(arg_ff_py)
+                            elif im_api == "addFlags":
+                                env[iv_n]["flag_fact"] = _py_flag_or(env[iv_n]["flag_fact"], arg_ff_py)
+                            else:
+                                env[iv_n]["flag_fact"] = _py_flag_clear(env[iv_n]["flag_fact"], arg_ff_py)
+                            env[iv_n]["intent_uri_grant"] = bool(env[iv_n]["flag_fact"]["may"] & _PY_IFLAG_GRANT_ANY_URI)
+                            if env[iv_n]["intent_uri_grant"] and "__DATA_URI__" in env[iv_n]["intent_extra_slots"]:
+                                dslot = env[iv_n]["intent_extra_slots"]["__DATA_URI__"]
+                                env[iv_n]["origins"] |= dslot["origins"]
+                                env[iv_n]["vuln_mask"] |= dslot["vuln_mask"]
+                                env[iv_n]["char_mask"] |= dslot["char_mask"]
+                            elif not env[iv_n]["intent_uri_grant"] and env[iv_n]["intent_locked"]:
+                                env[iv_n]["origins"].clear()
 
                     # 6. Key-sensitive container mutator `m.put("k", val)` / `b.putString("k", val)` / `intent.putExtra(K, val)`
                     m_kput = re.search(r'\b([A-Za-z_$][\w$]*)\.(put|putString|putCharSequence|putInt|putLong|putExtra)\s*\(\s*([^,]+)\s*,\s*(.+)\)\s*;?$', st)
@@ -1889,8 +2015,17 @@ def _python_analyze_ir_ssa(
                         rv_n, m_api_a, m_arg_a = m_app.group(1), m_app.group(2), m_app.group(3)
                         for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", m_arg_a):
                             if t in env and t != rv_n and not env[t]["const"]:
-                                if m_api_a != "append" and env[rv_n]["intent_locked"] and not env[rv_n]["intent_uri_grant"]:
-                                    continue
+                                if m_api_a != "append":
+                                    if env[t]["origins"]:
+                                        env[rv_n]["intent_extra_slots"]["__DATA_URI__"] = {
+                                            "origins": set(env[t]["origins"]),
+                                            "guards": set(env[t]["guards"]),
+                                            "vuln_mask": env[t]["vuln_mask"],
+                                            "char_mask": env[t]["char_mask"],
+                                            "url_host_locked": env[t]["url_host_locked"],
+                                        }
+                                    if env[rv_n]["intent_locked"] and not env[rv_n]["intent_uri_grant"]:
+                                        continue
                                 env[rv_n]["origins"] |= env[t]["origins"]
                                 env[rv_n]["vuln_mask"] |= env[t]["vuln_mask"]
                                 env[rv_n]["char_mask"] |= env[t]["char_mask"]
@@ -2032,6 +2167,107 @@ def _python_analyze_ir_ssa(
                                 "witness_chain": wchain_i,
                             }
                         )
+
+                    if f["lang"] == "java" and bb_feasible:
+                        for m_pi in re.finditer(r"\b(PendingIntent|PendingIntentCompat)\.(getActivity|getActivities|getBroadcast|getService|getForegroundService)\s*\(", st):
+                            pi_cls, pi_m = m_pi.group(1), m_pi.group(2)
+                            lp_pi = st.find("(", m_pi.start())
+                            rp_pi = _py_find_matching_paren(st, lp_pi)
+                            pi_args = _py_split_top_args(st[lp_pi + 1 : rp_pi]) if (lp_pi != -1 and rp_pi > lp_pi) else []
+                            if len(pi_args) >= 4:
+                                any_sink = True
+                                i_arg_s, f_arg_s = pi_args[2].strip(), pi_args[3].strip()
+                                i_locked = False
+                                i_implicit = False
+                                if i_arg_s in env:
+                                    i_locked = bool(env[i_arg_s]["intent_locked"])
+                                    i_implicit = bool(env[i_arg_s].get("intent_implicit")) or (not i_locked and bool(env[i_arg_s]["origins"]))
+                                elif re.search(r"\bIntent\s*\(", i_arg_s):
+                                    i_locked = bool(_py_extract_explicit_cls_target(i_arg_s))
+                                    i_implicit = not i_locked
+                                else:
+                                    tc_pi = _py_parse_top_call(i_arg_s)
+                                    if tc_pi is not None:
+                                        rh_pi = _infer_recv_hint_py(f, tc_pi[0], local_types)
+                                        for tf_pi, _ in resolve_callees_py(fid, rh_pi, tc_pi[1], False):
+                                            if summaries[tf_pi].get("ret_intent_locked"):
+                                                i_locked = True
+                                            if summaries[tf_pi].get("ret_intent_implicit"):
+                                                i_implicit = True
+                                if pi_cls == "PendingIntentCompat" and len(pi_args) >= 5 and pi_args[-1].strip() in {"true", "false"}:
+                                    is_imm_py = pi_args[-1].strip() == "false"
+                                else:
+                                    ff_pi = _eval_flag_expr_py(f_arg_s, False)
+                                    is_imm_py = _py_flag_is_immutable(ff_pi)
+                                if is_imm_py or i_locked:
+                                    saw_safe_pi_py = True
+                                elif i_implicit:
+                                    saw_vuln_pi_py = True
+                                    any_tainted_sink = True
+                                    saw_unguarded_taint_sink = True
+                                    if sweep == 1:
+                                        _emit_finding_for_sink(
+                                            f,
+                                            fid,
+                                            "intent_redirect",
+                                            "intent_redirection",
+                                            ln,
+                                            1,
+                                            False,
+                                            None,
+                                            "implicit_mutable_pending_intent_bitfield",
+                                            "implicit_mutable_pending_intent",
+                                            [
+                                                {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "implicit_intent_init", "detail": "constructs implicit Intent without component/package lock"},
+                                                {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": f"passes implicit Intent to `{pi_cls}.{pi_m}` without `FLAG_IMMUTABLE`"},
+                                            ],
+                                        )
+
+                        if "setResult(" in st:
+                            m_sr = re.search(r"\bsetResult\s*\(", st)
+                            if m_sr:
+                                lp_sr = st.find("(", m_sr.start())
+                                rp_sr = _py_find_matching_paren(st, lp_sr)
+                                sr_args = _py_split_top_args(st[lp_sr + 1 : rp_sr]) if (lp_sr != -1 and rp_sr > lp_sr) else []
+                                if len(sr_args) >= 2:
+                                    sr_i = sr_args[1].strip()
+                                    if sr_i in env:
+                                        iv_st = env[sr_i]
+                                        ff_sr = iv_st["flag_fact"]
+                                        cleared_read = bool(ff_sr["cleared"] & _PY_IFLAG_GRANT_READ_URI) and not bool(ff_sr["may"] & _PY_IFLAG_GRANT_READ_URI)
+                                        has_grant_sr = bool(ff_sr["may"] & _PY_IFLAG_GRANT_ANY_URI) or bool(iv_st["intent_uri_grant"])
+                                        if iv_st.get("incoming_intent"):
+                                            if cleared_read:
+                                                verified_fn_guards.add("uri_grant_cleared")
+                                        else:
+                                            if cleared_read and not has_grant_sr:
+                                                verified_fn_guards.add("uri_grant_cleared")
+                                            has_ext_sr = (not iv_st["const"]) and any(o[0] in {"src", "intent_extra"} for o in iv_st["origins"])
+                                            if has_grant_sr and not has_ext_sr:
+                                                saw_benign_picker_py = True
+                                            elif has_grant_sr and has_ext_sr and "auth" not in iv_st["guards"]:
+                                                saw_tainted_uri_grant_py = True
+                                                any_tainted_sink = True
+                                                saw_unguarded_taint_sink = True
+                                                if sweep == 1:
+                                                    src_o = next((o for o in iv_st["origins"] if o[0] == "src"), None)
+                                                    if src_o is not None:
+                                                        _emit_finding_for_sink(
+                                                            f,
+                                                            fid,
+                                                            "intent_redirect",
+                                                            "intent_redirection",
+                                                            ln,
+                                                            1,
+                                                            False,
+                                                            None,
+                                                            "tainted_uri_grant_redirect_bitfield",
+                                                            "android_intent_grant_uri_redirect",
+                                                            [
+                                                                {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": src_o[2], "role": "entry_source", "detail": f"untrusted URI/Intent source `{src_o[1]}`"},
+                                                                {"symbol": f["symbol"], "rel_path": f["rel_path"], "line": ln, "role": "sink", "detail": "grants URI permission via `setResult` with active `FLAG_GRANT_*_URI_PERMISSION` bitmask"},
+                                                            ],
+                                                        )
 
                     for is_c, _recv_c, cname_c, cargs, resolved_targets in call_sites_on_line:
                         # Handle closure invocations: direct SAM (`cb.accept(x)`), async executors (`submit`, `execute`, `post`, `runOnUiThread`, `Thread`), collection HOFs (`forEach`, `ifPresent`, `map`, `also`, `let`)
@@ -2468,6 +2704,19 @@ def _python_analyze_ir_ssa(
                                         if dst_cap_for_sum is not None and t_has_up and t_hi > dst_cap_for_sum:
                                             override_gnote = f"upper_bound_{t_hi}_exceeds_fixed_buffer_{dst_cap_for_sum}"
 
+                                if bb_feasible and skind == "intent_redirect":
+                                    _ir_vname = targ_expr.strip()
+                                    if _ir_vname in env:
+                                        _ff_ir = env[_ir_vname]["flag_fact"]
+                                        _clr_r_ir = bool(_ff_ir["cleared"] & _PY_IFLAG_GRANT_READ_URI) and not bool(_ff_ir["may"] & _PY_IFLAG_GRANT_READ_URI)
+                                        _has_g_ir = bool(_ff_ir["may"] & _PY_IFLAG_GRANT_ANY_URI) or bool(env[_ir_vname]["intent_uri_grant"])
+                                        if _clr_r_ir and not _has_g_ir:
+                                            verified_fn_guards.add("uri_grant_cleared")
+                                        _has_ext_ir = (not env[_ir_vname]["const"]) and any(o[0] in {"src", "intent_extra"} for o in env[_ir_vname]["origins"])
+                                        if _has_g_ir and not _has_ext_ir and not env[_ir_vname].get("incoming_intent"):
+                                            saw_benign_picker_py = True
+                                        elif _has_g_ir and _has_ext_ir and "auth" not in env[_ir_vname]["guards"]:
+                                            saw_tainted_uri_grant_py = True
                                 req_g = {
                                     "mem_copy_length": "upper",
                                     "mem_copy_unbounded_src": "upper",
@@ -3147,6 +3396,12 @@ def _python_analyze_ir_ssa(
                             s_pguards.setdefault(pidx_s, set()).update(inter_s)
                 if not saw_unguarded_taint_sink and pending_selective_guards:
                     verified_fn_guards |= pending_selective_guards
+                if saw_safe_pi_py and not saw_vuln_pi_py:
+                    verified_fn_guards.add("pending_intent_immutable")
+                if saw_benign_picker_py and not saw_tainted_uri_grant_py:
+                    verified_fn_guards.add("intent_grant_benign_picker")
+                joined_rff = _py_flag_join(s_ret_flag_facts, has_sdk_branch_py) if s_ret_flag_facts else _py_flag_exact(0)
+                has_rff = bool(s_ret_flag_facts) and (joined_rff["may"] != 0 or joined_rff["cleared"] != 0 or bool(s_ret_flag_or_params))
 
                 if (has_throw_exit or called_throwing_validator) and not has_false_return and non_bool_exit_guards:
                     for pidx_s, pn_s in enumerate(f["params"]):
@@ -3189,6 +3444,10 @@ def _python_analyze_ir_ssa(
                     "ret_intent_extra_slots": s_ret_intent_extra_slots,
                     "intent_key_to_sinks": s_ik2sinks,
                     "param_to_ipc_dispatches": s_p2ipc,
+                    "has_ret_flag": has_rff,
+                    "ret_flag_fact": joined_rff,
+                    "ret_flag_or_params": s_ret_flag_or_params,
+                    "ret_intent_implicit": s_ret_intent_implicit,
                 }
                 if sweep == 1 and verified_fn_guards:
                     verified_guards_out.append(

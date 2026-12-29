@@ -542,11 +542,35 @@ impl GlobalIrIndex {
             }
         }
 
-        // 3. Same-class (and superclass / abstract template-method subtype) fallback for unqualified intra-class calls
+        // 3. Same-class (and superclass / abstract template-method subtype) fallback for unqualified intra-class calls,
+        //    plus Java `import static pkg.Cls.method;` and Kotlin `import pkg.Cls.method` static helper resolution!
         if !is_ctor && (recv_hint.is_empty() || recv_hint == "this" || recv_hint == caller.fqcn || recv_hint == caller.class_name) {
             let self_ids = self.find_method_fids_for_fqcn(&caller.fqcn, target_m, Some(caller_fid));
             if !self_ids.is_empty() {
                 return self_ids.into_iter().map(|id| (id, false)).collect();
+            }
+            if let Some(imp_fq) = caller.imports.get(target_m) {
+                if let Some((owner_fq, _)) = imp_fq.rsplit_once('.') {
+                    let static_ids = self.find_method_fids_for_fqcn(owner_fq, target_m, Some(caller_fid));
+                    if !static_ids.is_empty() {
+                        return static_ids.into_iter().map(|id| (id, false)).collect();
+                    }
+                    let short_owner = owner_fq.rsplit('.').next().unwrap_or(owner_fq);
+                    if short_owner.len() >= 4 {
+                        if let Some(ids) = self.by_cls_and_name.get(&(short_owner.to_string(), target_m.to_string())) {
+                            if ids.len() <= 2 {
+                                return ids.iter().filter(|&&id| id != caller_fid).map(|&id| (id, false)).collect();
+                            }
+                        }
+                    }
+                }
+            }
+            if target_m.len() >= 8 && !is_generic_jdk_polymorphic_noise("", target_m) {
+                if let Some(ids) = self.by_bare_name.get(target_m) {
+                    if ids.len() == 1 && ids[0] != caller_fid && self.funcs[ids[0]].lang == "java" {
+                        return vec![(ids[0], false)];
+                    }
+                }
             }
         }
 

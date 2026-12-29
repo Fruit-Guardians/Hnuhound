@@ -908,6 +908,21 @@ def build_py_ir_index(
                     out_p.append((mid, False))
             if out_p:
                 return out_p
+            imp_m = (caller.get("imports") or {}).get(target_m, "")
+            if "." in imp_m:
+                own_fq = imp_m.rsplit(".", 1)[0]
+                for mid in _find_method_fids_fqcn_py(own_fq, target_m, fid):
+                    if (mid, False) not in out_p:
+                        out_p.append((mid, False))
+                if out_p:
+                    return out_p
+                short_own = own_fq.rsplit(".", 1)[-1]
+                if len(short_own) >= 4 and (short_own, target_m) in by_cls_m and len(by_cls_m[(short_own, target_m)]) <= 2:
+                    return [(i, False) for i in by_cls_m[(short_own, target_m)] if i != fid]
+            if len(target_m) >= 8 and target_m not in _PY_JDK_NOISE_METHODS:
+                b_ids = [i for i in by_name.get(target_m, ()) if i != fid and funcs[i]["lang"] == "java"]
+                if len(b_ids) == 1:
+                    return [(b_ids[0], False)]
 
         if eff_cls and len(eff_cls) >= 4 and (eff_cls, target_m) in by_cls_m and len(by_cls_m[(eff_cls, target_m)]) <= 2:
             return [(i, False) for i in by_cls_m[(eff_cls, target_m)] if i != fid]

@@ -45,6 +45,7 @@ pub(super) struct SsaBuilder<'a> {
     pub(super) normal_exit_param_vids: Vec<(Option<bool>, Vec<(usize, ValueId)>)>,
     pub(super) positive_return_vals: Vec<ValueId>,
     pub(super) has_throw_exit: bool,
+    pub(super) has_sdk_version_branch: bool,
     pub(super) jni_class_by_val: HashMap<ValueId, String>,
     pub(super) jni_mid_by_val: HashMap<ValueId, (String, String)>,
     // Maps SSA ValueId -> true if definitely a constant literal
@@ -96,6 +97,7 @@ impl<'a> SsaBuilder<'a> {
             normal_exit_param_vids: Vec::new(),
             positive_return_vals: Vec::new(),
             has_throw_exit: false,
+            has_sdk_version_branch: false,
             jni_class_by_val: HashMap::new(),
             jni_mid_by_val: HashMap::new(),
             is_const_val: Vec::new(),
@@ -343,6 +345,7 @@ impl<'a> SsaBuilder<'a> {
         let child_norm_ex = child_b.normal_exit_param_vids;
         let child_pos_ret = child_b.positive_return_vals;
         let child_throw = child_b.has_throw_exit;
+        let child_sdk_br = child_b.has_sdk_version_branch;
 
         let lf = LoweredFunction {
             func_id: 0,
@@ -368,6 +371,7 @@ impl<'a> SsaBuilder<'a> {
             normal_exit_param_vids: child_norm_ex,
             positive_return_vals: child_pos_ret,
             has_throw_exit: child_throw,
+            has_sdk_version_branch: child_sdk_br,
             declared_return_type: String::new(),
             is_disabled_noop_stub: false,
             enclosing_parent: parent_info,
@@ -437,6 +441,18 @@ impl<'a> SsaBuilder<'a> {
         pred_b: BlockId,
         env_b: &HashMap<String, ValueId>,
     ) -> HashMap<String, ValueId> {
+        self.join_envs_ext(join_bb, pred_a, env_a, pred_b, env_b, false)
+    }
+
+    pub(super) fn join_envs_ext(
+        &mut self,
+        join_bb: BlockId,
+        pred_a: BlockId,
+        env_a: &HashMap<String, ValueId>,
+        pred_b: BlockId,
+        env_b: &HashMap<String, ValueId>,
+        is_sdk_branch: bool,
+    ) -> HashMap<String, ValueId> {
         let mut out = env_a.clone();
         let mut keys: BTreeSet<&String> = env_a.keys().collect();
         keys.extend(env_b.keys());
@@ -453,6 +469,7 @@ impl<'a> SsaBuilder<'a> {
                         dst: phi_v,
                         _var_name: k.clone(),
                         incoming: vec![(pred_a, va), (pred_b, vb)],
+                        is_sdk_branch,
                     });
                     out.insert(k.clone(), phi_v);
                 }
@@ -935,6 +952,10 @@ impl<'a> SsaBuilder<'a> {
             "if_statement" => {
                 let cond_node = stmt.child_by_field_name("condition");
                 let cond_txt = cond_node.map(|n| ntext(self.src, n)).unwrap_or("");
+                let is_sdk_if = is_sdk_version_condition(cond_txt);
+                if is_sdk_if {
+                    self.has_sdk_version_branch = true;
+                }
                 let line = byte_to_line_1based(self.src, stmt.start_byte());
                 let cons_check = stmt.child_by_field_name("consequence");
                 let alt_check = stmt.child_by_field_name("alternative");
@@ -1172,7 +1193,7 @@ impl<'a> SsaBuilder<'a> {
                         self.blocks[eb].term = Terminator::Jump(join_bb);
                         self.add_edge(tb, join_bb);
                         self.add_edge(eb, join_bb);
-                        let merged = self.join_envs(join_bb, tb, &tenv, eb, &eenv);
+                        let merged = self.join_envs_ext(join_bb, tb, &tenv, eb, &eenv, is_sdk_if);
                         Some((join_bb, merged))
                     }
                 }

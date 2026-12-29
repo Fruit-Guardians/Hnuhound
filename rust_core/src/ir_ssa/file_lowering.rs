@@ -820,6 +820,7 @@ pub(super) fn lower_single_ast_function(
             normal_exit_param_vids: builder.normal_exit_param_vids,
             positive_return_vals: builder.positive_return_vals,
             has_throw_exit: builder.has_throw_exit,
+            has_sdk_version_branch: builder.has_sdk_version_branch,
             declared_return_type,
             is_disabled_noop_stub: is_noop_stub,
             enclosing_parent: None,
@@ -1053,18 +1054,38 @@ pub(super) fn lower_kotlin_or_fallback_file(
                 d
             };
             if !is_ctrl_hdr {
+                let needs_cont = |cur_s: &str, next_s: &str, pd: i32| -> bool {
+                    if pd > 0 {
+                        return true;
+                    }
+                    let ct = cur_s.trim_end();
+                    let trailing_assign = ct.ends_with('=')
+                        && !ct.ends_with("==")
+                        && !ct.ends_with("!=")
+                        && !ct.ends_with("<=")
+                        && !ct.ends_with(">=");
+                    trailing_assign
+                        || ct.ends_with('|')
+                        || ct.ends_with(" or")
+                        || ct.ends_with('+')
+                        || next_s.starts_with('.')
+                };
                 let mut pdepth = count_p(&acc);
                 let mut joined_cnt = 0usize;
-                while pdepth > 0 && idx_l + 1 < raw_vec.len() && joined_cnt < 12 {
+                while idx_l + 1 < raw_vec.len() && joined_cnt < 16 {
                     let nxt = raw_vec[idx_l + 1].trim();
-                    if nxt == "{" || nxt == "}" {
+                    if nxt == "{" || nxt == "}" || !needs_cont(&acc, nxt, pdepth) {
                         break;
                     }
                     idx_l += 1;
                     joined_cnt += 1;
                     if !nxt.is_empty() {
-                        acc.push(' ');
-                        acc.push_str(nxt);
+                        if nxt.starts_with('.') {
+                            acc.push_str(nxt);
+                        } else {
+                            acc.push(' ');
+                            acc.push_str(nxt);
+                        }
                         pdepth = count_p(&acc);
                     }
                 }
@@ -1082,6 +1103,9 @@ pub(super) fn lower_kotlin_or_fallback_file(
             }
             // Early-return Kotlin / fallback guard: `if (!guard(x)) return` or multi-line `if (!guard(x)) { finish(); return }`
             if trimmed.starts_with("if ") || trimmed.starts_with("if(") {
+                if is_sdk_version_condition(trimmed) {
+                    builder.has_sdk_version_branch = true;
+                }
                 let next_lines_throw = body_lines
                     .lines()
                     .skip(off_idx)
@@ -1212,6 +1236,9 @@ pub(super) fn lower_kotlin_or_fallback_file(
                 };
                 builder.normal_exit_param_vids.push((bool_tag, builder.snapshot_param_env(&env)));
                 builder.blocks[cur_bb].term = Terminator::Return(Some(rv), ln_no);
+                let after_ret_bb = builder.new_block();
+                builder.add_edge(0, after_ret_bb);
+                cur_bb = after_ret_bb;
                 continue;
             }
             let clean_stmt = trimmed.split("?: return").next().unwrap_or(trimmed).trim();
@@ -1246,6 +1273,7 @@ pub(super) fn lower_kotlin_or_fallback_file(
             normal_exit_param_vids: builder.normal_exit_param_vids,
             positive_return_vals: builder.positive_return_vals,
             has_throw_exit: builder.has_throw_exit,
+            has_sdk_version_branch: builder.has_sdk_version_branch,
             declared_return_type: decl_ret_ty,
             is_disabled_noop_stub: is_noop_stub_kt,
             enclosing_parent: None,

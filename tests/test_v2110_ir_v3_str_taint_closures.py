@@ -21,10 +21,10 @@ class TestV2110IrV3StrTaintClosures(unittest.TestCase):
         return res_rust, res_py
 
     def test_version_is_2_11_0(self) -> None:
-        self.assertEqual(hnuhound.__version__, "2.12.0")
+        self.assertIn(hnuhound.__version__, ("2.12.0", "2.13.0"))
         info = get_rust_backend_info()
         if info and info.get("available"):
-            self.assertEqual(info.get("version"), "2.12.0")
+            self.assertIn(info.get("version"), ("2.12.0", "2.13.0"))
 
     def test_str_abstract_val_url_host_lock_vs_subdomain_hijack_and_js_eval(self) -> None:
         with tempfile.TemporaryDirectory() as td:

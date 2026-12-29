@@ -22,6 +22,7 @@ pub(super) fn extract_function_summary(
 ) -> FuncSummary {
     let mut sum = FuncSummary::default();
     let mut returned_vids: HashSet<ValueId> = HashSet::new();
+    let mut ret_flag_facts: Vec<IntentFlagFact> = Vec::new();
 
     for bb in &f.blocks {
         if !is_atom_set_sat(&bb.path_atoms) {
@@ -30,6 +31,17 @@ pub(super) fn extract_function_summary(
         if let Terminator::Return(Some(rv), _rline) = bb.term {
             returned_vids.insert(rv);
             let rf = &facts[rv];
+            ret_flag_facts.push(rf.flag_fact);
+            if rf.str_val.intent_is_implicit && !rf.str_val.intent_component_locked {
+                sum.ret_intent_is_implicit = true;
+            }
+            for o in &rf.origins {
+                if let Origin::Param(pidx) = o {
+                    if !sum.ret_flag_or_params.contains(pidx) {
+                        sum.ret_flag_or_params.push(*pidx);
+                    }
+                }
+            }
             if !rf.str_val.intent_target_cls.is_empty() {
                 sum.ret_intent_target_cls = rf.str_val.intent_target_cls.clone();
             }
@@ -89,6 +101,35 @@ pub(super) fn extract_function_summary(
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    if !ret_flag_facts.is_empty() {
+        let joined_rf = IntentFlagFact::phi_join(&ret_flag_facts, f.has_sdk_version_branch);
+        if joined_rf != IntentFlagFact::default() || !sum.ret_flag_or_params.is_empty() {
+            sum.has_ret_flag_summary = true;
+            sum.ret_flag_fact = joined_rf;
+        }
+    }
+    let non_false_exits: Vec<&Vec<(usize, ValueId)>> = f
+        .normal_exit_param_vids
+        .iter()
+        .filter_map(|(t, snap)| if *t != Some(false) { Some(snap) } else { None })
+        .collect();
+    if !non_false_exits.is_empty() {
+        for pidx in 0..f.params.len() {
+            let mut p_flags = Vec::new();
+            for snap in &non_false_exits {
+                if let Some(&(_, vid)) = snap.iter().find(|&&(p, _)| p == pidx) {
+                    p_flags.push(facts[vid].flag_fact);
+                }
+            }
+            if !p_flags.is_empty() {
+                let pf_join = IntentFlagFact::phi_join(&p_flags, f.has_sdk_version_branch);
+                if pf_join != IntentFlagFact::default() {
+                    sum.normal_exit_param_flag_facts.push((pidx, pf_join));
                 }
             }
         }

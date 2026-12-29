@@ -88,6 +88,10 @@ pub(super) fn evaluate_function_ssa(
     let mut verified_fn_guards: GuardMask = GUARD_NONE;
     let mut pending_selective_guards: GuardMask = GUARD_NONE;
     let mut called_throwing_validator = false;
+    let mut saw_safe_pending_intent = false;
+    let mut saw_vuln_pending_intent = false;
+    let mut saw_benign_uri_grant_picker = false;
+    let mut saw_tainted_uri_grant_redirect = false;
 
     let rpo_order = compute_cfg_rpo(&f.blocks);
     for pass in 0..2 {
@@ -114,8 +118,11 @@ pub(super) fn evaluate_function_ssa(
                 let mut phi_prefix: Option<String> = None;
                 let mut all_host_locked = true;
                 let mut all_intent_locked = true;
+                let mut any_intent_implicit = false;
+                let mut any_incoming_intent = false;
                 let mut any_uri_grant = false;
                 let mut any_live_in = false;
+                let mut phi_flag_inputs: Vec<IntentFlagFact> = Vec::new();
 
                 for &(pbb, iv) in &phi.incoming {
                     if !is_atom_set_sat(&f.blocks[pbb].path_atoms) {
@@ -132,7 +139,10 @@ pub(super) fn evaluate_function_ssa(
                     });
                     all_host_locked &= inf.str_val.url_host_locked;
                     all_intent_locked &= inf.str_val.intent_component_locked;
+                    any_intent_implicit |= inf.str_val.intent_is_implicit;
+                    any_incoming_intent |= inf.str_val.is_incoming_intent;
                     any_uri_grant |= inf.str_val.intent_has_uri_grant;
+                    phi_flag_inputs.push(inf.flag_fact);
                     merged.concrete_types.extend(inf.concrete_types.iter().cloned());
                     merged.fn_targets.extend(inf.fn_targets.iter().copied());
                     for cb in &inf.closures {
@@ -202,11 +212,14 @@ pub(super) fn evaluate_function_ssa(
                     }
                 }
                 if any_live_in {
+                    merged.flag_fact = IntentFlagFact::phi_join(&phi_flag_inputs, phi.is_sdk_branch);
                     merged.str_val = StrAbstractVal {
                         prefix: phi_prefix.unwrap_or_default(),
                         url_host_locked: all_host_locked,
                         intent_component_locked: all_intent_locked,
-                        intent_has_uri_grant: any_uri_grant,
+                        intent_is_implicit: any_intent_implicit && !all_intent_locked,
+                        is_incoming_intent: any_incoming_intent,
+                        intent_has_uri_grant: any_uri_grant || merged.flag_fact.has_any_uri_grant(),
                         intent_target_cls: if all_intent_locked { merged_target_cls } else { String::new() },
                         intent_extra_slots: merged_slots,
                     };
@@ -224,6 +237,120 @@ pub(super) fn evaluate_function_ssa(
                             is_const: true,
                             vuln_class_mask: 0,
                             char_danger_mask: CHAR_DANGER_NONE,
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::ConstFlag { dst, bits } => {
+                        facts[*dst] = SsaValFact {
+                            is_const: true,
+                            vuln_class_mask: 0,
+                            char_danger_mask: CHAR_DANGER_NONE,
+                            flag_fact: IntentFlagFact::exact(*bits),
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::FlagBitOp { dst, lhs, rhs, op } => {
+                        let lf = &facts[*lhs];
+                        let rf = &facts[*rhs];
+                        let ff = match op {
+                            FlagBitOp::Or => lf.flag_fact.bit_or(rf.flag_fact),
+                            FlagBitOp::And => lf.flag_fact.bit_and(rf.flag_fact),
+                            FlagBitOp::AndNot => lf.flag_fact.bit_clear(rf.flag_fact),
+                        };
+                        let mut origs = lf.origins.clone();
+                        origs.extend(rf.origins.iter().cloned());
+                        facts[*dst] = SsaValFact {
+                            is_const: lf.is_const && rf.is_const,
+                            origins: origs,
+                            guards: lf.guards & rf.guards,
+                            vuln_class_mask: lf.vuln_class_mask | rf.vuln_class_mask,
+                            char_danger_mask: lf.char_danger_mask | rf.char_danger_mask,
+                            flag_fact: ff,
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::FlagSdkJoin { dst, tv, fv } => {
+                        let tf = &facts[*tv];
+                        let ff_r = &facts[*fv];
+                        let mut origs = tf.origins.clone();
+                        origs.extend(ff_r.origins.iter().cloned());
+                        facts[*dst] = SsaValFact {
+                            is_const: tf.is_const && ff_r.is_const,
+                            origins: origs,
+                            guards: tf.guards & ff_r.guards,
+                            vuln_class_mask: tf.vuln_class_mask | ff_r.vuln_class_mask,
+                            char_danger_mask: tf.char_danger_mask | ff_r.char_danger_mask,
+                            flag_fact: IntentFlagFact::phi_join(&[tf.flag_fact, ff_r.flag_fact], true),
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::IncomingIntent { dst } => {
+                        let mut sv = StrAbstractVal::default();
+                        sv.is_incoming_intent = true;
+                        facts[*dst] = SsaValFact {
+                            is_const: false,
+                            str_val: sv,
+                            ..Default::default()
+                        };
+                    }
+                    IrInst::PendingIntentCheck {
+                        dst,
+                        intent_val,
+                        flags_val,
+                        compat_mutable,
+                        api_name,
+                        line,
+                    } => {
+                        let int_f = &facts[*intent_val];
+                        let flg_f = &facts[*flags_val];
+                        let is_imm = match compat_mutable {
+                            Some(false) => true,
+                            Some(true) => false,
+                            None => flg_f.flag_fact.is_effectively_immutable(),
+                        };
+                        let is_explicit = int_f.str_val.intent_component_locked;
+                        let is_implicit = !is_explicit
+                            && (int_f.str_val.intent_is_implicit || !int_f.origins.is_empty());
+                        if emit_side_effects && bb_is_feasible {
+                            any_sink_present = true;
+                            if is_imm || is_explicit {
+                                saw_safe_pending_intent = true;
+                            } else if is_implicit {
+                                saw_vuln_pending_intent = true;
+                                any_sink_saw_taint = true;
+                                any_sink_saw_unguarded_taint = true;
+                                let chain = vec![
+                                    IrWitnessStep {
+                                        symbol: f.symbol.clone(),
+                                        rel_path: f.rel_path.clone(),
+                                        line: *line,
+                                        role: "implicit_intent_init".to_string(),
+                                        detail: "constructs implicit Intent without explicit component/package lock".to_string(),
+                                    },
+                                    IrWitnessStep {
+                                        symbol: f.symbol.clone(),
+                                        rel_path: f.rel_path.clone(),
+                                        line: *line,
+                                        role: "sink".to_string(),
+                                        detail: format!("passes implicit Intent to `{api_name}` without `FLAG_IMMUTABLE`"),
+                                    },
+                                ];
+                                findings.push(build_finding(
+                                    f,
+                                    f,
+                                    SinkKind::IntentRedirect,
+                                    *line,
+                                    1,
+                                    false,
+                                    None,
+                                    "implicit_mutable_pending_intent_bitfield".to_string(),
+                                    Some("implicit_mutable_pending_intent"),
+                                    chain,
+                                ));
+                            }
+                        }
+                        facts[*dst] = SsaValFact {
+                            is_const: false,
                             ..Default::default()
                         };
                     }
@@ -321,6 +448,8 @@ pub(super) fn evaluate_function_ssa(
                                 prefix: String::new(),
                                 url_host_locked: false,
                                 intent_component_locked: *component_locked,
+                                intent_is_implicit: !*component_locked,
+                                is_incoming_intent: false,
                                 intent_has_uri_grant: false,
                                 intent_target_cls: target_cls.clone(),
                                 intent_extra_slots: slots,
@@ -352,16 +481,36 @@ pub(super) fn evaluate_function_ssa(
                         set_locked,
                         set_target_cls,
                         add_uri_grant,
+                        flag_mut,
                     } => {
                         let mut out_f = facts[*base].clone();
                         if let Some(lock_v) = set_locked {
                             out_f.str_val.intent_component_locked = *lock_v;
+                            out_f.str_val.intent_is_implicit = !*lock_v;
                         }
                         if let Some(tcls_new) = set_target_cls {
                             out_f.str_val.intent_target_cls = tcls_new.clone();
                         }
-                        if *add_uri_grant {
+                        if let Some((mop, fvid)) = flag_mut {
+                            let arg_ff = facts[*fvid].flag_fact;
+                            out_f.flag_fact = match mop {
+                                IntentFlagMutOp::SetFlags => IntentFlagFact::set_overwrite(arg_ff),
+                                IntentFlagMutOp::AddFlags => out_f.flag_fact.bit_or(arg_ff),
+                                IntentFlagMutOp::RemoveFlags => out_f.flag_fact.bit_clear(arg_ff),
+                            };
+                            out_f.str_val.intent_has_uri_grant = out_f.flag_fact.has_any_uri_grant();
+                        } else if *add_uri_grant {
+                            out_f.flag_fact = out_f.flag_fact.bit_or(IntentFlagFact::exact(IFLAG_GRANT_READ_URI));
                             out_f.str_val.intent_has_uri_grant = true;
+                        }
+                        if out_f.str_val.intent_has_uri_grant {
+                            if let Some(uri_slot) = out_f.str_val.intent_extra_slots.get("__DATA_URI__") {
+                                out_f.origins.extend(uri_slot.origins.iter().cloned());
+                                out_f.vuln_class_mask |= uri_slot.vuln_mask;
+                                out_f.char_danger_mask |= uri_slot.char_mask;
+                            }
+                        } else if flag_mut.is_some() && out_f.str_val.intent_component_locked {
+                            out_f.origins.clear();
                         }
                         if let Some(ev) = extra_val {
                             let ef = &facts[*ev];
@@ -512,6 +661,10 @@ pub(super) fn evaluate_function_ssa(
                                 out_f.str_val.url_host_locked = true;
                             } else if srcs.len() == 1 {
                                 out_f.str_val = f0.str_val.clone();
+                                out_f.flag_fact = f0.flag_fact;
+                            } else if srcs.len() >= 2 {
+                                let arm_ffs: Vec<IntentFlagFact> = srcs.iter().map(|&s| facts[s].flag_fact).collect();
+                                out_f.flag_fact = IntentFlagFact::phi_join(&arm_ffs, false);
                             }
                         }
                         let mut g_acc: Option<GuardMask> = None;
@@ -1027,6 +1180,45 @@ pub(super) fn evaluate_function_ssa(
                         let mut all_ret_host_locked = true;
                         let mut all_ret_intent_locked = true;
                         let mut any_ret_uri_grant = false;
+                        let mut callee_ret_flags: Vec<IntentFlagFact> = Vec::new();
+                        let mut any_ret_intent_implicit = false;
+                        for &(cfid_fl, is_jni_fl) in &callees {
+                            let ashift_fl = if is_jni_fl { 2usize } else { 0usize };
+                            let csum_fl = &summaries[cfid_fl];
+                            if csum_fl.ret_intent_is_implicit {
+                                any_ret_intent_implicit = true;
+                            }
+                            if csum_fl.has_ret_flag_summary {
+                                let mut cf = csum_fl.ret_flag_fact;
+                                for &rp in &csum_fl.ret_flag_or_params {
+                                    if rp >= ashift_fl {
+                                        if let Some(&av) = args.get(rp - ashift_fl) {
+                                            cf = cf.bit_or(facts[av].flag_fact);
+                                        }
+                                    }
+                                }
+                                callee_ret_flags.push(cf);
+                            }
+                            for &(pidx_f, pf_mut) in &csum_fl.normal_exit_param_flag_facts {
+                                if pidx_f >= ashift_fl {
+                                    if let Some(&av) = args.get(pidx_f - ashift_fl) {
+                                        facts[av].flag_fact = IntentFlagFact {
+                                            must_bits: (facts[av].flag_fact.must_bits & !pf_mut.cleared_bits) | pf_mut.must_bits,
+                                            may_bits: (facts[av].flag_fact.may_bits & !pf_mut.cleared_bits) | pf_mut.may_bits,
+                                            sdk_gated_immutable: facts[av].flag_fact.sdk_gated_immutable || pf_mut.sdk_gated_immutable,
+                                            cleared_bits: facts[av].flag_fact.cleared_bits | pf_mut.cleared_bits,
+                                        };
+                                        facts[av].str_val.intent_has_uri_grant = facts[av].flag_fact.has_any_uri_grant();
+                                    }
+                                }
+                            }
+                        }
+                        if !callee_ret_flags.is_empty() {
+                            ret_fact.flag_fact = IntentFlagFact::phi_join(&callee_ret_flags, false);
+                        }
+                        if any_ret_intent_implicit {
+                            ret_fact.str_val.intent_is_implicit = true;
+                        }
 
                         for &(cfid_cb, is_jni_cb) in &callees {
                             let ashift_cb = if is_jni_cb { 2usize } else { 0usize };
@@ -1802,13 +1994,13 @@ pub(super) fn evaluate_function_ssa(
                                 && had_no_resolved_callee
                                 && matches!(
                                     receiver_type_hint.rsplit('.').next().unwrap_or(receiver_type_hint),
-                                    "File" | "StringBuilder" | "StringBuffer" | "String" | "URI" | "URL"
+                                    "File" | "StringBuilder" | "StringBuffer" | "String" | "URI" | "URL" | "ClipData" | "Item"
                                 );
                             if ret_fact.origins.is_empty()
                                 && (is_jdk_wrapper_ctor
                                     || matches!(
                                         callee_name.as_str(),
-                                        "of" | "ofNullable" | "asList" | "singletonList" | "singleton" | "unmodifiableList" | "just" | "completedFuture" | "valueOf" | "fromJson" | "readValue" | "format"
+                                        "of" | "ofNullable" | "asList" | "singletonList" | "singleton" | "unmodifiableList" | "just" | "completedFuture" | "valueOf" | "fromJson" | "readValue" | "format" | "getUriForFile" | "fromFile" | "withAppendedPath" | "newRawUri" | "newUri"
                                     ))
                             {
                                 for &av in args {
@@ -1900,6 +2092,69 @@ pub(super) fn evaluate_function_ssa(
                                     sink_kind: Some(*kind),
                                     in_branch_guard: false,
                                 });
+                            }
+                        }
+                        if *kind == SinkKind::IntentRedirect && bb_is_feasible {
+                            let has_uri_grant = tf.flag_fact.has_any_uri_grant() || tf.str_val.intent_has_uri_grant;
+                            if sink_api == "setResult" && tf.str_val.is_incoming_intent {
+                                if tf.flag_fact.cleared_read_uri_grant() {
+                                    verified_fn_guards |= GUARD_URI_GRANT_CLEARED;
+                                }
+                                continue;
+                            }
+                            if tf.flag_fact.cleared_read_uri_grant() && !has_uri_grant {
+                                verified_fn_guards |= GUARD_URI_GRANT_CLEARED;
+                            }
+                            let has_ext_taint = !tf.is_const
+                                && tf
+                                    .origins
+                                    .iter()
+                                    .any(|o| matches!(o, Origin::DirectSource(_, _) | Origin::IntentExtra(_)));
+                            if has_uri_grant && !has_ext_taint && !tf.str_val.is_incoming_intent {
+                                saw_benign_uri_grant_picker = true;
+                            } else if has_uri_grant && has_ext_taint && (tf.guards & GUARD_CALLER_AUTH) == 0 {
+                                saw_tainted_uri_grant_redirect = true;
+                                any_sink_saw_taint = true;
+                                any_sink_saw_unguarded_taint = true;
+                                for o in &tf.origins {
+                                    if let Origin::DirectSource(slbl, sline) = o {
+                                        let chain = vec![
+                                            IrWitnessStep {
+                                                symbol: f.symbol.clone(),
+                                                rel_path: f.rel_path.clone(),
+                                                line: *sline,
+                                                role: "entry_source".to_string(),
+                                                detail: format!("untrusted URI/Intent source `{slbl}`"),
+                                            },
+                                            IrWitnessStep {
+                                                symbol: f.symbol.clone(),
+                                                rel_path: f.rel_path.clone(),
+                                                line: *line,
+                                                role: "sink".to_string(),
+                                                detail: format!("grants URI permission via `{sink_api}` with active `FLAG_GRANT_*_URI_PERMISSION` bitmask"),
+                                            },
+                                        ];
+                                        findings.push(build_finding(
+                                            f,
+                                            f,
+                                            SinkKind::IntentRedirect,
+                                            *line,
+                                            1,
+                                            false,
+                                            None,
+                                            "tainted_uri_grant_redirect_bitfield".to_string(),
+                                            Some("android_intent_grant_uri_redirect"),
+                                            chain,
+                                        ));
+                                        break;
+                                    }
+                                }
+                                if sink_api == "setResult" {
+                                    continue;
+                                }
+                            }
+                            if sink_api == "setResult" {
+                                continue;
                             }
                         }
                         if tf.is_const || tf.origins.is_empty() {
@@ -2020,6 +2275,12 @@ pub(super) fn evaluate_function_ssa(
     // Build modular `FuncSummary` from converged SSA `facts`!
     if !any_sink_saw_unguarded_taint && pending_selective_guards != GUARD_NONE {
         verified_fn_guards |= pending_selective_guards;
+    }
+    if saw_safe_pending_intent && !saw_vuln_pending_intent {
+        verified_fn_guards |= GUARD_PI_IMMUTABLE;
+    }
+    if saw_benign_uri_grant_picker && !saw_tainted_uri_grant_redirect {
+        verified_fn_guards |= GUARD_URI_GRANT_BENIGN_PICKER;
     }
 
 
