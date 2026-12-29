@@ -944,5 +944,249 @@ export class SysClient {
                 self.assertEqual(by_name[safe_m].logic_verdict["explicit_violations"], [], msg=safe_m)
 
 
+
+    def test_k4_manifest_vs_latent_dunder_all_and_pure_slots_disproof(self) -> None:
+        """Verify K4 MANIFEST_VIOLATED vs LATENT_VIOLATED stratification (__all__ / ESM export) & pure-__slots__ disproof."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "k4_repo"
+            out = Path(td) / "out"
+            root.mkdir(parents=True)
+
+            (root / "git_cmd.py").write_text(
+                """
+import subprocess
+
+__all__ = ("PublicGitService",)
+
+
+def dict_to_slots_helper(self, state_map, excluded=()):
+    for k, v in state_map.items():
+        setattr(self, k, v)
+    for k in excluded:
+        setattr(self, k, None)
+
+
+def unexported_latent_eval(raw_expr: str):
+    return eval(raw_expr)
+
+
+def _private_reachable_clone(repo_url: str):
+    return subprocess.Popen(["git", "clone", repo_url])
+
+
+class PublicGitService:
+    __slots__ = ("_working_dir", "_git_options")
+
+    def __setstate__(self, d):
+        dict_to_slots_helper(self, d, excluded=("_git_options",))
+
+    def clone_from_public(self, url: str):
+        return _private_reachable_clone(url)
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            (root / "esm_mod.ts").write_text(
+                """
+import { execSync } from 'child_process';
+
+function _deadInternalExec(cmd: string) {
+  return execSync(`sh -c ${cmd}`);
+}
+
+export function publicRun(cmd: string) {
+  return _reachableInternalExec(cmd);
+}
+
+function _reachableInternalExec(c: string) {
+  return execSync(`sh -c ${c}`);
+}
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            rc = cli_main(["--sources", str(root), "--out-dir", str(out), "--export-sarif", "--no-git-churn"])
+            self.assertEqual(rc, 0)
+
+            nodes = json.loads((out / "nodes.json").read_text(encoding="utf-8"))
+            summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+            sarif = json.loads((out / "report.sarif.json").read_text(encoding="utf-8"))
+            by_name = {n["method_name"]: n for n in nodes}
+
+            # 1. Closed-world pure-`__slots__` + `__setstate__` helper excluded from `__all__` -> SATISFIED (`slot_safe`)
+            self.assertEqual(by_name["dict_to_slots_helper"]["logic_verdict"]["status"], "SATISFIED")
+            self.assertEqual(by_name["dict_to_slots_helper"]["logic_verdict"]["k4_status"], "SATISFIED")
+            self.assertIn("slot_safe", by_name["dict_to_slots_helper"]["context"]["ir_ssa_verified_guards"])
+
+            # 2. Private helpers transitively reachable from public `__all__` / `export` APIs -> MANIFEST_VIOLATED
+            self.assertEqual(by_name["_private_reachable_clone"]["logic_verdict"]["status"], "VIOLATED")
+            self.assertEqual(by_name["_private_reachable_clone"]["logic_verdict"]["k4_status"], "MANIFEST_VIOLATED")
+            self.assertEqual(by_name["_reachableInternalExec"]["logic_verdict"]["status"], "VIOLATED")
+            self.assertEqual(by_name["_reachableInternalExec"]["logic_verdict"]["k4_status"], "MANIFEST_VIOLATED")
+
+            # 3. Unexported helpers NOT reachable from any public API -> LATENT_VIOLATED (K3 projects to UNPROVEN)
+            self.assertEqual(by_name["unexported_latent_eval"]["logic_verdict"]["status"], "UNPROVEN")
+            self.assertEqual(by_name["unexported_latent_eval"]["logic_verdict"]["k4_status"], "LATENT_VIOLATED")
+            self.assertIn("python_code_eval", by_name["unexported_latent_eval"]["logic_verdict"]["latent_violations"])
+            self.assertEqual(by_name["unexported_latent_eval"]["logic_verdict"]["explicit_violations"], [])
+
+            self.assertEqual(by_name["_deadInternalExec"]["logic_verdict"]["status"], "UNPROVEN")
+            self.assertEqual(by_name["_deadInternalExec"]["logic_verdict"]["k4_status"], "LATENT_VIOLATED")
+
+            # 4. Ranking calibration: MANIFEST_VIOLATED > LATENT_VIOLATED > SATISFIED
+            self.assertGreater(
+                by_name["_private_reachable_clone"]["priority_score"],
+                by_name["unexported_latent_eval"]["priority_score"] + 10.0,
+            )
+            self.assertGreater(
+                by_name["unexported_latent_eval"]["priority_score"],
+                by_name["dict_to_slots_helper"]["priority_score"] + 15.0,
+            )
+
+            # 5. Summary K4 distribution & SARIF ledger export
+            k4_dist = summary["theory"]["logic_k4_distribution"]
+            self.assertGreaterEqual(k4_dist.get("MANIFEST_VIOLATED", 0), 2)
+            self.assertGreaterEqual(k4_dist.get("LATENT_VIOLATED", 0), 2)
+            sarif_by_sym = {
+                r["properties"]["hnuhound_ledger"]["symbol"]: r["properties"]["hnuhound_ledger"]
+                for r in sarif["runs"][0]["results"]
+            }
+            self.assertEqual(sarif_by_sym["git_cmd::unexported_latent_eval"]["k4_status"], "LATENT_VIOLATED")
+            self.assertIn("python_code_eval", sarif_by_sym["git_cmd::unexported_latent_eval"]["latent_violations"])
+
+    def test_k4_pure_slots_rejects_inherited_dict_base_class(self) -> None:
+        """Soundness check: subclass with `__slots__` inheriting from a non-slot repo base class still has `__dict__`."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "inh_slots"
+            root.mkdir(parents=True)
+
+            (root / "models.py").write_text(
+                """
+__all__ = ("ChildWithInheritedDict",)
+
+
+def apply_state(self, state):
+    for k, v in state.items():
+        setattr(self, k, v)
+
+
+class BaseWithDict:
+    def helper(self):
+        return 1
+
+
+class ChildWithInheritedDict(BaseWithDict):
+    __slots__ = ("only_slot",)
+
+    def __setstate__(self, state):
+        apply_state(self, state)
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+            # Must NOT receive `slot_safe` because `BaseWithDict` has no `__slots__`!
+            self.assertNotEqual(by_name["apply_state"].logic_verdict["status"], "SATISFIED")
+            self.assertEqual(by_name["apply_state"].logic_verdict["k4_status"], "LATENT_VIOLATED")
+
+    def test_pinpoint_atomic_path_constraints_python_and_js(self) -> None:
+        """Verify flow-sensitive Pinpoint P(C) ∩ N(C) != ∅ dead-branch pruning & reassignment invalidation."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "pinpoint_repo"
+            root.mkdir(parents=True)
+
+            (root / "py_paths.py").write_text(
+                """
+import os
+
+
+def correlated_bool_alias_infeasible(role: str, expr: str):
+    is_guest = (role == "guest")
+    if is_guest:
+        return None
+    if role == "guest":
+        return eval(expr)
+    return "ok"
+
+
+def numeric_bound_infeasible(count: int, cmd: str):
+    if count >= 10:
+        raise ValueError("too large")
+    if count > 20:
+        return os.system(cmd)
+    return 0
+
+
+def dominated_eq_collapses_to_const(subcmd: str):
+    if subcmd != "status":
+        return 1
+    return os.system(subcmd)
+
+
+def reassigned_var_stays_manifest_violated(mode: str, untrusted: str):
+    if mode != "safe":
+        return None
+    mode = untrusted
+    if mode != "safe":
+        return eval(mode)
+    return None
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            (root / "js_paths.js").write_text(
+                """
+const { execSync } = require("child_process");
+
+function jsCorrelatedDeadBranch(role, cmd) {
+  const isUntrusted = role === "guest";
+  if (isUntrusted) return null;
+  if (role === "guest") {
+    return execSync(`run ${cmd}`);
+  }
+  return "safe";
+}
+
+function jsReassignedLiveBranch(role, nextRole, cmd) {
+  if (role === "guest") return null;
+  role = nextRole;
+  if (role === "guest") {
+    return execSync(`run ${cmd}`);
+  }
+  return "done";
+}
+
+module.exports = { jsCorrelatedDeadBranch, jsReassignedLiveBranch };
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            for safe_fn in (
+                "correlated_bool_alias_infeasible",
+                "numeric_bound_infeasible",
+                "dominated_eq_collapses_to_const",
+                "jsCorrelatedDeadBranch",
+            ):
+                self.assertEqual(by_name[safe_fn].logic_verdict["status"], "SATISFIED", msg=safe_fn)
+                self.assertEqual(by_name[safe_fn].logic_verdict["k4_status"], "SATISFIED", msg=safe_fn)
+
+            for vuln_fn in (
+                "reassigned_var_stays_manifest_violated",
+                "jsReassignedLiveBranch",
+            ):
+                self.assertEqual(by_name[vuln_fn].logic_verdict["status"], "VIOLATED", msg=vuln_fn)
+                self.assertEqual(by_name[vuln_fn].logic_verdict["k4_status"], "MANIFEST_VIOLATED", msg=vuln_fn)
+
+
 if __name__ == "__main__":
+
     unittest.main()

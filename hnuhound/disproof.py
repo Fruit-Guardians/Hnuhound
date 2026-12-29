@@ -355,6 +355,7 @@ def compute_infeasibility_disproofs(
             )
             if not viols:
                 n.logic_verdict["status"] = "SATISFIED"
+                n.logic_verdict["k4_status"] = "SATISFIED"
                 n.shapley_attribution.pop("violation:sql_string_concat", None)
                 disproof_llrs.setdefault(n.node_id, {})["hoare_k3_override"] = -1.35
         disproof_llrs.setdefault(n.node_id, {})["constant_callers"] = -1.15
@@ -378,6 +379,7 @@ def compute_infeasibility_disproofs(
                 )
                 if not viols:
                     n.logic_verdict["status"] = "SATISFIED"
+                    n.logic_verdict["k4_status"] = "SATISFIED"
                     n.shapley_attribution.pop("violation:java_xxe_insecure_factory", None)
                     disproof_llrs.setdefault(n.node_id, {})["hoare_k3_override"] = -1.35
             disproof_llrs.setdefault(n.node_id, {})["xxe_caller_root_tag_wrapped"] = -1.65

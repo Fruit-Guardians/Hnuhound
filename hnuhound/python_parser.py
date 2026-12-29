@@ -260,16 +260,34 @@ def _filter_python_signals(code: str, *, active_signal_mask: int | None = None) 
     return signals
 
 
-def _extract_module_exports(tree: ast.Module) -> set[str]:
-    exports: set[str] = set()
+_PY_PROTOCOL_HOOK_DUNDERS: frozenset[str] = frozenset(
+    {
+        "__setstate__", "__getstate__", "__reduce__", "__reduce_ex__",
+        "__repr__", "__str__", "__hash__", "__del__", "__sizeof__",
+        "__copy__", "__deepcopy__", "__dir__",
+    }
+)
+
+
+def _extract_module_exports(tree: ast.Module) -> set[str] | None:
+    """Return static `__all__` symbol set if explicitly defined with string literals, else `None`."""
+    exports: set[str] | None = None
     for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for tgt in stmt.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "__all__":
-                    if isinstance(stmt.value, (ast.List, ast.Tuple, ast.Set)):
-                        for elt in stmt.value.elts:
-                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                exports.add(elt.value)
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            tgts = (
+                stmt.targets if isinstance(stmt, ast.Assign)
+                else ([stmt.target] if getattr(stmt, "target", None) is not None else [])
+            )
+            if any(isinstance(t, ast.Name) and t.id == "__all__" for t in tgts):
+                val = stmt.value
+                if isinstance(val, (ast.List, ast.Tuple, ast.Set)) and all(
+                    isinstance(e, ast.Constant) and isinstance(e.value, str) for e in val.elts
+                ):
+                    if exports is None:
+                        exports = set()
+                    exports.update(e.value for e in val.elts if isinstance(e, ast.Constant) and isinstance(e.value, str))
+                else:
+                    return None
     return exports
 
 
@@ -315,7 +333,14 @@ def parse_python_file(
         has_guard = bool(PYTHON_GUARD_CHECK_RE.search(code))
         is_web_entry = bool(_PY_WEB_ENTRY_DECORATOR_RE.search(code))
         has_auth_decorator = bool(_PY_AUTH_DECORATOR_RE.search(code))
-        is_exported = (fn_node.name in exports) or (not fn_node.name.startswith("_") and not class_name)
+        if fn_node.name in _PY_PROTOCOL_HOOK_DUNDERS:
+            is_exported = False
+        elif class_name:
+            cls_exported = (not class_name.startswith("_")) and (exports is None or class_name in exports)
+            meth_public = (not fn_node.name.startswith("_")) or fn_node.name in {"__init__", "__new__", "__call__"}
+            is_exported = cls_exported and meth_public
+        else:
+            is_exported = (not fn_node.name.startswith("_")) and (exports is None or fn_node.name in exports)
         if has_auth_decorator:
             has_guard = True
             if "access_control_gate" not in signals:

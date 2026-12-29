@@ -22,7 +22,7 @@ KERNEL_VERSION = "comparator_v1"
 VALID_ROLES = frozenset({"sink", "sanitizer", "validator", "numeric_coercion", "passthrough"})
 VALID_GUARDS = frozenset({
     "path", "host", "escape", "auth", "proto",
-    "opt_safe", "opt_nodash", "opt_path_anchored", "opt_flags", "opt_proto",
+    "opt_safe", "opt_nodash", "opt_path_anchored", "opt_flags", "opt_proto", "slot_safe", "latent_boundary", "infeasible_path",
     "opt_flags:git", "opt_flags:tar", "opt_flags:rsync", "opt_flags:curl",
     "opt_flags:ssh", "opt_flags:scp", "opt_flags:find",
 })

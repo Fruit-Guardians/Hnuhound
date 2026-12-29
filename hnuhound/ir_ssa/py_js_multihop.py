@@ -83,6 +83,7 @@ class _IrCall:
     arg_is_const: list[bool]  # positional argument constant flags
     line: int
     kw_args: dict[str, tuple[set[str], bool]] = field(default_factory=dict)  # kw_name -> (vars, is_const)
+    arg0_is_self: bool = False
 
 
 def _align_call_arg(
@@ -329,6 +330,10 @@ class _IrFunc:
     elem_to_collection: dict[str, str] = field(default_factory=dict)
     cwe88_sinks: list[_Cwe88Sink] = field(default_factory=list)
     has_js_git_task_spread: bool = False
+    is_protocol_hook: bool = False
+    dynamic_setattr_param0: bool = False
+    has_own_pure_slots: bool = False
+    infeasible_sink_pruned: bool = False
 
 
 @dataclass(slots=True)
@@ -541,6 +546,7 @@ def _py_extract_calls(node: ast.AST | None) -> list[_IrCall]:
                 else:
                     arg_vars.append(_py_collect_names(kw.value))
                     arg_const.append(_py_is_const_node(kw.value))
+        a0_self = bool(sub.args and isinstance(sub.args[0], ast.Name) and sub.args[0].id in {"self", "cls"})
         calls.append(
             _IrCall(
                 raw_callee=raw,
@@ -550,9 +556,195 @@ def _py_extract_calls(node: ast.AST | None) -> list[_IrCall]:
                 arg_is_const=arg_const,
                 line=getattr(sub, "lineno", 1),
                 kw_args=kw_map,
+                arg0_is_self=a0_self,
             )
         )
     return calls
+
+
+# ---------------------------------------------------------------------------
+# Pinpoint Atomic Path-Constraint Conflict Pruning (`P(C) ∩ N(C) != ∅`)
+# ---------------------------------------------------------------------------
+
+_PY_PROTOCOL_HOOK_DUNDERS: frozenset[str] = frozenset(
+    {
+        "__setstate__", "__getstate__", "__reduce__", "__reduce_ex__",
+        "__repr__", "__str__", "__hash__", "__del__", "__sizeof__",
+        "__copy__", "__deepcopy__", "__dir__",
+    }
+)
+
+
+def _atom_mentions_var(atom: str, var_name: str) -> bool:
+    parts = atom.split(":", 2)
+    return len(parts) >= 2 and parts[1] == var_name
+
+
+def _purge_atoms_for_var(atoms: set[str], var_name: str) -> set[str]:
+    return {a for a in atoms if not _atom_mentions_var(a, var_name)}
+
+
+def _atoms_conflict(pos_atoms: set[str], neg_atoms: set[str]) -> bool:
+    """Return True iff `P(C)` and `N(C)` are mutually contradictory (infeasible path)."""
+    if pos_atoms & neg_atoms:
+        return True
+
+    eq_by_var: dict[str, set[str]] = {}
+    in_by_var: dict[str, list[set[str]]] = {}
+    lb_by_var: dict[str, int] = {}
+    ub_by_var: dict[str, int] = {}
+
+    for a in pos_atoms:
+        parts = a.split(":", 2)
+        if len(parts) < 3:
+            continue
+        kind, v, payload = parts[0], parts[1], parts[2]
+        if kind == "eq":
+            eq_by_var.setdefault(v, set()).add(payload)
+            try:
+                iv = int(payload)
+                lb_by_var[v] = max(lb_by_var.get(v, iv), iv)
+                ub_by_var[v] = min(ub_by_var.get(v, iv), iv)
+            except ValueError:
+                pass
+        elif kind == "in":
+            in_by_var.setdefault(v, []).append(set(payload.split("|")))
+        elif kind == "ge":
+            iv = int(payload)
+            lb_by_var[v] = max(lb_by_var.get(v, iv), iv)
+        elif kind == "le":
+            iv = int(payload)
+            ub_by_var[v] = min(ub_by_var.get(v, iv), iv)
+
+    for a in neg_atoms:
+        parts = a.split(":", 2)
+        if len(parts) < 3:
+            continue
+        kind, v, payload = parts[0], parts[1], parts[2]
+        if kind == "ge":
+            # `not (v >= k)` <=> `v <= k - 1`
+            iv = int(payload) - 1
+            ub_by_var[v] = min(ub_by_var.get(v, iv), iv)
+        elif kind == "le":
+            # `not (v <= k)` <=> `v >= k + 1`
+            iv = int(payload) + 1
+            lb_by_var[v] = max(lb_by_var.get(v, iv), iv)
+
+    for v, eqs in eq_by_var.items():
+        if len(eqs) >= 2:
+            return True
+        only_val = next(iter(eqs))
+        for allowed in in_by_var.get(v, ()):
+            if only_val not in allowed:
+                return True
+
+    for v, sets_list in in_by_var.items():
+        if len(sets_list) >= 2:
+            inter = set(sets_list[0])
+            for s in sets_list[1:]:
+                inter &= s
+            if not inter:
+                return True
+
+    for v in set(lb_by_var) & set(ub_by_var):
+        if lb_by_var[v] > ub_by_var[v]:
+            return True
+
+    return False
+
+
+def _py_extract_path_atoms(
+    test: ast.AST,
+    bool_aliases: dict[str, tuple[set[str], set[str]]] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return `(req_pos, req_neg)` atomic predicates required for `test` to hold."""
+    bmap = bool_aliases or {}
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        p, n = _py_extract_path_atoms(test.operand, bmap)
+        return n, p
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        pos_all: set[str] = set()
+        neg_all: set[str] = set()
+        for val in test.values:
+            p, n = _py_extract_path_atoms(val, bmap)
+            pos_all |= p
+            neg_all |= n
+        return pos_all, neg_all
+    if isinstance(test, ast.Name):
+        if test.id in bmap:
+            return set(bmap[test.id][0]), set(bmap[test.id][1])
+        return {f"truthy:{test.id}"}, set()
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
+        op = test.ops[0]
+        lhs, rhs = test.left, test.comparators[0]
+        if isinstance(lhs, ast.Name):
+            v = lhs.id
+            if isinstance(rhs, ast.Constant) and isinstance(rhs.value, (str, int, bool)) and not isinstance(rhs.value, float):
+                crepr = repr(rhs.value) if not isinstance(rhs.value, int) or isinstance(rhs.value, bool) else str(rhs.value)
+                if isinstance(op, (ast.Eq, ast.Is)):
+                    return {f"eq:{v}:{crepr}"}, set()
+                if isinstance(op, (ast.NotEq, ast.IsNot)):
+                    return set(), {f"eq:{v}:{crepr}"}
+                if isinstance(rhs.value, int) and not isinstance(rhs.value, bool):
+                    iv = rhs.value
+                    if isinstance(op, ast.GtE):
+                        return {f"ge:{v}:{iv}"}, set()
+                    if isinstance(op, ast.Lt):
+                        return set(), {f"ge:{v}:{iv}"}
+                    if isinstance(op, ast.LtE):
+                        return {f"le:{v}:{iv}"}, set()
+                    if isinstance(op, ast.Gt):
+                        return set(), {f"le:{v}:{iv}"}
+            elif isinstance(rhs, ast.Constant) and rhs.value is None:
+                if isinstance(op, (ast.Is, ast.Eq)):
+                    return {f"eq:{v}:None"}, set()
+                if isinstance(op, (ast.IsNot, ast.NotEq)):
+                    return set(), {f"eq:{v}:None"}
+            elif isinstance(rhs, (ast.Tuple, ast.List, ast.Set)) and rhs.elts and all(
+                isinstance(e, ast.Constant) and isinstance(e.value, (str, int)) for e in rhs.elts
+            ):
+                toks = sorted(repr(e.value) if isinstance(e.value, str) else str(e.value) for e in rhs.elts)
+                joined = "|".join(toks)
+                if isinstance(op, ast.In):
+                    return {f"in:{v}:{joined}"}, set()
+                if isinstance(op, ast.NotIn):
+                    return set(), {f"in:{v}:{joined}"}
+    if isinstance(test, ast.Call):
+        fn = _py_dotted_name(test.func)
+        bare = fn.rsplit(".", 1)[-1]
+        if fn == "isinstance" and len(test.args) >= 2 and isinstance(test.args[0], ast.Name):
+            tsrc = ast.unparse(test.args[1]) if hasattr(ast, "unparse") else ""
+            if tsrc:
+                return {f"isinstance:{test.args[0].id}:{tsrc}"}, set()
+        if bare == "startswith" and isinstance(test.func, ast.Attribute) and isinstance(test.func.value, ast.Name) and test.args:
+            a0 = test.args[0]
+            if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                return {f"startswith:{test.func.value.id}:{a0.value}"}, set()
+    return set(), set()
+
+
+def _py_block_contains_any_sink(
+    stmts: list[ast.stmt],
+    *,
+    local_str_consts: dict[str, str],
+    local_const_names: set[str],
+    fn_kwarg_name: str,
+) -> bool:
+    mod_wrap = ast.Module(body=stmts, type_ignores=[])
+    for sub in ast.walk(mod_wrap):
+        if isinstance(sub, ast.Call):
+            if _py_classify_sink_call(sub) is not None:
+                return True
+            if _py_extract_cwe88_sink(
+                sub,
+                local_str_consts=local_str_consts,
+                local_const_names=local_const_names,
+                fn_kwarg_name=fn_kwarg_name,
+            ) is not None:
+                return True
+            if _py_dotted_name(sub.func) in {"setattr", "builtins.setattr"}:
+                return True
+    return False
 
 
 def _py_classify_sink_call(
@@ -1243,8 +1435,12 @@ def _lower_python_file(
     mod_key = _py_module_key_from_rel(rel_path)
     mod_stem = Path(rel_path).stem
 
-    # 1. Collect module-level imports
+    # 1. Collect module-level imports, explicit static `__all__`, and pure-`__slots__` classes
     imports_map: dict[str, tuple[str, str]] = {}
+    module_dunder_all: set[str] | None = None
+    dunder_all_dynamic = False
+    file_pure_slots_classes: set[str] = set()
+
     for stmt in tree.body:
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
@@ -1257,6 +1453,36 @@ def _lower_python_file(
                     continue
                 asname = alias.asname or alias.name
                 imports_map[asname] = (target_mod, alias.name)
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and not dunder_all_dynamic:
+            tgts = (
+                stmt.targets if isinstance(stmt, ast.Assign)
+                else ([stmt.target] if getattr(stmt, "target", None) is not None else [])
+            )
+            if any(isinstance(t, ast.Name) and t.id == "__all__" for t in tgts):
+                v_all = stmt.value
+                if isinstance(v_all, (ast.List, ast.Tuple, ast.Set)) and all(
+                    isinstance(e, ast.Constant) and isinstance(e.value, str) for e in v_all.elts
+                ):
+                    if module_dunder_all is None:
+                        module_dunder_all = set()
+                    module_dunder_all.update(e.value for e in v_all.elts if isinstance(e, ast.Constant) and isinstance(e.value, str))
+                else:
+                    dunder_all_dynamic = True
+                    module_dunder_all = None
+        elif isinstance(stmt, ast.ClassDef):
+            for c_item in stmt.body:
+                if isinstance(c_item, (ast.Assign, ast.AnnAssign)):
+                    c_tgts = c_item.targets if isinstance(c_item, ast.Assign) else ([c_item.target] if c_item.target else [])
+                    if any(isinstance(ct, ast.Name) and ct.id == "__slots__" for ct in c_tgts):
+                        sv = c_item.value
+                        if isinstance(sv, ast.Constant) and isinstance(sv.value, str) and sv.value != "__dict__":
+                            file_pure_slots_classes.add(stmt.name)
+                        elif isinstance(sv, (ast.Tuple, ast.List, ast.Set)) and all(
+                            isinstance(e, ast.Constant) and isinstance(e.value, str) for e in sv.elts
+                        ):
+                            slot_names = {e.value for e in sv.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+                            if "__dict__" not in slot_names:
+                                file_pure_slots_classes.add(stmt.name)
 
     funcs: list[_IrFunc] = []
 
@@ -1321,8 +1547,35 @@ def _lower_python_file(
         local_str_consts: dict[str, str] = {}
         local_const_names: set[str] = set()
         local_built_flag_lists: set[str] = set()
+        bool_aliases: dict[str, tuple[set[str], set[str]]] = {}
+        dyn_setattr_p0 = False
+        pruned_dead_sink = False
+        first_raw_arg = raw_args[0] if raw_args else ""
 
-        def _walk_block(block: list[ast.stmt]) -> None:
+        def _invalidate_var_constraints(vname: str, p_atoms: set[str], n_atoms: set[str]) -> None:
+            p_keep = _purge_atoms_for_var(p_atoms, vname)
+            n_keep = _purge_atoms_for_var(n_atoms, vname)
+            p_atoms.clear()
+            p_atoms.update(p_keep)
+            n_atoms.clear()
+            n_atoms.update(n_keep)
+            bool_aliases.pop(vname, None)
+            for bk in list(bool_aliases.keys()):
+                bp, bn = bool_aliases[bk]
+                if any(_atom_mentions_var(a, vname) for a in (bp | bn)):
+                    bool_aliases.pop(bk, None)
+
+        def _promote_eq_in_atoms_to_const(new_pos: set[str], ln_here: int) -> None:
+            for a in new_pos:
+                parts = a.split(":", 2)
+                if len(parts) == 3 and parts[0] in {"eq", "in"}:
+                    v_c = parts[1]
+                    if v_c and parts[2] != "None":
+                        local_const_names.add(v_c)
+                        ir_stmts.append(_AssignStmt(target=v_c, line=ln_here, is_const=True))
+
+        def _walk_block(block: list[ast.stmt], pos_atoms: set[str], neg_atoms: set[str]) -> None:
+            nonlocal dyn_setattr_p0, pruned_dead_sink
             for st in block:
                 ln = getattr(st, "lineno", start_ln)
                 if isinstance(st, (ast.Assign, ast.AnnAssign)):
@@ -1400,7 +1653,11 @@ def _lower_python_file(
                         evars = _py_collect_names(val)
                         calls = _py_extract_calls(val)
                         s_guards, origs = _py_inline_sanitizer_guards(val)
+                        p_val_atoms, n_val_atoms = _py_extract_path_atoms(val, bool_aliases)
                         for tn in tgt_names:
+                            _invalidate_var_constraints(tn, pos_atoms, neg_atoms)
+                            if (p_val_atoms or n_val_atoms) and not isinstance(val, ast.Name):
+                                bool_aliases[tn] = (p_val_atoms, n_val_atoms)
                             if origs:
                                 alias_origins[tn] = set(origs)
                             elif len(evars) == 1 and not is_c:
@@ -1422,6 +1679,7 @@ def _lower_python_file(
                 elif isinstance(st, ast.AugAssign):
                     if isinstance(st.target, ast.Name):
                         tn = st.target.id
+                        _invalidate_var_constraints(tn, pos_atoms, neg_atoms)
                         ir_stmts.append(
                             _AssignStmt(
                                 target=tn,
@@ -1436,6 +1694,16 @@ def _lower_python_file(
 
                 elif isinstance(st, ast.Expr):
                     if isinstance(st.value, ast.Call):
+                        if (
+                            not is_method
+                            and first_raw_arg
+                            and _py_dotted_name(st.value.func) in {"setattr", "builtins.setattr"}
+                            and len(st.value.args) >= 2
+                            and isinstance(st.value.args[0], ast.Name)
+                            and st.value.args[0].id == first_raw_arg
+                            and not _py_is_const_node(st.value.args[1])
+                        ):
+                            dyn_setattr_p0 = True
                         c88 = _py_extract_cwe88_sink(
                             st.value,
                             local_str_consts=local_str_consts,
@@ -1454,20 +1722,65 @@ def _lower_python_file(
                                 ir_stmts.append(_CallStmt(line=c.line, call=c))
 
                 elif isinstance(st, ast.If):
+                    req_p, req_n = _py_extract_path_atoms(st.test, bool_aliases)
+                    else_p, else_n = set(req_n), set(req_p)
+                    then_pos, then_neg = (pos_atoms | req_p), (neg_atoms | req_n)
+                    else_pos, else_neg = (pos_atoms | else_p), (neg_atoms | else_n)
+                    then_dead = _atoms_conflict(then_pos, then_neg)
+                    else_dead = _atoms_conflict(else_pos, else_neg)
+
                     if _py_body_Always_Exits(st.body) and not st.orelse:
-                        _walk_block(st.body)
-                        gv, dm, pc = _py_extract_cond_guards(st.test, negated=True, alias_origins=alias_origins)
-                        if gv or dm or pc:
-                            ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+                        if then_dead:
+                            if _py_block_contains_any_sink(
+                                st.body,
+                                local_str_consts=local_str_consts,
+                                local_const_names=local_const_names,
+                                fn_kwarg_name=kwarg_name,
+                            ):
+                                pruned_dead_sink = True
+                        else:
+                            _walk_block(st.body, set(then_pos), set(then_neg))
+                            pos_atoms |= else_p
+                            neg_atoms |= else_n
+                            _promote_eq_in_atoms_to_const(else_p, ln)
+                            gv, dm, pc = _py_extract_cond_guards(st.test, negated=True, alias_origins=alias_origins)
+                            if gv or dm or pc:
+                                ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
                     else:
-                        gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
-                        if gv or dm or pc:
-                            ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
-                        _walk_block(st.body)
+                        if then_dead:
+                            if _py_block_contains_any_sink(
+                                st.body,
+                                local_str_consts=local_str_consts,
+                                local_const_names=local_const_names,
+                                fn_kwarg_name=kwarg_name,
+                            ):
+                                pruned_dead_sink = True
+                        else:
+                            gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
+                            if gv or dm or pc:
+                                ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+                            saved_consts = set(local_const_names)
+                            _promote_eq_in_atoms_to_const(req_p, ln)
+                            _walk_block(st.body, set(then_pos), set(then_neg))
+                            local_const_names.clear()
+                            local_const_names.update(saved_consts)
                         if st.orelse:
-                            _walk_block(st.orelse)
+                            if else_dead:
+                                if _py_block_contains_any_sink(
+                                    st.orelse,
+                                    local_str_consts=local_str_consts,
+                                    local_const_names=local_const_names,
+                                    fn_kwarg_name=kwarg_name,
+                                ):
+                                    pruned_dead_sink = True
+                            else:
+                                _walk_block(st.orelse, set(else_pos), set(else_neg))
 
                 elif isinstance(st, ast.Assert):
+                    req_pa, req_na = _py_extract_path_atoms(st.test, bool_aliases)
+                    pos_atoms |= req_pa
+                    neg_atoms |= req_na
+                    _promote_eq_in_atoms_to_const(req_pa, ln)
                     gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
                     if gv or dm or pc:
                         ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
@@ -1525,17 +1838,17 @@ def _lower_python_file(
                                 slot_idx < len(r.elts) and _py_is_const_node(r.elts[slot_idx]) for r in it.elts
                             ):
                                 ir_stmts.append(_AssignStmt(target=slot_t.id, line=ln, is_const=True))
-                    _walk_block(st.body)
+                    _walk_block(st.body, set(pos_atoms), set(neg_atoms))
 
                 elif isinstance(st, (ast.While, ast.With, ast.AsyncWith)):
-                    _walk_block(st.body)
+                    _walk_block(st.body, set(pos_atoms), set(neg_atoms))
                 elif isinstance(st, ast.Try):
-                    _walk_block(st.body)
+                    _walk_block(st.body, set(pos_atoms), set(neg_atoms))
                     for h in st.handlers:
-                        _walk_block(h.body)
-                    _walk_block(st.finalbody)
+                        _walk_block(h.body, set(pos_atoms), set(neg_atoms))
+                    _walk_block(st.finalbody, set(pos_atoms), set(neg_atoms))
 
-        _walk_block(fn_node.body)
+        _walk_block(fn_node.body, set(), set())
 
         # Nameless CWE-88 throwing validator & boolean predicate discovery (`opt_proto`, `opt_nodash`, `opt_flags:<bin>`)
         has_raise_here = any(isinstance(s, _RaiseStmt) for s in ir_stmts)
@@ -1559,6 +1872,19 @@ def _lower_python_file(
                     inferred_opt_g = set(inferred_opt_g) | {"opt_flags"}
                 ir_stmts.insert(0, _GuardStmt(line=start_ln, guarded_vars={params[0]}, guards=inferred_opt_g))
 
+        is_proto_hook = fn_node.name in _PY_PROTOCOL_HOOK_DUNDERS
+        if is_web_entry:
+            py_is_exported = True
+        elif is_proto_hook:
+            py_is_exported = False
+        elif cls_name:
+            cls_exp = (not cls_name.startswith("_")) and (module_dunder_all is None or cls_name in module_dunder_all)
+            meth_pub = (not fn_node.name.startswith("_")) or fn_node.name in {"__init__", "__new__", "__call__"}
+            py_is_exported = cls_exp and meth_pub
+        else:
+            py_is_exported = (not fn_node.name.startswith("_")) and (module_dunder_all is None or fn_node.name in module_dunder_all)
+
+        has_live_sink = bool(cwe88_sinks) or any(isinstance(s, _SinkStmt) for s in ir_stmts)
         funcs.append(
             _IrFunc(
                 func_id=fid,
@@ -1573,7 +1899,7 @@ def _lower_python_file(
                 params=params,
                 is_method=is_method,
                 is_entry=is_web_entry,
-                is_exported=is_web_entry or not fn_node.name.startswith("_"),
+                is_exported=py_is_exported,
                 param_defaults_const=param_defaults_const,
                 tainted_entry_params=tainted_params,
                 entry_guards=entry_guards,
@@ -1585,6 +1911,10 @@ def _lower_python_file(
                 kwarg_name=kwarg_name,
                 elem_to_collection=elem_to_collection,
                 cwe88_sinks=cwe88_sinks,
+                is_protocol_hook=is_proto_hook,
+                dynamic_setattr_param0=dyn_setattr_p0,
+                has_own_pure_slots=(cls_name in file_pure_slots_classes),
+                infeasible_sink_pruned=(pruned_dead_sink and not has_live_sink),
             )
         )
 
@@ -2093,17 +2423,105 @@ def _js_coalesce_multiline_statements(body_text: str) -> list[tuple[int, str]]:
     return out
 
 
+def _js_extract_path_atoms(
+    cond: str,
+    bool_aliases: dict[str, tuple[set[str], set[str]]] | None = None,
+) -> tuple[set[str], set[str]]:
+    bmap = bool_aliases or {}
+    c = cond.strip()
+    while c.startswith("(") and c.endswith(")"):
+        pc = _js_extract_paren(c, 0)
+        if pc is not None and pc[1] == len(c) - 1:
+            c = pc[0].strip()
+        else:
+            break
+    if c.startswith("!"):
+        p, n = _js_extract_path_atoms(c[1:], bmap)
+        return n, p
+    if "&&" in c and "||" not in c:
+        pos_all: set[str] = set()
+        neg_all: set[str] = set()
+        for part in c.split("&&"):
+            p, n = _js_extract_path_atoms(part, bmap)
+            pos_all |= p
+            neg_all |= n
+        return pos_all, neg_all
+    if re.fullmatch(r"[A-Za-z_$][\w$]*", c):
+        if c in bmap:
+            return set(bmap[c][0]), set(bmap[c][1])
+        return {f"truthy:{c}"}, set()
+    m_eq = re.fullmatch(r"""([A-Za-z_$][\w$]*)\s*(===|==|!==|!=)\s*('[^']*'|"[^"]*"|-?\d+|true|false|null)""", c)
+    if m_eq:
+        v, op, raw_lit = m_eq.group(1), m_eq.group(2), m_eq.group(3)
+        if raw_lit == "null":
+            lit_norm = "None"
+        elif raw_lit in {"true", "false"}:
+            lit_norm = "True" if raw_lit == "true" else "False"
+        elif raw_lit.startswith(('"', "'")):
+            lit_norm = repr(raw_lit[1:-1])
+        else:
+            lit_norm = str(int(raw_lit))
+        if op in {"===", "=="}:
+            return {f"eq:{v}:{lit_norm}"}, set()
+        return set(), {f"eq:{v}:{lit_norm}"}
+    m_cmp = re.fullmatch(r"([A-Za-z_$][\w$]*)\s*(>=|<=|>|<)\s*(-?\d+)", c)
+    if m_cmp:
+        v, op, iv = m_cmp.group(1), m_cmp.group(2), int(m_cmp.group(3))
+        if op == ">=":
+            return {f"ge:{v}:{iv}"}, set()
+        if op == "<":
+            return set(), {f"ge:{v}:{iv}"}
+        if op == "<=":
+            return {f"le:{v}:{iv}"}, set()
+        if op == ">":
+            return set(), {f"le:{v}:{iv}"}
+    return set(), set()
+
+
+def _js_text_has_any_sink(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:exec|execSync|spawn|spawnSync|execFile|execFileSync|eval|Function|readFile|readFileSync|writeFile|writeFileSync|unlink|unlinkSync|sendFile|loadURL|executeJavaScript|query)\s*\(",
+            text,
+        )
+        or _JS_TWO_LEVEL_WRITE_CHECK_RE.search(text)
+    )
+
+
+_JS_TWO_LEVEL_WRITE_CHECK_RE = re.compile(
+    r"\b[A-Za-z_$][\w$]*\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*(?<![=!<>])=(?!=)"
+)
+
+
 def _js_lower_body_statements(
     body_text: str,
     base_line: int,
     *,
     file_has_proto_keys: bool = False,
-) -> tuple[list[_Stmt], dict[str, str]]:
+) -> tuple[list[_Stmt], dict[str, str], bool]:
     stmts: list[_Stmt] = []
     local_types: dict[str, str] = {}
     alias_origins: dict[str, set[str]] = {}
+    pos_atoms: set[str] = set()
+    neg_atoms: set[str] = set()
+    bool_aliases: dict[str, tuple[set[str], set[str]]] = {}
+    pruned_dead_sink = False
+    skip_until_rel_idx = -1
+    raw_lines = body_text.splitlines()
+
+    def _js_invalidate_var(vname: str) -> None:
+        nonlocal pos_atoms, neg_atoms
+        pos_atoms = _purge_atoms_for_var(pos_atoms, vname)
+        neg_atoms = _purge_atoms_for_var(neg_atoms, vname)
+        bool_aliases.pop(vname, None)
+        for bk in list(bool_aliases.keys()):
+            bp, bn = bool_aliases[bk]
+            if any(_atom_mentions_var(a, vname) for a in (bp | bn)):
+                bool_aliases.pop(bk, None)
 
     for rel_idx, line in _js_coalesce_multiline_statements(body_text):
+        if rel_idx <= skip_until_rel_idx:
+            continue
         ln = base_line + rel_idx
 
         # 1. Early-exit or loop-skip (`return` / `throw` / `continue` / `break`) or positive `if (...)` guard
@@ -2130,7 +2548,31 @@ def _js_lower_body_statements(
                         r |= alias_origins.get(v, set())
                     return r
 
+                req_p, req_n = _js_extract_path_atoms(cond, bool_aliases)
+                then_dead = _atoms_conflict(pos_atoms | req_p, neg_atoms | req_n)
+                if then_dead:
+                    if tail.startswith("{"):
+                        sub_txt = "\n".join(raw_lines[rel_idx:])
+                        b_open = sub_txt.find("{")
+                        b_close = find_matching_brace_c_style(sub_txt, b_open) if b_open != -1 else -1
+                        if b_close != -1:
+                            dead_blk = sub_txt[b_open + 1 : b_close]
+                            if _js_text_has_any_sink(dead_blk):
+                                pruned_dead_sink = True
+                            skip_until_rel_idx = rel_idx + sub_txt[:b_close].count("\n")
+                            continue
+                    else:
+                        if _js_text_has_any_sink(tail):
+                            pruned_dead_sink = True
+                        continue
+
                 if is_early_exit:
+                    pos_atoms |= set(req_n)
+                    neg_atoms |= set(req_p)
+                    for a_eq in req_n:
+                        parts_eq = a_eq.split(":", 2)
+                        if len(parts_eq) == 3 and parts_eq[0] in {"eq", "in"} and parts_eq[2] != "None":
+                            stmts.append(_AssignStmt(target=parts_eq[1], line=ln, is_const=True))
                     m_dash = re.search(r"\b([A-Za-z_$][\w$]*)\.startsWith\s*\(\s*['\"]-['\"]\s*\)", cond)
                     if m_dash and not cond.strip().startswith("!"):
                         gv |= _exp_orig({m_dash.group(1)})
@@ -2331,6 +2773,7 @@ def _js_lower_body_statements(
                 f_clean = fpart.split("=", 1)[0].strip()
                 tgt = f_clean.split(":", 1)[-1].strip()
                 if re.fullmatch(r"[A-Za-z_$][\w$]*", tgt):
+                    _js_invalidate_var(tgt)
                     stmts.append(
                         _AssignStmt(
                             target=tgt,
@@ -2361,6 +2804,10 @@ def _js_lower_body_statements(
             dyn_cat = ("+" in rhs and not is_c) or ("${" in rhs)
             ig, origs = _js_inline_guards(rhs, file_has_proto_keys=file_has_proto_keys)
             evars = _js_collect_vars(rhs)
+            p_rhs_atoms, n_rhs_atoms = _js_extract_path_atoms(rhs, bool_aliases)
+            _js_invalidate_var(tgt)
+            if (p_rhs_atoms or n_rhs_atoms) and not re.fullmatch(r"[A-Za-z_$][\w$]*", rhs):
+                bool_aliases[tgt] = (p_rhs_atoms, n_rhs_atoms)
             if origs:
                 alias_origins[tgt] = set(origs)
             elif len(evars) == 1 and not is_c:
@@ -2385,7 +2832,7 @@ def _js_lower_body_statements(
         for c in cs_line:
             stmts.append(_CallStmt(line=ln, call=c))
 
-    return stmts, local_types
+    return stmts, local_types, pruned_dead_sink
 
 
 def _lower_js_ts_file(
@@ -2412,6 +2859,12 @@ def _lower_js_ts_file(
     mod_stem = Path(rel_path).stem
     file_has_proto_keys = bool(
         re.search(r"getOwnPropertyNames\s*\(\s*Object\.prototype\s*\)|Object\.prototype\b", cleaned)
+    )
+    file_has_explicit_exports = bool(
+        re.search(
+            r"\b(?:export\s+(?:default|function|async|class|const|let|var|\{)|module\.exports\b|exports\.[A-Za-z_$])",
+            cleaned,
+        )
     )
 
     # 1. Imports (ESM + CommonJS)
@@ -2510,6 +2963,12 @@ def _lower_js_ts_file(
         if close_c == -1:
             continue
         class_spans.append((open_c, close_c))
+        cls_hdr = cleaned[cm.start() : open_c]
+        cls_is_exp = (not cname.startswith("_")) and (
+            (not file_has_explicit_exports)
+            or ("export " in cls_hdr)
+            or bool(re.search(rf"\b{re.escape(cname)}\b", cleaned[close_c:]))
+        )
         c_body = cleaned[open_c + 1 : close_c]
         c_base_offset = open_c + 1
         for mm in _JS_CLASS_METH_RE.finditer(c_body):
@@ -2528,18 +2987,19 @@ def _lower_js_ts_file(
             params = _js_clean_param_names(mm.group(2))
             m_body_slice = cleaned[abs_open + 1 : abs_close]
             m_base_ln = offset_to_line(cleaned, abs_open)
-            stmts, ltypes = _js_lower_body_statements(
+            stmts, ltypes, js_pruned_m = _js_lower_body_statements(
                 m_body_slice,
                 m_base_ln,
                 file_has_proto_keys=file_has_proto_keys,
             )
             _augment_js_cwe88_validators(m_body_slice, s_ln, params, stmts)
-            js_c88 = _js_extract_cwe88_sinks(
+            js_c88 = [] if js_pruned_m and not any(isinstance(s, _SinkStmt) for s in stmts) else _js_extract_cwe88_sinks(
                 m_body_slice,
                 m_base_ln,
                 mod_str_consts=mod_str_consts,
                 mod_const_arrays=mod_const_arrays,
             )
+            has_live_m_sink = bool(js_c88) or any(isinstance(s, _SinkStmt) for s in stmts)
             funcs.append(
                 _IrFunc(
                     func_id=f"{lang}:{rel_path}:{cname}:{mname}:{s_ln}",
@@ -2554,11 +3014,12 @@ def _lower_js_ts_file(
                     params=params,
                     is_method=True,
                     is_entry=False,
-                    is_exported=not mname.startswith("_"),
+                    is_exported=cls_is_exp and not mname.startswith("_"),
                     imports_map=dict(imports_map),
                     local_var_types=ltypes,
                     stmts=stmts,
                     cwe88_sinks=js_c88,
+                    infeasible_sink_pruned=(js_pruned_m and not has_live_m_sink),
                 )
             )
 
@@ -2591,20 +3052,27 @@ def _lower_js_ts_file(
         tainted_p = {0} if (is_route and params) else set()
         body_slice = cleaned[open_b + 1 : close_b]
         fn_base_ln = offset_to_line(cleaned, open_b)
-        stmts, ltypes = _js_lower_body_statements(
+        stmts, ltypes, js_pruned_top = _js_lower_body_statements(
             body_slice,
             fn_base_ln,
             file_has_proto_keys=file_has_proto_keys,
         )
         _augment_js_cwe88_validators(body_slice, s_ln, params, stmts)
-        js_c88_top = _js_extract_cwe88_sinks(
+        js_c88_top = [] if js_pruned_top and not any(isinstance(s, _SinkStmt) for s in stmts) else _js_extract_cwe88_sinks(
             body_slice,
             fn_base_ln,
             mod_str_consts=mod_str_consts,
             mod_const_arrays=mod_const_arrays,
         )
+        has_live_top_sink = bool(js_c88_top) or any(isinstance(s, _SinkStmt) for s in stmts)
         hdr_line = cleaned[fm.start() : open_b]
-        is_exp = is_route or ("export " in hdr_line) or ("exports" in hdr_line) or (fname in cleaned[close_b:])
+        is_exp = (
+            is_route
+            or (not file_has_explicit_exports)
+            or ("export " in hdr_line)
+            or ("exports" in hdr_line)
+            or bool(re.search(rf"\b{re.escape(fname)}\b", cleaned[close_b:]))
+        )
         has_task_spread = bool(
             re.search(
                 r"\[\s*['\"](?:clone|fetch|pull|push|ls-remote)['\"]\s*,\s*\.\.\.|"
@@ -2633,6 +3101,7 @@ def _lower_js_ts_file(
                 stmts=stmts,
                 cwe88_sinks=js_c88_top,
                 has_js_git_task_spread=has_task_spread,
+                infeasible_sink_pruned=(js_pruned_top and not has_live_top_sink),
             )
         )
 
@@ -2646,7 +3115,7 @@ def _lower_js_ts_file(
             continue
         seen_spans.add((s_ln, s_ln))
         params = _js_clean_param_names(pstr)
-        stmts, ltypes = _js_lower_body_statements(
+        stmts, ltypes, _ = _js_lower_body_statements(
             f"return {expr};",
             s_ln,
             file_has_proto_keys=file_has_proto_keys,
@@ -2695,7 +3164,7 @@ def _lower_js_ts_file(
             params = _js_clean_param_names(pstr)
             tainted_p = set(range(1, len(params))) if len(params) >= 2 else ({0} if params else set())
 
-        stmts, ltypes = _js_lower_body_statements(
+        stmts, ltypes, _ = _js_lower_body_statements(
             cleaned[open_b + 1 : close_b],
             offset_to_line(cleaned, open_b),
             file_has_proto_keys=file_has_proto_keys,
@@ -3330,6 +3799,57 @@ def _evaluate_entry_and_disproofs(
     incoming_all_const: dict[str, bool] = {}
     incoming_common_guards: dict[str, set[str] | None] = {}
 
+    raw_slot_classes: set[str] = {f.class_name for f in funcs if f.has_own_pure_slots and f.class_name}
+    all_repo_classes: set[str] = {f.class_name for f in funcs if f.is_method and f.class_name}
+
+    def _is_sound_pure_slots_class(cn: str, seen: set[str] | None = None) -> bool:
+        if cn not in raw_slot_classes:
+            return False
+        vis = set(seen or ())
+        if cn in vis:
+            return True
+        vis.add(cn)
+        for anc in resolver.class_bases.get(cn, ()):
+            if anc in all_repo_classes and not _is_sound_pure_slots_class(anc, vis):
+                return False
+        return True
+
+    pure_slots_classes: set[str] = {cn for cn in raw_slot_classes if _is_sound_pure_slots_class(cn)}
+    direct_call_sites: dict[str, list[tuple[_IrFunc, _IrCall]]] = {}
+    non_const_call_adj: dict[str, set[str]] = {}
+
+    for caller_fn in funcs:
+        for cst in caller_fn.stmts:
+            calls_here: list[_IrCall] = []
+            if isinstance(cst, _AssignStmt):
+                calls_here.extend(cst.calls)
+            elif isinstance(cst, _GuardStmt):
+                calls_here.extend(c for c, _ in cst.guard_calls)
+            elif isinstance(cst, _CallStmt):
+                calls_here.append(cst.call)
+            elif isinstance(cst, _SinkStmt):
+                calls_here.extend(cst.inline_calls)
+            elif isinstance(cst, _ReturnStmt):
+                calls_here.extend(cst.ret_calls)
+            for cc in calls_here:
+                pos_c_pre = all(cc.arg_is_const) if cc.arg_is_const else True
+                kw_c_pre = all(kc for _, kc in cc.kw_args.values()) if cc.kw_args else True
+                is_all_const_call = (bool(cc.arg_is_const) or bool(cc.kw_args)) and pos_c_pre and kw_c_pre
+                for cal_fn in resolver.resolve(caller_fn, cc):
+                    direct_call_sites.setdefault(cal_fn.func_id, []).append((caller_fn, cc))
+                    if not is_all_const_call:
+                        non_const_call_adj.setdefault(caller_fn.func_id, set()).add(cal_fn.func_id)
+
+    # Transitive Public Reachability Closure (Pulse-X MANIFEST vs LATENT boundary)
+    public_reachable: set[str] = {f.func_id for f in funcs if f.is_entry or f.is_exported}
+    bfs_queue = list(public_reachable)
+    while bfs_queue:
+        cur_fid = bfs_queue.pop()
+        for nxt_fid in non_const_call_adj.get(cur_fid, ()):
+            if nxt_fid not in public_reachable:
+                public_reachable.add(nxt_fid)
+                bfs_queue.append(nxt_fid)
+
     for fn in funcs:
         tainted_vars: set[str] = {
             fn.params[idx] for idx in fn.tainted_entry_params if idx < len(fn.params)
@@ -3719,6 +4239,32 @@ def _evaluate_entry_and_disproofs(
         # Evaluate JS/TS git task-command spread pipeline (`simple-git` `spawn.args` plugin verification)
         if fn.has_js_git_task_spread and js_spawn_args_guarded:
             fn_verified_guards.add("opt_safe")
+
+        # Closed-world pure-`__slots__` / `__setstate__` disproof for internal `setattr(param0, k, v)` helpers
+        if not fn.is_exported and fn.dynamic_setattr_param0:
+            sites_p0 = direct_call_sites.get(fn.func_id) or []
+            if sites_p0 and all(
+                (c_fn.class_name in pure_slots_classes and (c_call.arg0_is_self or c_fn.is_protocol_hook))
+                for c_fn, c_call in sites_p0
+            ):
+                fn_verified_guards.add("slot_safe")
+
+        # Pinpoint atomic path-constraint contradiction disproof (`P(C) ∩ N(C) != ∅`)
+        if fn.infeasible_sink_pruned:
+            fn_verified_guards.add("infeasible_path")
+            const_disproofs_out.append(
+                {
+                    "rel_path": fn.rel_path,
+                    "start_line": fn.start_line,
+                    "method_name": fn.method_name,
+                    "disproof_kind": "infeasible_path",
+                    "overwritten_vars": [],
+                }
+            )
+
+        # Mark non-public-reachable internal helpers for Dual K4 `LATENT_VIOLATED` stratification
+        if fn.func_id not in public_reachable and not fn.infeasible_sink_pruned and "slot_safe" not in fn_verified_guards:
+            fn_verified_guards.add("latent_boundary")
 
         if fn_verified_guards:
             verified_guards_out.append(

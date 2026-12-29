@@ -89,8 +89,8 @@ def detect_js_prototype_pollution(
     interprocedurally verified `proto` validator summaries) from pseudo-guards
     (`typeof x === "object"`).
     """
-    if verified_guards and "proto" in verified_guards:
-        return {"detected": False, "guarded": True, "labels": [], "reason": "interproc_proto_guard_verified"}
+    if verified_guards and ("proto" in verified_guards or "infeasible_path" in verified_guards):
+        return {"detected": False, "guarded": True, "labels": [], "reason": "interproc_proto_or_path_disproof"}
 
     # Strict container/ownership guards always protect against prototype pollution.
     # A `__proto__`-only string check WITHOUT also blocking `constructor`/`prototype`
@@ -195,7 +195,7 @@ def detect_js_cwe88_argument_injection(
 ) -> bool:
     """Detect non-shell JS/TS CWE-88 argument/option injection (`spawn`/`execFile` & git task builders)."""
     vg = verified_guards or set()
-    if "opt_safe" in vg:
+    if "opt_safe" in vg or "infeasible_path" in vg:
         return False
     if "opt_violated" in vg:
         return True
@@ -761,6 +761,8 @@ def detect_python_k3_violations(
     """Deterministic Python K3 explicit violation checks honoring AST constants, SandboxedEnvironment & dominance guards."""
     viols: list[str] = []
     vg = verified_guards or set()
+    if "infeasible_path" in vg:
+        return viols
     has_escape_guard = "escape" in vg
     has_numeric_narrowing = has_escape_guard or bool(
         re.search(
@@ -870,7 +872,7 @@ def detect_python_k3_violations(
                 viols.append("python_sql_orm_injection")
 
     # 5. CWE-915 Dynamic Attribute / Class-Meta Pollution (`setattr(obj, dyn_k, val)` / `__dict__[dyn_k] = val`)
-    if "dynamic_attr_pollution" in signals and not has_escape_guard:
+    if "dynamic_attr_pollution" in signals and not has_escape_guard and "slot_safe" not in vg:
         has_meta_guard = bool(
             re.search(r"startswith\s*\(\s*['\"]_['\"]\s*\)|__class__|__globals__|__builtins__|ALLOWED_ATTRS|allowlist", code, re.IGNORECASE)
         )
@@ -1242,9 +1244,11 @@ def export_sarif_v210(
                         "symbol": n.symbol,
                         "language": n.language,
                         "k3_status": k3,
+                        "k4_status": str(lv.get("k4_status") or ("MANIFEST_VIOLATED" if k3 == "VIOLATED" else k3)),
                         "priority_score": round(float(n.priority_score), 2),
                         "impact_score": round(float(n.impact_score), 1),
                         "explicit_violations": viols,
+                        "latent_violations": list(lv.get("latent_violations") or ()),
                         "smt_z3": (n.context or {}).get("smt_z3") or [],
                         "active_guards": active_guards,
                         "missing_guards": missing_guards,

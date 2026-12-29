@@ -672,6 +672,8 @@ def rank_and_enrich_nodes(
             feat_probs["causal_unblocked_flow"] = 0.38
         for ev in logic.explicit_violations:
             feat_probs[f"violation:{ev}"] = 0.62
+        for lv_tag in logic.latent_violations:
+            feat_probs[f"latent_violation:{lv_tag}"] = 0.28
 
         p_prior = noisy_or_probability(feat_probs)
         if logic.status == "UNPROVEN":
@@ -679,12 +681,15 @@ def rank_and_enrich_nodes(
         n.prior_probability = p_prior
         n.shapley_attribution = exact_noisy_or_shapley(feat_probs)
 
-        # Local Log-Likelihood Ratio (LLR) evidence terms
-        k3_llr = (
-            1.65 + min(0.90, max(0, len(logic.explicit_violations) - 1) * 0.45)
-            if logic.status == "VIOLATED"
-            else (-1.35 if logic.status == "SATISFIED" else 0.0)
-        )
+        # Local Log-Likelihood Ratio (LLR) evidence terms (Dual K4 calibration)
+        if logic.status == "VIOLATED":
+            k3_llr = 1.65 + min(0.90, max(0, len(logic.explicit_violations) - 1) * 0.45)
+        elif logic.k4_status == "LATENT_VIOLATED":
+            k3_llr = 0.55
+        elif logic.status == "SATISFIED":
+            k3_llr = -1.35
+        else:
+            k3_llr = 0.0
         causal_llr = round(causal.ace * 2.2, 4)
         if causal.constant_sink_only and logic.status != "VIOLATED":
             causal_llr = min(causal_llr, -0.95)
@@ -893,6 +898,8 @@ def rank_and_enrich_nodes(
             and not _direct_untrusted_src_re.search(n.snippet)
         ):
             n.logic_verdict["status"] = "UNPROVEN"
+            n.logic_verdict["k4_status"] = "LATENT_VIOLATED"
+            n.logic_verdict["latent_violations"] = ["java_arbitrary_file_write"]
             n.logic_verdict["explicit_violations"] = []
             for ob in n.logic_verdict.get("obligations") or ():
                 if ob.get("k3") == "VIOLATED":
@@ -1337,7 +1344,24 @@ def rank_and_enrich_nodes(
     )
     fp_diagnosis = diagnose_false_positives(ordered, all_nodes_for_chains, root_cause_clusters, feedback=feedback)
 
+    def _resolve_k4_label(nd: SurfaceNode) -> str:
+        lv = nd.logic_verdict or {}
+        st_k3 = str(lv.get("status", "UNPROVEN"))
+        if st_k3 == "VIOLATED":
+            return "MANIFEST_VIOLATED"
+        if st_k3 == "SATISFIED":
+            return "SATISFIED"
+        st_k4 = str(lv.get("k4_status") or "")
+        if st_k4 == "LATENT_VIOLATED" or lv.get("latent_violations"):
+            return "LATENT_VIOLATED"
+        return "UNPROVEN"
+
+    for n in nodes:
+        if n.logic_verdict is not None:
+            n.logic_verdict["k4_status"] = _resolve_k4_label(n)
+
     k3_counts = Counter(n.logic_verdict.get("status", "UNPROVEN") for n in nodes)
+    k4_counts = Counter(_resolve_k4_label(n) for n in nodes)
     nonzero_ace = sum(1 for n in nodes if abs(float(n.causal_analysis.get("ace", 0.0))) > 1e-6)
     ast_langs = get_available_ast_languages()
     rust_info = get_rust_backend_info()
@@ -1352,6 +1376,7 @@ def rank_and_enrich_nodes(
         "scoring_model": "bayesian_log_odds_bounded_0_100",
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
         "logic_k3_distribution": dict(k3_counts),
+        "logic_k4_distribution": dict(k4_counts),
         "causal_nonzero_ace_nodes": nonzero_ace,
         "rolecast": rolecast_stats,
         "iris_mined_guards": mined_guards,

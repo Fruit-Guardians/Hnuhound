@@ -599,7 +599,7 @@ def render_markdown_report(
         f"- **Call graph & Git churn**: `{th.get('call_graph', {})}` | git-churn enriched nodes: `{th.get('git_churn_nodes_enriched', 0)}` | constant-caller attenuated: `{th.get('constant_caller_attenuated_nodes', 0)}`",
         f"- **Total tagged functions/methods**: `{st['total_nodes']}` (vendored duplicates merged: `{th.get('vendored_duplicates_collapsed', 0)}`, exported top-K: `{st['exported_nodes']}`, selection: `{th.get('selection_algorithm', 'celf')}`, display sort: `{th.get('sort_by', 'score')}`)",
         f"- **Nodes by language**: `{st['nodes_by_language']}`",
-        f"- **Kleene K3 logic distribution**: `{th.get('logic_k3_distribution', {})}` | non-zero Causal ACE nodes: `{th.get('causal_nonzero_ace_nodes', 0)}`",
+        f"- **Kleene K3 / Dual K4 logic distribution**: K3=`{th.get('logic_k3_distribution', {})}` | K4=`{th.get('logic_k4_distribution', {})}` | non-zero Causal ACE nodes: `{th.get('causal_nonzero_ace_nodes', 0)}`",
         f"- **RoleCast & Empirical Bayes**: rolecast=`{th.get('rolecast', {})}` | prior=`{th.get('empirical_bayes_guard_prior', {})}` | parser=`{th.get('parser_backend', 'regex_brace_zero_dep')}`",
         f"- **Geometry & Topology (Forman-Ricci / H1)**: `{th.get('geometry_topology', {})}`",
         f"- **Tensor CP-ALS (3rd-order)**: enabled=`{(th.get('tensor_cp_als') or {}).get('enabled')}`, shape=`{(th.get('tensor_cp_als') or {}).get('shape')}`, rel_err=`{(th.get('tensor_cp_als') or {}).get('relative_error')}`, anomalous_cells=`{(th.get('tensor_cp_als') or {}).get('anomalous_cells_count', 0)}`",
@@ -1052,7 +1052,7 @@ def _split_csv(val: str | None) -> list[str]:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hnuhound",
-        description="Hnuhound: Six-pillar mathematically grounded Java/Android, C/C++, JS/TS & PHP static preprocessor.",
+        description="Hnuhound: Six-pillar mathematically grounded Java/Android, C/C++, Python, JS/TS & PHP static preprocessor.",
     )
     p.add_argument(
         "--sources",
@@ -1064,7 +1064,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--languages",
         default="all",
-        help="Languages to preprocess: 'all' or comma-separated subset of java,cpp,js,php (e.g. js,php)",
+        help="Languages to preprocess: 'all' or comma-separated subset of java,cpp,python,js,php (e.g. python,js)",
     )
     p.add_argument("--manifest", type=Path, default=None, help="Optional path to AndroidManifest.xml")
     p.add_argument(

@@ -1030,21 +1030,56 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
 }
 
 
+_GLOBAL_CONFIG_VIOLATIONS: frozenset[str] = frozenset(
+    {
+        "webview_universal_file_access",
+        "tls_verification_disabled",
+        "tls_trust_all_or_proceed",
+        "world_accessible_storage",
+        "webview_cors_wildcard_response",
+        "java_xxe_insecure_factory",
+        "fail_open_auth_return_true",
+        "quantifier_mismatch_forall_implements_exists",
+        "implicit_mutable_pending_intent",
+    }
+)
+
+
 @dataclass(slots=True)
 class LogicVerdict:
-    """Kleene K3 verdict over Hoare safety obligations & Horn-clause rules."""
+    """Dual Hoare–Incorrectness K4 verdict with backward-compatible Kleene K3 projection.
+
+    `k4_status` takes values in {"SATISFIED", "MANIFEST_VIOLATED", "LATENT_VIOLATED", "UNPROVEN"}:
+      - SATISFIED: Hoare safety obligation proven across reachable paths.
+      - MANIFEST_VIOLATED: Safety violation holds unconditionally at a public/exported/entry-reachable API (`status="VIOLATED"`).
+      - LATENT_VIOLATED: Conditional violation inside an unexported/internal helper whose vulnerable precondition is not reachable from any public/entry API (`status="UNPROVEN"`).
+      - UNPROVEN: Neither safety proof nor explicit violation established (`status="UNPROVEN"`).
+    """
 
     status: str  # "VIOLATED" | "UNPROVEN" | "SATISFIED"
     obligations: list[dict[str, str]]
     horn_rules_fired: list[str]
     explicit_violations: list[str]
+    k4_status: str = ""
+    latent_violations: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.k4_status:
+            if self.status == "VIOLATED":
+                self.k4_status = "MANIFEST_VIOLATED"
+            elif self.latent_violations and self.status == "UNPROVEN":
+                self.k4_status = "LATENT_VIOLATED"
+            else:
+                self.k4_status = self.status
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
+            "k4_status": self.k4_status,
             "obligations": self.obligations,
             "horn_rules_fired": self.horn_rules_fired,
             "explicit_violations": self.explicit_violations,
+            "latent_violations": self.latent_violations,
         }
 
 
@@ -1601,6 +1636,19 @@ def evaluate_hoare_k3_logic(
         if sv not in explicit_violations:
             explicit_violations.append(sv)
 
+    # Pulse-X / Dual Hoare–Incorrectness K4 Stratification:
+    # Distinguish MANIFEST_VIOLATED (public/entry-reachable) from LATENT_VIOLATED (internal/unexported boundary)
+    latent_violations: list[str] = []
+    if (
+        explicit_violations
+        and "latent_boundary" in ssa_verified_guards
+        and not is_exposed_entry
+        and not ssa_viols
+        and not any(v in _GLOBAL_CONFIG_VIOLATIONS for v in explicit_violations)
+    ):
+        latent_violations = list(explicit_violations)
+        explicit_violations = []
+
     lines = code.splitlines()
     first_sink_line: int | None = None
     for idx, line in enumerate(lines):
@@ -1623,12 +1671,13 @@ def evaluate_hoare_k3_logic(
         elif sig == "intent_redirection" and ("uri_grant_cleared" in ssa_verified_guards or "intent_grant_benign_picker" in ssa_verified_guards):
             val = "SATISFIED"
         elif ctx.get("py_js_ssa_verified") and (
-            (sig in {"path_file_zip", "path_fs_io", "path_file_upload"} and "path" in ssa_verified_guards)
+            "infeasible_path" in ssa_verified_guards
+            or (sig in {"path_file_zip", "path_fs_io", "path_file_upload"} and "path" in ssa_verified_guards)
             or (sig in {"command_exec", "command_process", "sql_query", "sql_nosql_query", "template_ssti", "code_eval", "xss_dom_html", "dynamic_attr_pollution"} and "escape" in ssa_verified_guards)
             or (sig == "template_ssti" and "ssti_sandbox" in ssa_verified_guards)
             or (sig == "prototype_pollution" and "proto" in ssa_verified_guards)
             or (sig == "argument_injection" and "opt_safe" in ssa_verified_guards)
-            or (sig == "dynamic_attr_pollution" and any(g.startswith("param_const:") for g in ssa_verified_guards))
+            or (sig == "dynamic_attr_pollution" and ("slot_safe" in ssa_verified_guards or any(g.startswith("param_const:") for g in ssa_verified_guards)))
             or (sig == "sql_query" and any(g.startswith("field_const:") for g in ssa_verified_guards))
             or (sig in {"ssrf_xxe_network", "postmessage_webview", "electron_ipc"} and "host" in ssa_verified_guards)
             or (sig == "access_control_gate" and "auth" in ssa_verified_guards)
@@ -1655,7 +1704,9 @@ def evaluate_hoare_k3_logic(
 
     horn_rules: list[str] = []
     if explicit_violations:
-        horn_rules.append("ExplicitSafetyViolation(m) |- SafetyViolated(m)")
+        horn_rules.append("ExplicitSafetyViolation(m) |- ManifestSafetyViolated(m)")
+    elif latent_violations:
+        horn_rules.append("LatentInternalBoundary(m) ^ UnprovenCallerPrecondition(m) |- LatentViolated(m)")
     if use_before_check_detected:
         horn_rules.append("SinkBeforeGuard(m) |- CheckOrderUnproven(m)")
     if is_exposed_entry and causal.causal_path_linked and not causal.mediator_blocked:
@@ -1667,18 +1718,30 @@ def evaluate_hoare_k3_logic(
 
     if explicit_violations or "VIOLATED" in k3_values:
         status = "VIOLATED"
+        k4_status = "MANIFEST_VIOLATED"
+    elif latent_violations:
+        status = "UNPROVEN"
+        k4_status = "LATENT_VIOLATED"
+        for ob in obligations:
+            if ob["k3"] == "SATISFIED":
+                ob["k3"] = "UNPROVEN"
     elif causal.constant_sink_only:
         status = "SATISFIED"
+        k4_status = "SATISFIED"
     elif "UNPROVEN" in k3_values or not k3_values:
         status = "UNPROVEN"
+        k4_status = "UNPROVEN"
     else:
         status = "SATISFIED"
+        k4_status = "SATISFIED"
 
     return LogicVerdict(
         status=status,
         obligations=obligations,
         horn_rules_fired=horn_rules,
         explicit_violations=explicit_violations,
+        k4_status=k4_status,
+        latent_violations=latent_violations,
     )
 
 

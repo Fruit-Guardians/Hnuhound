@@ -2436,6 +2436,7 @@ def refine_nodes_with_z3(
 
         if has_sat_viol:
             lv["status"] = "VIOLATED"
+            lv["k4_status"] = "MANIFEST_VIOLATED"
             lv["explicit_violations"] = viols
             lv["smt_proven"] = "SAT_COUNTEREXAMPLE"
             n.logic_verdict = lv
@@ -2455,6 +2456,7 @@ def refine_nodes_with_z3(
             ]
             if not non_arith_viols:
                 lv["status"] = "SATISFIED"
+                lv["k4_status"] = "SATISFIED"
                 lv["explicit_violations"] = []
                 lv["smt_proven"] = "UNSAT_PROOF"
                 n.logic_verdict = lv

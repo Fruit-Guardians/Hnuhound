@@ -191,7 +191,11 @@ def run_ir_ssa_multihop_analysis(
                 for g in glist:
                     if g not in cur_vg:
                         cur_vg.append(g)
-                target_vg.has_guard_check = True
+                if any(g not in {"latent_boundary", "opt_violated"} for g in glist):
+                    target_vg.has_guard_check = True
+                if "latent_boundary" in glist and not target_vg.context.get("is_web_entry") and not target_vg.context.get("route"):
+                    target_vg.context["exported"] = False
+                    target_vg.context["entry_scope"] = "INTERNAL_LATENT"
                 if vg.get("py_js"):
                     target_vg.context["py_js_ssa_verified"] = True
 
