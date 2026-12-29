@@ -113,6 +113,7 @@ def run_preprocess(
     threat_model: dict[str, Any] | None = None,
     sarif_payload: dict[str, Any] | None = None,
     baseline_nodes: list[dict[str, Any]] | None = None,
+    use_smt: bool = True,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -469,6 +470,7 @@ def run_preprocess(
         external_summaries=external_summaries,
         auto_eig_second_pass=auto_eig_second_pass,
         threat_model=threat_model,
+        use_smt=use_smt,
     )
     total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1217,6 +1219,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Export findings with K3/3-Axis Quorum/BoundaryContract ledger as SARIF v2.1.0 (report.sarif.json)",
     )
     p.add_argument(
+        "--no-smt",
+        action="store_true",
+        help="Disable optional Z3 SMT refinement even when z3-solver (`pip install hnuhound[smt]`) is installed",
+    )
+    p.add_argument(
         "--verify-patch-against",
         type=Path,
         default=None,
@@ -1327,6 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
         threat_model=load_threat_model(args.threat_model) if args.threat_model and args.threat_model.is_file() else None,
         sarif_payload=json.loads(args.triage_sarif.read_text(encoding='utf-8')) if args.triage_sarif and args.triage_sarif.is_file() else None,
         baseline_nodes=json.loads(args.verify_patch_against.read_text(encoding='utf-8')) if args.verify_patch_against and args.verify_patch_against.is_file() else None,
+        use_smt=not getattr(args, 'no_smt', False),
     )
     if args.init_threat_model is not None:
         tm_init = generate_default_threat_model(res['nodes'], project_name=source_paths[0].name)

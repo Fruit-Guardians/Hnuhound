@@ -86,6 +86,7 @@ from .math_theory import (
     solve_stackelberg_allocation,
 )
 from .models import SurfaceNode
+from .smt_z3 import refine_nodes_with_z3
 from .polyglot_v217 import (
     link_polyglot_boundaries,
     pair_poiv_gadgets,
@@ -497,6 +498,7 @@ def rank_and_enrich_nodes(
     external_summaries: dict[str, dict[str, Any]] | None = None,
     auto_eig_second_pass: bool = True,
     threat_model: dict[str, Any] | None = None,
+    use_smt: bool = True,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
     exp_cls_for_ssa = {
@@ -1135,6 +1137,8 @@ def rank_and_enrich_nodes(
     # v2.17.0: POIV Gadget Pairing + Universal Cross-Language / Cross-Process BoundaryContract Linker
     poiv_meta = pair_poiv_gadgets(all_nodes_for_chains)
     boundary_linker_meta = link_polyglot_boundaries(source_root, all_nodes_for_chains, rel_files)
+    # Optional Z3 SMT plugin (`pip install hnuhound[smt]`): auto-no-op if z3-solver is absent
+    smt_z3_meta = refine_nodes_with_z3(all_nodes_for_chains, enabled=use_smt)
 
     # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
     _, two_graph_meta = detect_two_graph_energy_conflicts(all_nodes_for_chains, directed_edges)
@@ -1330,6 +1334,7 @@ def rank_and_enrich_nodes(
         "threat_model": threat_model_meta,
         "poiv_gadgets": poiv_meta,
         "boundary_linker": boundary_linker_meta,
+        "smt_z3": smt_z3_meta,
         "git_counterfactual_mining": git_feature_mining,
         "root_cause_clustering": cluster_meta,
         "vendored_duplicates_collapsed": vendored_dups_collapsed,

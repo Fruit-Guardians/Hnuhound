@@ -570,6 +570,7 @@ def export_sarif_v210(
                         "priority_score": round(float(n.priority_score), 2),
                         "impact_score": round(float(n.impact_score), 1),
                         "explicit_violations": viols,
+                        "smt_z3": (n.context or {}).get("smt_z3") or [],
                         "active_guards": active_guards,
                         "missing_guards": missing_guards,
                         "three_axis_quorum": (n.context or {}).get("three_axis_quorum"),
