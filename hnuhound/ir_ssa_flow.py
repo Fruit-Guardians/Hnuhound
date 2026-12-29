@@ -1,4 +1,4 @@
-"""v2.8.0 Single-Language Deep Micro-IR / CFG-SSA & Jadx-to-IDA JNI Flow Integration.
+"""v2.9.0 Single-Language Deep Micro-IR / CFG-SSA, Exception Guard Summaries & Jadx-to-IDA JNI Flow Integration.
 
 Bridges `rust_core::ir_ssa` (`hnuhound_analyze_ir_ssa_json`) into Hnuhound's `SurfaceNode`
 graph, Kleene K3 formal verdicts, and `chains.json` witness bundles, with a self-contained
@@ -135,7 +135,11 @@ _PY_CONST_RE = re.compile(
     r'^\s*(?:"(?:\\.|[^"\\+$])*"|\'(?:\\.|[^\'\\])*\'|-?(?:0x[0-9A-Fa-f]+|\d+(?:\.\d+)?)[uUlLfF]*|true|false|null|nullptr|NULL)\s*$'
 )
 _PY_SRC_API_RE = re.compile(
-    r"\b(getIntent|getData|getDataString|getStringExtra|getIntExtra|getLongExtra|getByteArrayExtra|getStringArrayExtra|getParcelableExtra|getSerializableExtra|getQueryParameter|parseUri|ReadString|ReadBuffer|ReadRawData|copy_from_user|recv|getenv)\s*\("
+    r"\b(getIntent|getData|getDataString|getStringExtra|getIntExtra|getLongExtra|getByteArrayExtra|getStringArrayExtra|getParcelableExtra|getSerializableExtra|getQueryParameter|parseUri|getNextEntry|getNextZipEntry|getNextTarEntry|ReadString|ReadBuffer|ReadRawData|copy_from_user|recv|getenv)\s*\("
+)
+_PY_SHELL_LIT_RE = re.compile(
+    r'^\s*["\x27](?:(?:/usr|/system)?/s?bin/)?(?:sh|bash|zsh|dash|ksh|ash|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|su)["\x27]\s*$',
+    re.IGNORECASE,
 )
 _PY_FIXED_ARR_RE = re.compile(
     r"\b(char|unsigned\s+char|uint8_t|int8_t|_BYTE|wchar_t|short|_WORD|int|uint32_t|int32_t|_DWORD|long|uint64_t|int64_t|__int64|_QWORD)\s+([A-Za-z_]\w*)\s*\[\s*(0x[0-9A-Fa-f]+|\d+)\s*\]"
@@ -451,7 +455,7 @@ def _python_analyze_ir_ssa(
     unexported_classes: list[str],
     max_hops: int = 12,
 ) -> dict[str, Any]:
-    """Self-contained pure-Python v2.8.0 micro-SSA + Tarjan SCC analyzer for `HNUHOUND_DISABLE_RUST=1`."""
+    """Self-contained pure-Python v2.9.0 micro-SSA + Tarjan SCC analyzer for `HNUHOUND_DISABLE_RUST=1`."""
     root = source_root.resolve() if source_root.is_dir() else source_root.parent.resolve()
     funcs: list[dict[str, Any]] = []
     native_decls: list[tuple[str, str, str, str]] = []
@@ -585,7 +589,7 @@ def _python_analyze_ir_ssa(
                 )
 
     if not funcs:
-        return {"stats": {"functions_lowered": 0}, "findings": [], "ssa_const_disproofs": [], "jni_links": []}
+        return {"stats": {"functions_lowered": 0}, "findings": [], "ssa_const_disproofs": [], "verified_guards": [], "jni_links": []}
 
     by_cls_m: dict[tuple[str, str], list[int]] = {}
     by_name: dict[str, list[int]] = {}
@@ -660,6 +664,9 @@ def _python_analyze_ir_ssa(
             return [(i, False) for i in by_cls_m[(eff_cls, cname)]]
         if recv_hint in {"", "this"} and (caller["class_name"], cname) in by_cls_m:
             return [(i, False) for i in by_cls_m[(caller["class_name"], cname)]]
+        short_r = recv_hint.rsplit(".", 1)[-1] if recv_hint else ""
+        if short_r and (short_r, cname) in by_cls_m:
+            return [(i, False) for i in by_cls_m[(short_r, cname)]]
         if recv_hint in {"", "this"}:
             cands = [i for i in by_name.get(cname, ()) if funcs[i]["lang"] == "java"]
             if 0 < len(cands) <= 2 and len(cname) >= 4:
@@ -701,9 +708,11 @@ def _python_analyze_ir_ssa(
     summaries: list[dict[str, Any]] = [
         {
             "param_to_ret": set(),
+            "param_to_ret_guards": {},
             "source_to_ret": [],
             "ret_concrete_types": set(),
             "param_guards": {},
+            "normal_exit_param_guards": {},
             "param_to_field": [],
             "param_to_offset": [],
             "out_param_from_param": [],
@@ -716,6 +725,7 @@ def _python_analyze_ir_ssa(
     tainted_fields: dict[tuple[str, str], tuple[str, int]] = {}
     findings: list[dict[str, Any]] = []
     disproofs: list[dict[str, Any]] = []
+    verified_guards_out: list[dict[str, Any]] = []
 
     sink_map = {
         "exec": ("command_exec", "command_exec"),
@@ -803,7 +813,18 @@ def _python_analyze_ir_ssa(
                 overwritten_const: set[str] = set()
                 any_sink = False
                 any_tainted_sink = False
+                saw_unguarded_taint_sink = False
                 saw_infeasible_sink = False
+                derived_from_vars: dict[str, set[str]] = {}
+                canonical_path_vars: set[str] = set()
+                checked_non_abs_vars: set[str] = set()
+                has_throw_exit = False
+                called_throwing_validator = False
+                has_false_return = False
+                true_return_guards: list[dict[int, set[str]]] = []
+                non_bool_exit_guards: list[dict[int, set[str]]] = []
+                verified_fn_guards: set[str] = set()
+                ended_with_terminal = False
 
                 # Check static final boolean/int class constants in enclosing file
                 for fcm_k in re.finditer(
@@ -826,9 +847,11 @@ def _python_analyze_ir_ssa(
                     env[pn] = _new_vstate(origs)
 
                 s_p2r: set[int] = set()
+                s_p2r_guards: dict[int, set[str]] = {}
                 s_s2r: list[tuple[str, int]] = []
                 s_ret_types: set[str] = set()
                 s_pguards: dict[int, set[str]] = {}
+                s_normal_pguards: dict[int, set[str]] = {}
                 s_p2f: list[tuple[int, str, str, int]] = []
                 s_p2off: list[tuple[int, int, str, int]] = []
                 s_out_p2p: list[tuple[int, int]] = []
@@ -915,10 +938,22 @@ def _python_analyze_ir_ssa(
                         cond_s = st[lp_c + 1 : rp_c].strip() if (lp_c != -1 and rp_c > lp_c) else ""
                         b_atom = _py_extract_cond_atom(cond_s, known_consts) if cond_s else None
 
-                        has_exit = any(
-                            ("return" in lines[j] or "throw " in lines[j])
-                            for j in range(l_off, min(len(lines), l_off + 4))
+                        has_throw_near = any(
+                            ("throw " in lines[j] or "abort(" in lines[j] or "exit(" in lines[j])
+                            for j in range(l_off, min(len(lines), l_off + 5))
                         )
+                        if has_throw_near:
+                            has_throw_exit = True
+                        has_exit = has_throw_near or any(
+                            ("return" in lines[j])
+                            for j in range(l_off, min(len(lines), l_off + 5))
+                        )
+                        if ".isAbsolute(" in cond_s and has_exit:
+                            for id_abs in re.findall(r"\b([A-Za-z_$][\w$]*)\b", cond_s):
+                                if id_abs in env:
+                                    checked_non_abs_vars.add(id_abs)
+                                for d_abs in derived_from_vars.get(id_abs, ()):
+                                    checked_non_abs_vars.add(d_abs)
 
                         if "{" in st and not has_exit:
                             for _ in range(st.count("{")):
@@ -935,7 +970,13 @@ def _python_analyze_ir_ssa(
                         clamp_lo_val: int | None = None
                         if re.search(r"\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|equals)\b|\.endsWith\s*\(\s*\"\.", st):
                             gkind = "host"
-                        elif re.search(r"\b(?:getCanonicalPath|realpath|PathToRealPath)\b", st):
+                        elif re.search(r"\b(?:getCanonicalPath|getCanonicalFile|toRealPath|realpath|PathToRealPath)\b", st) or (
+                            ".startsWith(" in cond_s
+                            and any(
+                                id_sw in canonical_path_vars
+                                for id_sw in re.findall(r"\b([A-Za-z_$][\w$]*)\b", cond_s.split(".startsWith(", 1)[0])
+                            )
+                        ):
                             gkind = "path"
                         else:
                             # Check numeric bounds e.g. `if ((unsigned int)n > 256) return;` or `if (n < 0 || n > 64) return;`
@@ -972,30 +1013,55 @@ def _python_analyze_ir_ssa(
                                         if is_u:
                                             clamp_lo_val = 0
                             if not gkind:
-                                for cm_g in re.finditer(r"(?:([A-Za-z_$][\w$]*)\.)?([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)", st):
-                                    r_g = local_types.get(cm_g.group(1) or "", cm_g.group(1) or "")
-                                    for cf_g, _ in resolve_callees_py(fid, r_g, cm_g.group(2), False):
-                                        if 0 in summaries[cf_g]["param_guards"]:
-                                            gkind = next(iter(summaries[cf_g]["param_guards"][0]))
+                                for cm_g in call_tok_re.finditer(cond_s):
+                                    if cm_g.group(1):
+                                        continue
+                                    r_g = local_types.get(cm_g.group(2) or "", cm_g.group(2) or "")
+                                    m_g = cm_g.group(3) or ""
+                                    lp_g = cond_s.find("(", cm_g.start())
+                                    rp_g = cond_s.rfind(")")
+                                    args_g = _py_split_top_args(cond_s[lp_g + 1 : rp_g]) if (lp_g != -1 and rp_g > lp_g) else []
+                                    cands_g = resolve_callees_py(fid, r_g, m_g, False)
+                                    if cands_g:
+                                        for ai_g, av_g in enumerate(args_g):
+                                            av_t = av_g.strip()
+                                            if av_t in env:
+                                                must_s: set[str] | None = None
+                                                for cf_g, _ in cands_g:
+                                                    gs_here = set(summaries[cf_g]["param_guards"].get(ai_g, set())) | set(
+                                                        summaries[cf_g]["normal_exit_param_guards"].get(ai_g, set())
+                                                    )
+                                                    must_s = gs_here if must_s is None else (must_s & gs_here)
+                                                if must_s:
+                                                    gkind = next(iter(must_s))
+                                                    if has_exit and pre_depth == 0 and not saw_unguarded_taint_sink:
+                                                        verified_fn_guards |= must_s
                         if gkind:
-                            for tok in re.findall(r"\b([A-Za-z_]\w*)\b", cond_s):
+                            is_neg_cond = cond_s.lstrip("(").strip().startswith("!") or "!= " in cond_s or "== false" in cond_s
+                            cand_toks: set[str] = set()
+                            for tok in re.findall(r"\b([A-Za-z_$][\w$]*)\b", cond_s):
                                 if tok in env:
-                                    if has_exit and pre_depth == 0:
-                                        ng = set(env[tok]["guards"]) | {gkind}
-                                        if clamp_lo_val is not None and clamp_lo_val >= 0:
-                                            ng.add("lower")
-                                        nhi = min(env[tok]["hi"], clamp_hi_val) if (clamp_hi_val is not None and env[tok]["has_upper"]) else (clamp_hi_val if clamp_hi_val is not None else env[tok]["hi"])
-                                        nlo = max(env[tok]["lo"], clamp_lo_val) if clamp_lo_val is not None else env[tok]["lo"]
-                                        env[tok] = {
-                                            **env[tok],
-                                            "guards": ng,
-                                            "hi": nhi,
-                                            "lo": nlo,
-                                            "has_upper": env[tok]["has_upper"] or (clamp_hi_val is not None),
-                                        }
-                                    elif gkind != "lower":
-                                        in_partial_if = True
-                                        partial_if_vars.add(tok)
+                                    cand_toks.add(tok)
+                                for d_tok in derived_from_vars.get(tok, ()):
+                                    if d_tok in env:
+                                        cand_toks.add(d_tok)
+                            for tok in cand_toks:
+                                if (has_exit and pre_depth == 0) or (not is_neg_cond and "return true" in "\n".join(lines[l_off : min(len(lines), l_off + 4)])):
+                                    ng = set(env[tok]["guards"]) | {gkind}
+                                    if clamp_lo_val is not None and clamp_lo_val >= 0:
+                                        ng.add("lower")
+                                    nhi = min(env[tok]["hi"], clamp_hi_val) if (clamp_hi_val is not None and env[tok]["has_upper"]) else (clamp_hi_val if clamp_hi_val is not None else env[tok]["hi"])
+                                    nlo = max(env[tok]["lo"], clamp_lo_val) if clamp_lo_val is not None else env[tok]["lo"]
+                                    env[tok] = {
+                                        **env[tok],
+                                        "guards": ng,
+                                        "hi": nhi,
+                                        "lo": nlo,
+                                        "has_upper": env[tok]["has_upper"] or (clamp_hi_val is not None),
+                                    }
+                                elif gkind != "lower":
+                                    in_partial_if = True
+                                    partial_if_vars.add(tok)
                         # If inline single-line `if (cond) stmt;` without `{`, execute trailing stmt under `b_atom`!
                         if "{" not in st and rp_c != -1 and rp_c + 1 < len(st):
                             trailing = st[rp_c + 1 :].strip()
@@ -1014,9 +1080,23 @@ def _python_analyze_ir_ssa(
                         pushed_this_line = True
                         continue
 
+                    if st.startswith("while"):
+                        m_wa = re.search(r"\(\s*([A-Za-z_$][\w$]*)\s*=\s*([^=][^;\n]*?)\)\s*!=", st)
+                        if m_wa:
+                            wa_var, wa_rhs = m_wa.group(1), m_wa.group(2).strip()
+                            wa_origs: set[Any] = set()
+                            if _PY_SRC_API_RE.search(wa_rhs):
+                                wa_origs.add(("src", _PY_SRC_API_RE.search(wa_rhs).group(1), ln))
+                            for wt in re.findall(r"\b([A-Za-z_$][\w$]*)\b", wa_rhs):
+                                if wt in env and not env[wt]["const"]:
+                                    wa_origs |= env[wt]["origins"]
+                            if wa_origs:
+                                ever_tainted.add(wa_var)
+                            env[wa_var] = _new_vstate(wa_origs)
+
                     opens_b = st.count("{")
                     if opens_b > 0 and not pushed_this_line:
-                        bkind = "try" if (st.startswith("try") or "catch" in st or "finally" in st) else "cond"
+                        bkind = "try" if (st.startswith(("try", "while", "for", "synchronized")) or "catch" in st or "finally" in st) else "cond"
                         for _ in range(opens_b):
                             block_stack.append((bkind, None))
 
@@ -1159,19 +1239,55 @@ def _python_analyze_ir_ssa(
                         _pop_inline()
                         continue
 
-                    # 4. Return statement
-                    if st.startswith("return "):
-                        rexpr = st[7:].rstrip(";").strip()
+                    # 4. Throw / Return statements
+                    if st.startswith("throw "):
+                        has_throw_exit = True
+                        if sum(1 for k, _ in block_stack if k == "cond") == 0:
+                            ended_with_terminal = True
+                        _pop_inline()
+                        continue
+
+                    if st == "return;" or st.startswith("return "):
+                        rexpr = "" if st == "return;" else st[7:].rstrip(";").strip()
+                        if sum(1 for k, _ in block_stack if k == "cond") == 0:
+                            ended_with_terminal = True
                         if bb_feasible:
+                            snap_g = {
+                                pidx_s: set(env.get(pn_s, {}).get("guards", set()))
+                                for pidx_s, pn_s in enumerate(f["params"])
+                            }
+                            if rexpr == "false":
+                                has_false_return = True
+                            elif rexpr == "true":
+                                true_return_guards.append(snap_g)
+                            else:
+                                non_bool_exit_guards.append(snap_g)
+
                             m_rnew = re.search(r"\bnew\s+([A-Za-z_$][\w$]*)\s*\(", rexpr)
                             if m_rnew:
                                 s_ret_types.add(m_rnew.group(1))
-                            if re.search(r"\b(?:getCanonicalPath|realpath)\b", rexpr):
+                            is_canon_ret = bool(
+                                re.search(r"\b(?:getCanonicalPath|getCanonicalFile|toRealPath|realpath)\b", rexpr)
+                                or (
+                                    ".startsWith(" in rexpr
+                                    and not rexpr.startswith("!")
+                                    and any(
+                                        id_r in canonical_path_vars
+                                        for id_r in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr.split(".startsWith(", 1)[0])
+                                    )
+                                )
+                            )
+                            if is_canon_ret:
                                 for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
-                                    if t in env:
-                                        for ro in env[t]["origins"]:
-                                            if ro[0] == "param":
-                                                s_pguards.setdefault(ro[1], set()).add("path")
+                                    cand_vs = {t} | derived_from_vars.get(t, set())
+                                    for cv_n in cand_vs:
+                                        if cv_n in env:
+                                            for ro in env[cv_n]["origins"]:
+                                                if ro[0] == "param":
+                                                    if ".startsWith(" in rexpr:
+                                                        s_pguards.setdefault(ro[1], set()).add("path")
+                                                    else:
+                                                        s_p2r_guards.setdefault(ro[1], set()).add("path")
                             if re.search(r"\.(?:equals|equalsIgnoreCase)\s*\(\s*\"(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\"]*\"", rexpr) or re.search(r"(?:<=|<)\s*(?:0x[0-9A-Fa-f]+|[1-9]\d*)", rexpr):
                                 gk = "host" if "equals" in rexpr else "upper"
                                 for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
@@ -1179,6 +1295,20 @@ def _python_analyze_ir_ssa(
                                         for ro in env[t]["origins"]:
                                             if ro[0] == "param":
                                                 s_pguards.setdefault(ro[1], set()).add(gk)
+                            if not rexpr.startswith("!"):
+                                for cm_d in call_tok_re.finditer(rexpr):
+                                    if not cm_d.group(1):
+                                        r_d = local_types.get(cm_d.group(2) or "", cm_d.group(2) or "")
+                                        m_d = cm_d.group(3) or ""
+                                        lp_d = rexpr.find("(", cm_d.start())
+                                        rp_d = rexpr.rfind(")")
+                                        args_d = _py_split_top_args(rexpr[lp_d + 1 : rp_d]) if (lp_d != -1 and rp_d > lp_d) else []
+                                        for cf_d, _ in resolve_callees_py(fid, r_d, m_d, False):
+                                            for gp_i, gm_s in summaries[cf_d]["param_guards"].items():
+                                                if gp_i < len(args_d) and args_d[gp_i].strip() in env:
+                                                    for ro in env[args_d[gp_i].strip()]["origins"]:
+                                                        if ro[0] == "param":
+                                                            s_pguards.setdefault(ro[1], set()).update(gm_s)
                             if _PY_SRC_API_RE.search(rexpr):
                                 s_s2r.append((_PY_SRC_API_RE.search(rexpr).group(1), ln))
                             for t in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rexpr):
@@ -1188,6 +1318,8 @@ def _python_analyze_ir_ssa(
                                     for ro in env[t]["origins"]:
                                         if ro[0] == "param":
                                             s_p2r.add(ro[1])
+                                            if env[t]["guards"]:
+                                                s_p2r_guards.setdefault(ro[1], set()).update(env[t]["guards"])
                                         elif ro[0] == "src":
                                             s_s2r.append((ro[1], ro[2]))
 
@@ -1240,6 +1372,25 @@ def _python_analyze_ir_ssa(
                                 continue
 
                             known_consts.pop(vname, None)
+                            deps_rhs: set[str] = set()
+                            for id_d in re.findall(r"\b([A-Za-z_$][\w$]*)\b", rhs_s):
+                                if id_d in env and id_d != vname:
+                                    deps_rhs.add(id_d)
+                                for sd_d in derived_from_vars.get(id_d, ()):
+                                    if sd_d != vname:
+                                        deps_rhs.add(sd_d)
+                            if deps_rhs:
+                                derived_from_vars[vname] = deps_rhs
+                            else:
+                                derived_from_vars.pop(vname, None)
+                            if (
+                                re.search(r"\b(?:getCanonicalPath|getCanonicalFile|toRealPath|realpath|CanonicalizePath)\b", rhs_s)
+                                or (".toAbsolutePath(" in rhs_s and ".normalize(" in rhs_s)
+                                or (".normalize(" in rhs_s and any((d in canonical_path_vars or d in checked_non_abs_vars) for d in deps_rhs))
+                            ):
+                                canonical_path_vars.add(vname)
+                            else:
+                                canonical_path_vars.discard(vname)
                             new_origs: set[Any] = set()
                             new_guards: set[str] = set()
                             alloc_by: set[Any] = set()
@@ -1400,10 +1551,17 @@ def _python_analyze_ir_ssa(
                                             local_types[vname] = next(iter(summaries[cf_r]["ret_concrete_types"]))
                                         for p_i in summaries[cf_r]["param_to_ret"]:
                                             if p_i >= sh and (p_i - sh) < len(cargs):
-                                                ca = cargs[p_i - sh]
-                                                if ca in env:
-                                                    new_origs |= env[ca]["origins"]
-                                                    taint_atoms |= env[ca]["atoms"]
+                                                ca = cargs[p_i - sh].strip()
+                                                ret_g_set = summaries[cf_r]["param_to_ret_guards"].get(p_i, set())
+                                                if ret_g_set:
+                                                    new_guards |= ret_g_set
+                                                    if not _PY_CONST_RE.match(ca) and bb_feasible and not cur_atoms and not saw_unguarded_taint_sink:
+                                                        verified_fn_guards |= ret_g_set
+                                                for ca_tok in re.findall(r"\b([A-Za-z_$][\w$]*)\b", ca):
+                                                    if ca_tok in env and not env[ca_tok]["const"]:
+                                                        new_origs |= env[ca_tok]["origins"]
+                                                        new_guards |= env[ca_tok]["guards"]
+                                                        taint_atoms |= env[ca_tok]["atoms"]
                                         for sl, swl in summaries[cf_r]["source_to_ret"]:
                                             new_origs.add(("src", sl, swl))
                                         for p_i, fcls, ffld, fln in summaries[cf_r]["param_to_field"]:
@@ -1533,12 +1691,18 @@ def _python_analyze_ir_ssa(
                         if cname_c in sink_map:
                             any_sink = True
                             skind, ssig = sink_map[cname_c]
-                            t_idx = (
-                                2
-                                if skind == "mem_copy_length"
-                                else (1 if cname_c in {"strcpy", "sqlite3_exec", "loadDataWithBaseURL"} else (2 if cname_c == "sprintf" else 0))
-                            )
-                            if t_idx < len(cargs):
+                            if cname_c == "ProcessBuilder" and len(cargs) >= 2:
+                                cand_t_indices = list(range(len(cargs))) if _PY_SHELL_LIT_RE.match(cargs[0]) else [0]
+                            elif cname_c == "ProcessBuilder":
+                                cand_t_indices = list(range(len(cargs)))
+                            else:
+                                _single_t = (
+                                    2
+                                    if skind == "mem_copy_length"
+                                    else (1 if cname_c in {"strcpy", "sqlite3_exec", "loadDataWithBaseURL"} else (2 if cname_c == "sprintf" else 0))
+                                )
+                                cand_t_indices = [_single_t] if _single_t < len(cargs) else []
+                            for t_idx in cand_t_indices:
                                 targ_expr = cargs[t_idx]
                                 t_origs: set[Any] = set()
                                 t_guards: set[str] = set()
@@ -1633,6 +1797,7 @@ def _python_analyze_ir_ssa(
                                 if t_origs:
                                     any_tainted_sink = True
                                 if t_origs and (override_vkind or override_gnote or req_g not in t_guards):
+                                    saw_unguarded_taint_sink = True
                                     for o in t_origs:
                                         if o[0] == "param":
                                             s_p2sinks.append(
@@ -1711,6 +1876,38 @@ def _python_analyze_ir_ssa(
                                                         ],
                                                     }
                                                 )
+
+                        if resolved_targets and bb_feasible:
+                            must_post_g: dict[int, set[str]] | None = None
+                            for cf_chk, is_j_chk in resolved_targets:
+                                sh_chk = 2 if is_j_chk else 0
+                                cur_pg: dict[int, set[str]] = {}
+                                for p_idx_g, gm_set in summaries[cf_chk]["normal_exit_param_guards"].items():
+                                    if p_idx_g >= sh_chk and gm_set:
+                                        cur_pg[p_idx_g - sh_chk] = set(gm_set)
+                                if must_post_g is None:
+                                    must_post_g = cur_pg
+                                else:
+                                    must_post_g = {
+                                        k_g: (v_g & cur_pg[k_g])
+                                        for k_g, v_g in must_post_g.items()
+                                        if k_g in cur_pg and (v_g & cur_pg[k_g])
+                                    }
+                            if must_post_g:
+                                called_throwing_validator = True
+                                for ca_idx, gm_set in must_post_g.items():
+                                    if ca_idx < len(cargs) and not _PY_CONST_RE.match(cargs[ca_idx]):
+                                        if not cur_atoms and not saw_unguarded_taint_sink:
+                                            verified_fn_guards |= gm_set
+                                        matched_origs: set[Any] = set()
+                                        for tok_g in re.findall(r"\b([A-Za-z_$][\w$]*)\b", cargs[ca_idx]):
+                                            if tok_g in env and not env[tok_g]["const"]:
+                                                env[tok_g] = {**env[tok_g], "guards": set(env[tok_g]["guards"]) | gm_set}
+                                                matched_origs |= env[tok_g]["origins"]
+                                        if matched_origs and not cur_atoms:
+                                            for ev_k, ev_v in list(env.items()):
+                                                if not ev_v["const"] and ev_v["origins"] == matched_origs:
+                                                    env[ev_k] = {**ev_v, "guards": set(ev_v["guards"]) | gm_set}
 
                         for cf_c, is_j in resolved_targets:
                             sh = 2 if is_j else 0
@@ -1908,6 +2105,8 @@ def _python_analyze_ir_ssa(
                                     any_tainted_sink = True
                                 if not ov_vkind_h and not ov_gnote_h and req_g in a_guards:
                                     continue
+                                if a_origs:
+                                    saw_unguarded_taint_sink = True
                                 step = {
                                     "symbol": funcs[cf_c]["symbol"],
                                     "rel_path": f["rel_path"],
@@ -1992,11 +2191,40 @@ def _python_analyze_ir_ssa(
 
                     _pop_inline()
 
+                if not ended_with_terminal:
+                    non_bool_exit_guards.append(
+                        {
+                            pidx_s: set(env.get(pn_s, {}).get("guards", set()))
+                            for pidx_s, pn_s in enumerate(f["params"])
+                        }
+                    )
+                if has_false_return and true_return_guards:
+                    for pidx_s in range(len(f["params"])):
+                        inter_s: set[str] | None = None
+                        for snap_t in true_return_guards:
+                            gh = snap_t.get(pidx_s, set())
+                            inter_s = set(gh) if inter_s is None else (inter_s & gh)
+                        if inter_s:
+                            s_pguards.setdefault(pidx_s, set()).update(inter_s)
+                if (has_throw_exit or called_throwing_validator) and not has_false_return and non_bool_exit_guards:
+                    for pidx_s in range(len(f["params"])):
+                        inter_n: set[str] | None = None
+                        for snap_n in non_bool_exit_guards:
+                            gh = snap_n.get(pidx_s, set())
+                            inter_n = set(gh) if inter_n is None else (inter_n & gh)
+                        fin_n = set(inter_n or ())
+                        if len(non_bool_exit_guards) == 1:
+                            fin_n |= s_p2r_guards.get(pidx_s, set())
+                        if fin_n:
+                            s_normal_pguards[pidx_s] = fin_n
+
                 summaries[fid] = {
                     "param_to_ret": s_p2r,
+                    "param_to_ret_guards": s_p2r_guards,
                     "source_to_ret": s_s2r,
                     "ret_concrete_types": s_ret_types,
                     "param_guards": s_pguards,
+                    "normal_exit_param_guards": s_normal_pguards,
                     "param_to_field": s_p2f,
                     "param_to_offset": s_p2off,
                     "out_param_from_param": s_out_p2p,
@@ -2004,6 +2232,16 @@ def _python_analyze_ir_ssa(
                     "param_to_sinks": s_p2sinks,
                     "field_to_sinks": s_f2sinks,
                 }
+                if sweep == 1 and verified_fn_guards:
+                    verified_guards_out.append(
+                        {
+                            "rel_path": f["rel_path"],
+                            "symbol": f["symbol"],
+                            "method_name": f["method_name"],
+                            "start_line": f["start_line"],
+                            "guards": sorted(verified_fn_guards),
+                        }
+                    )
                 if sweep == 1 and any_sink and not any_tainted_sink:
                     if overwritten_const:
                         disproofs.append(
@@ -2044,9 +2282,11 @@ def _python_analyze_ir_ssa(
             "max_chain_hops": max((x["hop_count"] for x in dedup_findings), default=0),
             "findings_count": len(dedup_findings),
             "ssa_const_disproofs_count": len(disproofs),
+            "verified_guard_functions_count": len(verified_guards_out),
         },
         "findings": dedup_findings,
         "ssa_const_disproofs": disproofs,
+        "verified_guards": verified_guards_out,
         "jni_links": jni_links,
     }
 
@@ -2158,6 +2398,21 @@ def run_ir_ssa_multihop_analysis(
     for n in nodes:
         by_file_and_line[(n.file_path, n.start_line)] = n
         by_file_and_method.setdefault((n.file_path, n.method_name), n)
+
+    # 0. Attach IR/SSA interprocedurally verified function guards (`void` throwing validators, sanitizer returns, boolean predicates)
+    for vg in res.get("verified_guards") or ():
+        rel_vg = str(vg["rel_path"])
+        sline_vg = int(vg["start_line"])
+        mname_vg = str(vg["method_name"])
+        target_vg = by_file_and_line.get((rel_vg, sline_vg)) or by_file_and_method.get((rel_vg, mname_vg))
+        if target_vg is not None:
+            glist = [str(g) for g in (vg.get("guards") or ()) if g]
+            if glist:
+                cur_vg = target_vg.context.setdefault("ir_ssa_verified_guards", [])
+                for g in glist:
+                    if g not in cur_vg:
+                        cur_vg.append(g)
+                target_vg.has_guard_check = True
 
     # 1. Apply SSA disproofs (constant overwrite OR mutually-exclusive / dead-predicate infeasible path)
     for disp in res.get("ssa_const_disproofs") or ():

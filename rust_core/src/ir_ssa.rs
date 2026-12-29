@@ -1,4 +1,4 @@
-//! v2.8.0 Single-Language Deep Micro-IR/CFG-SSA, Path-Predicated Symbolic Interval/Overflow & Memory-SSA Engine
+//! v2.9.0 Single-Language Deep Micro-IR/CFG-SSA, Exception-Dominated Guard Summary Inference & Symbolic Interval Engine
 //! (`hnuhound_analyze_ir_ssa_json`).
 //!
 //! Designed specifically for real-world post-unpacking Android & native binary security auditing:
@@ -274,6 +274,38 @@ pub struct JniLinkRecord {
     pub binding_kind: String, // "static_mangled" | "register_natives"
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct VerifiedFunctionGuards {
+    pub rel_path: String,
+    pub symbol: String,
+    pub method_name: String,
+    pub start_line: usize,
+    pub guards: Vec<String>,
+}
+
+fn guard_mask_to_names(m: GuardMask) -> Vec<String> {
+    let mut out = Vec::new();
+    if (m & GUARD_HOST_DOMAIN) != 0 {
+        out.push("host".to_string());
+    }
+    if (m & GUARD_PATH_CANONICAL) != 0 {
+        out.push("path".to_string());
+    }
+    if (m & GUARD_SHELL_SQL_ESCAPE) != 0 {
+        out.push("escape".to_string());
+    }
+    if (m & GUARD_LOWER_BOUND) != 0 {
+        out.push("lower".to_string());
+    }
+    if (m & GUARD_UPPER_BOUND) != 0 {
+        out.push("upper".to_string());
+    }
+    if (m & GUARD_CALLER_AUTH) != 0 {
+        out.push("auth".to_string());
+    }
+    out
+}
+
 #[derive(Serialize, Default, Clone, Debug)]
 pub struct IrSsaStats {
     pub functions_lowered: usize,
@@ -285,6 +317,7 @@ pub struct IrSsaStats {
     pub max_chain_hops: usize,
     pub findings_count: usize,
     pub ssa_const_disproofs_count: usize,
+    pub verified_guard_functions_count: usize,
 }
 
 #[derive(Serialize)]
@@ -292,6 +325,7 @@ struct IrSsaResp {
     stats: IrSsaStats,
     findings: Vec<IrSsaFinding>,
     ssa_const_disproofs: Vec<SsaConstDisproof>,
+    verified_guards: Vec<VerifiedFunctionGuards>,
     jni_links: Vec<JniLinkRecord>,
 }
 
@@ -440,6 +474,7 @@ enum Terminator {
         false_bb: BlockId,
     },
     Return(Option<ValueId>, usize),
+    Throw,
 }
 
 #[derive(Clone, Debug)]
@@ -487,6 +522,9 @@ struct LoweredFunction {
     num_phis: usize,
     reassigned_from_nonconst_to_const: Vec<String>,
     returned_guard_checks: Vec<(ValueId, GuardMask)>,
+    normal_exit_param_vids: Vec<(Option<bool>, Vec<(usize, ValueId)>)>,
+    positive_return_vals: Vec<ValueId>,
+    has_throw_exit: bool,
 }
 
 // ============================================================================
@@ -623,6 +661,12 @@ struct SsaBuilder<'a> {
     ever_held_nonconst: HashSet<String>,
     reassigned_to_const: BTreeSet<String>,
     returned_guard_checks: Vec<(ValueId, GuardMask)>,
+    derived_from_vars: HashMap<String, BTreeSet<String>>,
+    canonical_path_vars: HashSet<String>,
+    checked_non_abs_vars: HashSet<String>,
+    normal_exit_param_vids: Vec<(Option<bool>, Vec<(usize, ValueId)>)>,
+    positive_return_vals: Vec<ValueId>,
+    has_throw_exit: bool,
     // Maps SSA ValueId -> true if definitely a constant literal
     is_const_val: Vec<bool>,
 }
@@ -657,8 +701,25 @@ impl<'a> SsaBuilder<'a> {
             ever_held_nonconst: HashSet::new(),
             reassigned_to_const: BTreeSet::new(),
             returned_guard_checks: Vec::new(),
+            derived_from_vars: HashMap::new(),
+            canonical_path_vars: HashSet::new(),
+            checked_non_abs_vars: HashSet::new(),
+            normal_exit_param_vids: Vec::new(),
+            positive_return_vals: Vec::new(),
+            has_throw_exit: false,
             is_const_val: Vec::new(),
         }
+    }
+
+    fn snapshot_param_env(&self, env: &HashMap<String, ValueId>) -> Vec<(usize, ValueId)> {
+        let mut out = Vec::with_capacity(self.param_idx_map.len());
+        for (pname, &pidx) in &self.param_idx_map {
+            if let Some(&vid) = env.get(pname) {
+                out.push((pidx, vid));
+            }
+        }
+        out.sort_by_key(|&(pidx, _)| pidx);
+        out
     }
 
     fn alloc_val(&mut self, is_const: bool) -> ValueId {
@@ -749,6 +810,14 @@ impl<'a> SsaBuilder<'a> {
         }
         if p.guard_path_call.is_match(trimmed) {
             mask |= GUARD_PATH_CANONICAL;
+        } else if let Some(sw_pos) = trimmed.find(".startsWith(") {
+            let prefix = &trimmed[..sw_pos];
+            for cap in p.ident_tok.captures_iter(prefix) {
+                if self.canonical_path_vars.contains(&cap[1]) {
+                    mask |= GUARD_PATH_CANONICAL;
+                    break;
+                }
+            }
         }
         if p.guard_escape_call.is_match(trimmed) {
             mask |= GUARD_SHELL_SQL_ESCAPE;
@@ -758,25 +827,34 @@ impl<'a> SsaBuilder<'a> {
         }
 
         if mask != GUARD_NONE {
+            let (on_t, on_f) = if is_negated || trimmed.contains("!=") {
+                (GUARD_NONE, mask)
+            } else {
+                (mask, GUARD_NONE)
+            };
+            let (eff_t, eff_f) = if trimmed.contains("!=") && !trimmed.starts_with('!') {
+                (GUARD_NONE, mask)
+            } else if is_negated {
+                (GUARD_NONE, mask)
+            } else {
+                (on_t, on_f)
+            };
+            let mut target_vars: BTreeSet<String> = BTreeSet::new();
             for cap in p.ident_tok.captures_iter(trimmed) {
                 let id = &cap[1];
                 if env.contains_key(id) {
-                    let (on_t, on_f) = if is_negated || trimmed.contains("!=") {
-                        (GUARD_NONE, mask)
-                    } else {
-                        (mask, GUARD_NONE)
-                    };
-                    // Note: `host != "trusted.com"` -> true branch exits, false branch is guarded;
-                    // `host == "trusted.com"` -> true branch is guarded.
-                    let (eff_t, eff_f) = if trimmed.contains("!=") && !trimmed.starts_with('!') {
-                        (GUARD_NONE, mask)
-                    } else if is_negated {
-                        (GUARD_NONE, mask)
-                    } else {
-                        (on_t, on_f)
-                    };
-                    res.push((id.to_string(), eff_t, eff_f));
+                    target_vars.insert(id.to_string());
                 }
+                if let Some(deps) = self.derived_from_vars.get(id) {
+                    for dv in deps {
+                        if env.contains_key(dv) {
+                            target_vars.insert(dv.clone());
+                        }
+                    }
+                }
+            }
+            for tv in target_vars {
+                res.push((tv, eff_t, eff_f));
             }
         }
 
@@ -1079,31 +1157,52 @@ impl<'a> SsaBuilder<'a> {
         let kind = stmt.kind();
         match kind {
             "comment" | "line_comment" | "block_comment" => Some((cur_bb, env)),
-            "block" | "compound_statement" | "try_statement" => {
-                if kind == "try_statement" {
+            "block" | "compound_statement" | "try_statement" | "try_with_resources_statement" | "synchronized_statement" => {
+                if kind == "try_with_resources_statement" {
+                    if let Some(res_n) = stmt.child_by_field_name("resources") {
+                        let line = byte_to_line_1based(self.src, res_n.start_byte());
+                        let mut rcur = res_n.walk();
+                        for rch in res_n.named_children(&mut rcur) {
+                            let rtxt_s = ntext(self.src, rch).trim();
+                            if !rtxt_s.is_empty() {
+                                self.lower_linear_statement_text(rtxt_s, cur_bb, &mut env, line);
+                            }
+                        }
+                    }
+                }
+                if matches!(kind, "try_statement" | "try_with_resources_statement" | "synchronized_statement") {
                     if let Some(body) = stmt.child_by_field_name("body") {
                         return self.lower_ast_block(body, cur_bb, env);
                     }
                 }
                 self.lower_ast_block(stmt, cur_bb, env)
             }
-            "return_statement" | "throw_statement" => {
+            "throw_statement" => {
                 let line = byte_to_line_1based(self.src, stmt.start_byte());
                 let raw = ntext(self.src, stmt);
-                let inner = raw
-                    .trim()
-                    .trim_start_matches("return")
-                    .trim_start_matches("throw")
-                    .trim_end_matches(';')
-                    .trim();
+                let inner = raw.trim().trim_start_matches("throw").trim_end_matches(';').trim();
+                if !inner.is_empty() {
+                    let _ = self.lower_expr_text(inner, cur_bb, &mut env, line);
+                }
+                self.has_throw_exit = true;
+                self.blocks[cur_bb].term = Terminator::Throw;
+                None
+            }
+            "return_statement" => {
+                let line = byte_to_line_1based(self.src, stmt.start_byte());
+                let raw = ntext(self.src, stmt);
+                let inner = raw.trim().trim_start_matches("return").trim_end_matches(';').trim();
                 let ret_v = if inner.is_empty() {
                     None
                 } else {
                     let v = self.lower_expr_text(inner, cur_bb, &mut env, line);
+                    if !inner.starts_with('!') {
+                        self.positive_return_vals.push(v);
+                    }
                     // Record if return expression itself tests a security guard on a parameter/variable
                     for (gvar, gt, gf) in self.extract_cond_guards(inner, &env) {
                         let gm = gt | gf;
-                        if gm != GUARD_NONE {
+                        if gm != GUARD_NONE && !inner.starts_with('!') {
                             if let Some(&gv) = env.get(&gvar) {
                                 self.returned_guard_checks.push((gv, gm));
                             }
@@ -1111,6 +1210,14 @@ impl<'a> SsaBuilder<'a> {
                     }
                     Some(v)
                 };
+                if is_atom_set_sat(&self.blocks[cur_bb].path_atoms) {
+                    let bool_tag = match inner {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    };
+                    self.normal_exit_param_vids.push((bool_tag, self.snapshot_param_env(&env)));
+                }
                 self.blocks[cur_bb].term = Terminator::Return(ret_v, line);
                 None
             }
@@ -1119,7 +1226,49 @@ impl<'a> SsaBuilder<'a> {
                 let cond_node = stmt.child_by_field_name("condition");
                 let cond_txt = cond_node.map(|n| ntext(self.src, n)).unwrap_or("");
                 let line = byte_to_line_1based(self.src, stmt.start_byte());
-                let cond_call_guard_var = self.find_single_arg_call_in_cond(cond_txt, cur_bb, &mut env, line);
+                let cons_check = stmt.child_by_field_name("consequence");
+                let alt_check = stmt.child_by_field_name("alternative");
+                if cond_txt.contains(".isAbsolute(") {
+                    let mut ct = cond_txt.trim();
+                    while ct.starts_with('(') && ct.ends_with(')') && matching_outer_parens(ct) {
+                        ct = ct[1..ct.len() - 1].trim();
+                    }
+                    let neg_abs = ct.contains("!isAbsolute(") || ct.starts_with('!');
+                    let branch_exits = if neg_abs {
+                        alt_check
+                            .map(|a| {
+                                let t = ntext(self.src, a);
+                                t.contains("return") || t.contains("throw")
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        cons_check
+                            .map(|c| {
+                                let t = ntext(self.src, c);
+                                t.contains("return") || t.contains("throw")
+                            })
+                            .unwrap_or(false)
+                    };
+                    if branch_exits {
+                        let p_id = ir_patterns();
+                        let mut non_abs = Vec::new();
+                        for cap in p_id.ident_tok.captures_iter(ct) {
+                            let id = &cap[1];
+                            if env.contains_key(id) {
+                                non_abs.push(id.to_string());
+                            }
+                            if let Some(deps) = self.derived_from_vars.get(id) {
+                                for dv in deps {
+                                    non_abs.push(dv.clone());
+                                }
+                            }
+                        }
+                        for nv in non_abs {
+                            self.checked_non_abs_vars.insert(nv);
+                        }
+                    }
+                }
+                let cond_call_guard_vars = self.find_call_arg_vars_in_cond(cond_txt, cur_bb, &mut env, line);
                 let cond_guards = self.extract_cond_guards(cond_txt, &env);
                 let num_bounds = self.extract_numeric_bounds(cond_txt, &env);
                 let branch_atom = self.extract_branch_atom(cond_txt);
@@ -1218,23 +1367,25 @@ impl<'a> SsaBuilder<'a> {
                         }
                     }
                 }
-                if let Some((recv_hint, callee_name, arg_var, is_neg)) = cond_call_guard_var {
+                if let Some((recv_hint, callee_name, arg_pairs, is_neg)) = cond_call_guard_vars {
                     let target_bb = if is_neg { else_bb } else { then_bb };
                     let target_env = if is_neg { &mut else_env } else { &mut then_env };
-                    if let Some(&old_v) = target_env.get(&arg_var) {
-                        let rv = self.alloc_val(self.is_const_val[old_v]);
-                        self.blocks[target_bb].insts.push(IrInst::Call {
-                            dst: Some(rv),
-                            receiver: None,
-                            receiver_type_hint: format!("__GUARD_REFINE__:{recv_hint}::{callee_name}"),
-                            callee_name,
-                            indirect_callee: None,
-                            args: vec![old_v],
-                            out_writes: Vec::new(),
-                            line,
-                            is_constructor: false,
-                        });
-                        target_env.insert(arg_var, rv);
+                    for (arg_idx, arg_var) in arg_pairs {
+                        if let Some(&old_v) = target_env.get(&arg_var) {
+                            let rv = self.alloc_val(self.is_const_val[old_v]);
+                            self.blocks[target_bb].insts.push(IrInst::Call {
+                                dst: Some(rv),
+                                receiver: None,
+                                receiver_type_hint: format!("__GUARD_REFINE__:{recv_hint}::{callee_name}::{arg_idx}"),
+                                callee_name: callee_name.clone(),
+                                indirect_callee: None,
+                                args: vec![old_v],
+                                out_writes: Vec::new(),
+                                line,
+                                is_constructor: false,
+                            });
+                            target_env.insert(arg_var, rv);
+                        }
                     }
                 }
 
@@ -1245,10 +1396,16 @@ impl<'a> SsaBuilder<'a> {
                     Some(c) => {
                         let c_txt = ntext(self.src, c);
                         let r = self.lower_ast_stmt(c, then_bb, then_env);
-                        if r.is_some() && (c_txt.contains("abort(") || c_txt.contains("exit(")) {
-                            None
+                        if let Some((tb_end, _)) = r {
+                            if c_txt.contains("abort(") || c_txt.contains("exit(") {
+                                self.has_throw_exit = true;
+                                self.blocks[tb_end].term = Terminator::Throw;
+                                None
+                            } else {
+                                r
+                            }
                         } else {
-                            r
+                            None
                         }
                     }
                     None => Some((then_bb, then_env)),
@@ -1435,6 +1592,24 @@ impl<'a> SsaBuilder<'a> {
                 self.blocks[cur_bb].term = Terminator::Jump(body_bb);
                 self.add_edge(cur_bb, body_bb);
                 let pre_env = env.clone();
+                let loop_line = byte_to_line_1based(self.src, stmt.start_byte());
+                if let Some(cond_n) = stmt.child_by_field_name("condition") {
+                    let c_raw = ntext(self.src, cond_n);
+                    static WHILE_ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
+                    let ware = WHILE_ASSIGN_RE.get_or_init(|| {
+                        Regex::new(r"\(\s*([A-Za-z_$][\w$]*)\s*=\s*([^=][^;\n]*?)\)\s*!=")
+                            .unwrap()
+                    });
+                    if let Some(wc) = ware.captures(c_raw) {
+                        let assign_s = format!("{} = {}", &wc[1], wc[2].trim());
+                        self.lower_linear_statement_text(&assign_s, body_bb, &mut env, loop_line);
+                    }
+                } else if kind == "enhanced_for_statement" {
+                    if let (Some(vn), Some(val_n)) = (stmt.child_by_field_name("name"), stmt.child_by_field_name("value")) {
+                        let assign_s = format!("{} = {}", ntext(self.src, vn).trim(), ntext(self.src, val_n).trim());
+                        self.lower_linear_statement_text(&assign_s, body_bb, &mut env, loop_line);
+                    }
+                }
                 let body_node = stmt.child_by_field_name("body");
                 let post = match body_node {
                     Some(bn) => self.lower_ast_stmt(bn, body_bb, env),
@@ -1462,13 +1637,13 @@ impl<'a> SsaBuilder<'a> {
         }
     }
 
-    fn find_single_arg_call_in_cond(
+    fn find_call_arg_vars_in_cond(
         &mut self,
         cond_txt: &str,
         cur_bb: BlockId,
         env: &mut HashMap<String, ValueId>,
         line: usize,
-    ) -> Option<(String, String, String, bool)> {
+    ) -> Option<(String, String, Vec<(usize, String)>, bool)> {
         let mut t = cond_txt.trim();
         while t.starts_with('(') && t.ends_with(')') && matching_outer_parens(t) {
             t = t[1..t.len() - 1].trim();
@@ -1506,12 +1681,16 @@ impl<'a> SsaBuilder<'a> {
                 .unwrap_or_else(|| raw_recv.to_string())
         };
         let args = split_top_level_args(&core[lp + 1..rp]);
-        for a in &args {
+        let mut matched_args = Vec::new();
+        for (idx_a, a) in args.iter().enumerate() {
             let at = a.trim();
             if env.contains_key(at) {
-                let _ = self.lower_expr_text(core, cur_bb, env, line);
-                return Some((recv_hint, callee.to_string(), at.to_string(), is_neg));
+                matched_args.push((idx_a, at.to_string()));
             }
+        }
+        if !matched_args.is_empty() {
+            let _ = self.lower_expr_text(core, cur_bb, env, line);
+            return Some((recv_hint, callee.to_string(), matched_args, is_neg));
         }
         None
     }
@@ -1715,6 +1894,37 @@ impl<'a> SsaBuilder<'a> {
                     }
                 } else {
                     self.ptr_targets.remove(&var_name);
+                }
+
+                let mut deps: BTreeSet<String> = BTreeSet::new();
+                for cap in p.ident_tok.captures_iter(rhs) {
+                    let id = &cap[1];
+                    if env.contains_key(id) && id != var_name {
+                        deps.insert(id.to_string());
+                    }
+                    if let Some(sub_deps) = self.derived_from_vars.get(id) {
+                        for sd in sub_deps {
+                            if sd != &var_name {
+                                deps.insert(sd.clone());
+                            }
+                        }
+                    }
+                }
+                if !deps.is_empty() {
+                    self.derived_from_vars.insert(var_name.clone(), deps.clone());
+                } else {
+                    self.derived_from_vars.remove(&var_name);
+                }
+                let is_canon_path = p.guard_path_call.is_match(rhs)
+                    || (rhs.contains(".toAbsolutePath(") && rhs.contains(".normalize("))
+                    || (rhs.contains(".normalize(")
+                        && deps.iter().any(|d| {
+                            self.canonical_path_vars.contains(d) || self.checked_non_abs_vars.contains(d)
+                        }));
+                if is_canon_path {
+                    self.canonical_path_vars.insert(var_name.clone());
+                } else {
+                    self.canonical_path_vars.remove(&var_name);
                 }
 
                 let rhs_v = self.lower_expr_text(rhs, bb, env, line);
@@ -1995,14 +2205,42 @@ impl<'a> SsaBuilder<'a> {
                                 });
                             }
                         } else if short_cls == "ProcessBuilder" {
-                            for &av in &arg_vids {
+                            let is_shell_cmd = arg_strs
+                                .first()
+                                .and_then(|s| extract_string_lit(s))
+                                .map(|lit| {
+                                    let b = lit
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or(&lit)
+                                        .rsplit('\\')
+                                        .next()
+                                        .unwrap_or(&lit)
+                                        .to_ascii_lowercase();
+                                    matches!(
+                                        b.as_str(),
+                                        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "su"
+                                    )
+                                })
+                                .unwrap_or(false);
+                            if arg_vids.len() >= 2 && !is_shell_cmd {
                                 self.blocks[bb].insts.push(IrInst::DirectSink {
                                     kind: SinkKind::CommandExec,
-                                    tainted_val: av,
+                                    tainted_val: arg_vids[0],
                                     dst_buf: None,
                                     line,
                                     sink_api: "new ProcessBuilder".to_string(),
                                 });
+                            } else {
+                                for &av in &arg_vids {
+                                    self.blocks[bb].insts.push(IrInst::DirectSink {
+                                        kind: SinkKind::CommandExec,
+                                        tainted_val: av,
+                                        dst_buf: None,
+                                        line,
+                                        sink_api: "new ProcessBuilder".to_string(),
+                                    });
+                                }
                             }
                         } else if short_cls == "File" && !arg_vids.is_empty() {
                             let dst = self.alloc_val(arg_vids.iter().all(|&v| self.is_const_val[v]));
@@ -2239,6 +2477,9 @@ impl<'a> SsaBuilder<'a> {
                 "append" | "putExtra" | "setData" | "replace" | "substring" | "trim"
                     | "toString" | "parse" | "toUri" | "decode" | "encodeToString"
                     | "fromJson" | "optString" | "getAsString" | "valueOf"
+                    | "resolve" | "resolveSibling" | "toAbsolutePath" | "normalize"
+                    | "toPath" | "toFile" | "getAbsolutePath" | "getAbsoluteFile"
+                    | "getParentFile" | "getName"
                     | "LODWORD" | "HIDWORD" | "LOWORD" | "LOBYTE" | "COERCE_UNSIGNED_INT64"
             ) {
                 let mut srcs = arg_vids.clone();
@@ -3651,7 +3892,13 @@ fn lower_single_ast_function(
         }
         env.insert(pname.clone(), vid);
     }
-    let _ = builder.lower_ast_block(body_node, 0, env);
+    if let Some((exit_bb, exit_env)) = builder.lower_ast_block(body_node, 0, env) {
+        if is_atom_set_sat(&builder.blocks[exit_bb].path_atoms)
+            && !matches!(builder.blocks[exit_bb].term, Terminator::Return(_, _) | Terminator::Throw)
+        {
+            builder.normal_exit_param_vids.push((None, builder.snapshot_param_env(&exit_env)));
+        }
+    }
     let symbol = if lang == "java" {
         format!("{current_cls}.{method_name}")
     } else if current_cls.is_empty() {
@@ -3682,6 +3929,9 @@ fn lower_single_ast_function(
         num_phis: builder.num_phis,
         reassigned_from_nonconst_to_const: builder.reassigned_to_const.into_iter().collect(),
         returned_guard_checks: builder.returned_guard_checks,
+        normal_exit_param_vids: builder.normal_exit_param_vids,
+        positive_return_vals: builder.positive_return_vals,
+        has_throw_exit: builder.has_throw_exit,
     })
 }
 
@@ -3760,10 +4010,34 @@ fn lower_kotlin_or_fallback_file(
             }
             // Early-return Kotlin / fallback guard: `if (!guard(x)) return` or `val uri = intent.data ?: return`
             if trimmed.starts_with("if ") || trimmed.starts_with("if(") {
-                if trimmed.contains("return") || trimmed.contains("throw ") {
+                let next_lines_throw = body_lines
+                    .lines()
+                    .skip(off_idx)
+                    .take(4)
+                    .any(|l| l.contains("throw "));
+                let next_lines_exit = trimmed.contains("return")
+                    || trimmed.contains("throw ")
+                    || next_lines_throw;
+                if next_lines_throw {
+                    builder.has_throw_exit = true;
+                }
+                if next_lines_exit {
                     if let (Some(lp), Some(rp)) = (trimmed.find('('), trimmed.rfind(')')) {
                         if rp > lp {
                             let cond_s = &trimmed[lp + 1..rp];
+                            if cond_s.contains(".isAbsolute(") {
+                                for cap_id in p.ident_tok.captures_iter(cond_s) {
+                                    let id_s = &cap_id[1];
+                                    if env.contains_key(id_s) {
+                                        builder.checked_non_abs_vars.insert(id_s.to_string());
+                                    }
+                                    if let Some(ds) = builder.derived_from_vars.get(id_s).cloned() {
+                                        for d_v in ds {
+                                            builder.checked_non_abs_vars.insert(d_v);
+                                        }
+                                    }
+                                }
+                            }
                             for (vname, _gt, gf) in builder.extract_cond_guards(cond_s, &env) {
                                 if gf != GUARD_NONE {
                                     if let Some(&old_v) = env.get(&vname) {
@@ -3785,25 +4059,43 @@ fn lower_kotlin_or_fallback_file(
                             }
                         }
                     }
-                    continue;
+                    if trimmed.contains("return") || trimmed.contains("throw ") {
+                        continue;
+                    }
                 }
+            }
+            if trimmed.starts_with("throw ") {
+                builder.has_throw_exit = true;
+                continue;
             }
             if let Some(ret_rest) = trimmed.strip_prefix("return ") {
                 let expr_s = ret_rest.trim_end_matches(';').trim();
                 let rv = builder.lower_expr_text(expr_s, cur_bb, &mut env, ln_no);
+                if !expr_s.starts_with('!') {
+                    builder.positive_return_vals.push(rv);
+                }
                 for (gvar, gt, gf) in builder.extract_cond_guards(expr_s, &env) {
                     let gm = gt | gf;
-                    if gm != GUARD_NONE {
+                    if gm != GUARD_NONE && !expr_s.starts_with('!') {
                         if let Some(&gv) = env.get(&gvar) {
                             builder.returned_guard_checks.push((gv, gm));
                         }
                     }
                 }
+                let bool_tag = match expr_s {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                builder.normal_exit_param_vids.push((bool_tag, builder.snapshot_param_env(&env)));
                 builder.blocks[cur_bb].term = Terminator::Return(Some(rv), ln_no);
                 continue;
             }
             let clean_stmt = trimmed.split("?: return").next().unwrap_or(trimmed).trim();
             builder.lower_linear_statement_text(clean_stmt, cur_bb, &mut env, ln_no);
+        }
+        if !matches!(builder.blocks[cur_bb].term, Terminator::Return(_, _) | Terminator::Throw) {
+            builder.normal_exit_param_vids.push((None, builder.snapshot_param_env(&env)));
         }
 
         out.push(LoweredFunction {
@@ -3827,6 +4119,9 @@ fn lower_kotlin_or_fallback_file(
             num_phis: builder.num_phis,
             reassigned_from_nonconst_to_const: builder.reassigned_to_const.into_iter().collect(),
             returned_guard_checks: builder.returned_guard_checks,
+            normal_exit_param_vids: builder.normal_exit_param_vids,
+            positive_return_vals: builder.positive_return_vals,
+            has_throw_exit: builder.has_throw_exit,
         });
     }
 }
@@ -3903,6 +4198,7 @@ struct FuncSummary {
     source_to_ret: Vec<(String, usize, GuardMask)>,
     ret_concrete_types: BTreeSet<String>,
     param_guards: Vec<(usize, GuardMask)>,
+    normal_exit_param_guards: Vec<(usize, GuardMask)>,
     out_param_from_param: Vec<(usize, usize, GuardMask)>,          // (src_param, dst_out_param, guard)
     out_param_from_source: Vec<(usize, String, usize, GuardMask)>, // (dst_out_param, src_lbl, line, guard)
     param_to_class_field: Vec<(usize, String, String, GuardMask, usize)>,
@@ -3928,6 +4224,7 @@ struct SsaValFact {
     taint_atoms: BTreeSet<PathAtom>,
     concrete_types: BTreeSet<String>,
     fn_targets: BTreeSet<usize>,
+    bool_guard_on_origins: Vec<(BTreeSet<Origin>, GuardMask)>,
     has_partial_phi_guard: bool,
 }
 
@@ -3949,6 +4246,7 @@ impl Default for SsaValFact {
             taint_atoms: BTreeSet::new(),
             concrete_types: BTreeSet::new(),
             fn_targets: BTreeSet::new(),
+            bool_guard_on_origins: Vec::new(),
             has_partial_phi_guard: false,
         }
     }
@@ -4213,7 +4511,7 @@ fn compute_cfg_rpo(blocks: &[BasicBlock]) -> Vec<BlockId> {
                 dfs(false_bb, blocks, vis, post);
                 dfs(true_bb, blocks, vis, post);
             }
-            Terminator::Return(_, _) | Terminator::None => {}
+            Terminator::Return(_, _) | Terminator::Throw | Terminator::None => {}
         }
         post.push(u);
     }
@@ -4254,6 +4552,7 @@ fn evaluate_function_ssa(
     Vec<(String, String, String, usize, usize, GuardMask)>,
     Vec<IrSsaFinding>,
     Option<SsaConstDisproof>,
+    GuardMask,
 ) {
     let f = &idx.funcs[fid];
     let mut facts: Vec<SsaValFact> = vec![SsaValFact::default(); f.num_ssa_values];
@@ -4264,8 +4563,11 @@ fn evaluate_function_ssa(
     let mut new_tainted_fields = Vec::new();
     let mut findings = Vec::new();
     let mut any_sink_saw_taint = false;
+    let mut any_sink_saw_unguarded_taint = false;
     let mut any_sink_present = false;
     let mut saw_infeasible_pruned_sink = false;
+    let mut verified_fn_guards: GuardMask = GUARD_NONE;
+    let mut called_throwing_validator = false;
 
     let rpo_order = compute_cfg_rpo(&f.blocks);
     for pass in 0..2 {
@@ -4449,7 +4751,19 @@ fn evaluate_function_ssa(
                         if srcs.len() == 1 && val_access_path[srcs[0]].is_some() {
                             val_access_path[*dst] = val_access_path[srcs[0]].clone();
                         }
-                        out_f.guards = g_acc.unwrap_or(GUARD_NONE) | *add_guard;
+                        let mut eff_g = g_acc.unwrap_or(GUARD_NONE) | *add_guard;
+                        if srcs.len() == 2 && (eff_g & GUARD_PATH_CANONICAL) == 0 {
+                            let f0 = &facts[srcs[0]];
+                            let f1 = &facts[srcs[1]];
+                            let f0_param_only = !f0.origins.is_empty() && f0.origins.iter().all(|o| matches!(o, Origin::Param(_)));
+                            let f1_param_only = !f1.origins.is_empty() && f1.origins.iter().all(|o| matches!(o, Origin::Param(_)));
+                            if ((f0.guards & GUARD_PATH_CANONICAL) != 0 && f1_param_only)
+                                || ((f1.guards & GUARD_PATH_CANONICAL) != 0 && f0_param_only)
+                            {
+                                eff_g |= GUARD_PATH_CANONICAL;
+                            }
+                        }
+                        out_f.guards = eff_g;
                         out_f.taint_atoms = atoms_acc.unwrap_or_default();
                         facts[*dst] = out_f;
                     }
@@ -4598,14 +4912,36 @@ fn evaluate_function_ssa(
                         is_constructor,
                     } => {
                         if let Some(real_spec) = receiver_type_hint.strip_prefix("__GUARD_REFINE__:") {
-                            let (g_recv, g_callee) = real_spec.split_once("::").unwrap_or(("", real_spec));
+                            let mut sp = real_spec.split("::");
+                            let g_recv = sp.next().unwrap_or("");
+                            let g_callee = sp.next().unwrap_or(real_spec);
+                            let target_arg_idx = sp.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
                             if let (Some(d), Some(&av)) = (dst, args.first()) {
                                 let mut out_f = facts[av].clone();
-                                for (cfid, _) in idx.resolve_callees(fid, g_recv, g_callee, false) {
-                                    for &(gp_idx, gm) in &summaries[cfid].param_guards {
-                                        if gp_idx == 0 {
-                                            out_f.guards |= gm;
+                                let cands = idx.resolve_callees(fid, g_recv, g_callee, false);
+                                let mut must_gm: Option<GuardMask> = None;
+                                for (cfid, _) in &cands {
+                                    let mut cg_here = GUARD_NONE;
+                                    for &(gp_idx, gm) in &summaries[*cfid].param_guards {
+                                        if gp_idx == target_arg_idx {
+                                            cg_here |= gm;
                                         }
+                                    }
+                                    for &(gp_idx, gm) in &summaries[*cfid].normal_exit_param_guards {
+                                        if gp_idx == target_arg_idx {
+                                            cg_here |= gm;
+                                        }
+                                    }
+                                    must_gm = Some(match must_gm {
+                                        Some(prev) => prev & cg_here,
+                                        None => cg_here,
+                                    });
+                                }
+                                let eff_gm = must_gm.unwrap_or(GUARD_NONE);
+                                if eff_gm != GUARD_NONE {
+                                    out_f.guards |= eff_gm;
+                                    if bb_is_feasible && !any_sink_saw_unguarded_taint && !out_f.is_const {
+                                        verified_fn_guards |= eff_gm;
                                     }
                                 }
                                 facts[*d] = out_f;
@@ -4644,6 +4980,52 @@ fn evaluate_function_ssa(
                             ret_fact.concrete_types.insert(receiver_type_hint.clone());
                         }
                         let mut out_accum: Vec<(SsaValFact, bool)> = vec![(SsaValFact::default(), false); out_writes.len()];
+                        let mut post_call_param_guards: Option<HashMap<usize, GuardMask>> = None;
+
+                        for &(cfid_chk, is_jni_chk) in &callees {
+                            let csum_chk = &summaries[cfid_chk];
+                            let ashift = if is_jni_chk { 2usize } else { 0usize };
+                            let mut cur_map: HashMap<usize, GuardMask> = HashMap::new();
+                            for &(p_idx, gm) in &csum_chk.normal_exit_param_guards {
+                                if p_idx >= ashift && gm != GUARD_NONE {
+                                    *cur_map.entry(p_idx - ashift).or_insert(GUARD_NONE) |= gm;
+                                }
+                            }
+                            post_call_param_guards = Some(match post_call_param_guards {
+                                None => cur_map,
+                                Some(prev) => prev
+                                    .into_iter()
+                                    .filter_map(|(k, v)| cur_map.get(&k).map(|&cv| (k, v & cv)))
+                                    .filter(|&(_, m)| m != GUARD_NONE)
+                                    .collect(),
+                            });
+                        }
+
+                        if let Some(must_map) = post_call_param_guards {
+                            if !must_map.is_empty() {
+                                called_throwing_validator = true;
+                            }
+                            for (caller_arg_idx, gm) in must_map {
+                                if let Some(&caller_arg_v) = args.get(caller_arg_idx) {
+                                    if !facts[caller_arg_v].is_const {
+                                        facts[caller_arg_v].guards |= gm;
+                                        if bb_is_feasible && bb.path_atoms.is_empty() {
+                                            if !any_sink_saw_unguarded_taint {
+                                                verified_fn_guards |= gm;
+                                            }
+                                            let val_origs = facts[caller_arg_v].origins.clone();
+                                            if !val_origs.is_empty() {
+                                                for prev_vid in 0..caller_arg_v {
+                                                    if !facts[prev_vid].is_const && facts[prev_vid].origins == val_origs {
+                                                        facts[prev_vid].guards |= gm;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         for (cfid, is_jni_hop) in callees {
                             let csum = &summaries[cfid];
@@ -4658,6 +5040,19 @@ fn evaluate_function_ssa(
                                         ret_fact.origins.extend(af.origins.iter().cloned());
                                         ret_fact.guards |= af.guards | cg;
                                         ret_fact.taint_atoms.extend(af.taint_atoms.iter().cloned());
+                                        if cg != GUARD_NONE && !af.is_const && bb_is_feasible && bb.path_atoms.is_empty() && !any_sink_saw_unguarded_taint {
+                                            verified_fn_guards |= cg;
+                                        }
+                                    }
+                                }
+                            }
+                            for &(gp_idx, gm) in &csum.param_guards {
+                                if gp_idx >= arg_shift && gm != GUARD_NONE {
+                                    if let Some(&caller_arg_v) = args.get(gp_idx - arg_shift) {
+                                        let af = &facts[caller_arg_v];
+                                        if !af.origins.is_empty() {
+                                            ret_fact.bool_guard_on_origins.push((af.origins.clone(), gm));
+                                        }
                                     }
                                 }
                             }
@@ -4863,6 +5258,7 @@ fn evaluate_function_ssa(
                                     if override_vkind.is_none() && !cap_exceeded && (total_guards & req_g) != 0 {
                                         continue;
                                     }
+                                    any_sink_saw_unguarded_taint = true;
                                     for o in &af.origins {
                                         if let Origin::DirectSource(slbl, sline) = o {
                                             let crosses_jni = is_jni_hop || psink.crosses_jni;
@@ -5000,6 +5396,7 @@ fn evaluate_function_ssa(
                         if override_vkind.is_none() && override_gnote.is_none() && (tf.guards & kind.required_guards()) != 0 {
                             continue;
                         }
+                        any_sink_saw_unguarded_taint = true;
 
                         for o in &tf.origins {
                             if let Origin::DirectSource(slbl, sline) = o {
@@ -5094,6 +5491,83 @@ fn evaluate_function_ssa(
             if let Origin::Param(pidx) = o {
                 if !sum.param_guards.iter().any(|&(p, m)| p == *pidx && m == gm) {
                     sum.param_guards.push((*pidx, gm));
+                }
+            }
+        }
+    }
+
+    for &prv in &f.positive_return_vals {
+        for (origs, gm) in &facts[prv].bool_guard_on_origins {
+            for o in origs {
+                if let Origin::Param(pidx) = o {
+                    if !sum.param_guards.iter().any(|&(p, m)| p == *pidx && (m & *gm) == *gm) {
+                        sum.param_guards.push((*pidx, *gm));
+                    }
+                }
+            }
+        }
+    }
+
+    // Boolean `return true` vs `return false` predicate guard summary inference
+    let has_false_exit = f.normal_exit_param_vids.iter().any(|(t, _)| *t == Some(false));
+    let true_exits: Vec<&Vec<(usize, ValueId)>> = f
+        .normal_exit_param_vids
+        .iter()
+        .filter_map(|(t, snap)| if *t == Some(true) { Some(snap) } else { None })
+        .collect();
+    if has_false_exit && !true_exits.is_empty() {
+        for pidx in 0..f.params.len() {
+            let mut inter_g: Option<GuardMask> = None;
+            for snap in &true_exits {
+                let g_here = snap
+                    .iter()
+                    .find(|&&(p, _)| p == pidx)
+                    .map(|&(_, vid)| facts[vid].guards)
+                    .unwrap_or(GUARD_NONE);
+                inter_g = Some(match inter_g {
+                    Some(prev) => prev & g_here,
+                    None => g_here,
+                });
+            }
+            if let Some(gm) = inter_g {
+                if gm != GUARD_NONE && !sum.param_guards.iter().any(|&(p, m)| p == pidx && (m & gm) == gm) {
+                    sum.param_guards.push((pidx, gm));
+                }
+            }
+        }
+    }
+
+    // Exception-throwing (`void` / sanitizer-return) normal-exit postcondition guard summary inference
+    if (f.has_throw_exit || called_throwing_validator) && !has_false_exit {
+        let non_bool_exits: Vec<&Vec<(usize, ValueId)>> = f
+            .normal_exit_param_vids
+            .iter()
+            .filter_map(|(t, snap)| if t.is_none() { Some(snap) } else { None })
+            .collect();
+        if !non_bool_exits.is_empty() {
+            for pidx in 0..f.params.len() {
+                let mut inter_g: Option<GuardMask> = None;
+                for snap in &non_bool_exits {
+                    let g_here = snap
+                        .iter()
+                        .find(|&&(p, _)| p == pidx)
+                        .map(|&(_, vid)| facts[vid].guards)
+                        .unwrap_or(GUARD_NONE);
+                    inter_g = Some(match inter_g {
+                        Some(prev) => prev & g_here,
+                        None => g_here,
+                    });
+                }
+                let mut final_g = inter_g.unwrap_or(GUARD_NONE);
+                if non_bool_exits.len() == 1 {
+                    for &(rp, rg) in &sum.param_to_ret {
+                        if rp == pidx {
+                            final_g |= rg;
+                        }
+                    }
+                }
+                if final_g != GUARD_NONE {
+                    sum.normal_exit_param_guards.push((pidx, final_g));
                 }
             }
         }
@@ -5461,7 +5935,7 @@ fn evaluate_function_ssa(
         None
     };
 
-    (sum, new_tainted_fields, findings, disproof)
+    (sum, new_tainted_fields, findings, disproof, verified_fn_guards)
 }
 
 fn describe_guard_gap(guards: GuardMask, partial_phi: bool, sink_kind: SinkKind) -> String {
@@ -5593,6 +6067,7 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
             stats: IrSsaStats::default(),
             findings: Vec::new(),
             ssa_const_disproofs: Vec::new(),
+            verified_guards: Vec::new(),
             jni_links: Vec::new(),
         };
         return to_c_string_ptr(serde_json::to_string(&empty).unwrap());
@@ -5790,7 +6265,7 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         let iters = if comp.len() > 1 { 3 } else { 1 };
         for _ in 0..iters {
             for &fid in comp {
-                let (sum, tflds, _fnds, _disp) =
+                let (sum, tflds, _fnds, _disp, _vg) =
                     evaluate_function_ssa(fid, &gidx, &summaries, &global_tainted_fields, max_hops);
                 summaries[fid] = sum;
                 for (cls, fld, lbl, wfid, wline, wg) in tflds {
@@ -5804,16 +6279,30 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
     // (e.g. `onCreate` or `submitFlag -> new d(tainted)`) flow into reader methods (`onResume` or `d.b -> helper -> sink`)!
     let mut all_findings: Vec<IrSsaFinding> = Vec::new();
     let mut all_disproofs: Vec<SsaConstDisproof> = Vec::new();
+    let mut all_verified_guards: Vec<VerifiedFunctionGuards> = Vec::new();
     let mut seen_finding_keys: HashSet<(String, String, String)> = HashSet::new();
 
     for comp in &sccs {
         for &fid in comp {
             let is_min_sdk = gidx.funcs[fid].lang == "java" && is_minified_third_party_pkg(&gidx.funcs[fid].package_name, &gidx.app_package);
-            let (sum, _tflds, fnds, disp) =
+            let (sum, _tflds, fnds, disp, v_gmask) =
                 evaluate_function_ssa(fid, &gidx, &summaries, &global_tainted_fields, max_hops);
             summaries[fid] = sum;
             if let Some(d) = disp {
                 all_disproofs.push(d);
+            }
+            if v_gmask != GUARD_NONE {
+                let gnames = guard_mask_to_names(v_gmask);
+                if !gnames.is_empty() {
+                    let fn_meta = &gidx.funcs[fid];
+                    all_verified_guards.push(VerifiedFunctionGuards {
+                        rel_path: fn_meta.rel_path.clone(),
+                        symbol: fn_meta.symbol.clone(),
+                        method_name: fn_meta.method_name.clone(),
+                        start_line: fn_meta.start_line,
+                        guards: gnames,
+                    });
+                }
             }
             if is_min_sdk {
                 continue;
@@ -5851,12 +6340,14 @@ pub extern "C" fn hnuhound_analyze_ir_ssa_json(req_ptr: *const c_char) -> *mut c
         max_chain_hops,
         findings_count: all_findings.len(),
         ssa_const_disproofs_count: all_disproofs.len(),
+        verified_guard_functions_count: all_verified_guards.len(),
     };
 
     let resp = IrSsaResp {
         stats,
         findings: all_findings,
         ssa_const_disproofs: all_disproofs,
+        verified_guards: all_verified_guards,
         jni_links,
     };
     to_c_string_ptr(serde_json::to_string(&resp).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")))

@@ -804,10 +804,47 @@ def rank_and_enrich_nodes(
     )
     directed_edges: list[tuple[str, str]] = cg_raw.pop("directed_edges", [])
     cg_stats = cg_raw
+    _direct_untrusted_src_re = re.compile(
+        r"\b(?:getIntent|getStringExtra|getQueryParameter|getData|getDataString|parseUri|getLastPathSegment|getParcelableExtra)\s*\("
+    )
+    has_android_manifest = bool(manifest_package) or any(
+        ("component_type" in x.context or "manifest_explicitly_unexported" in x.context) for x in nodes
+    )
     for n in nodes:
-        cg_llr = float((n.context.get("call_graph") or {}).get("call_graph_llr", 0.0))
+        cg_info = n.context.get("call_graph") or {}
+        cg_llr = float(cg_info.get("call_graph_llr", 0.0))
         if abs(cg_llr) > 1e-6:
             llr_by_node[n.node_id]["call_graph"] = round(cg_llr, 4)
+        # v2.9.0 Call-Graph Entry-Reachability Disambiguation for Internal File-IO Wrappers in Android Apps
+        if (
+            has_android_manifest
+            and entry_node_ids
+            and n.node_id not in entry_node_ids
+            and cg_info.get("entry_reachable") is False
+            and n.logic_verdict.get("status") == "VIOLATED"
+            and n.logic_verdict.get("explicit_violations") == ["java_arbitrary_file_write"]
+            and not n.context.get("exported")
+            and not n.context.get("component_class_exported")
+            and not n.context.get("deeplinks")
+            and not n.context.get("route")
+            and not n.context.get("reachable_via_unvalidated_intent_router")
+            and not (set(n.signals) & {"webview_js_bridge", "rn_native_bridge", "exported_entry_lifecycle"})
+            and "@JavascriptInterface" not in n.snippet
+            and not _direct_untrusted_src_re.search(n.snippet)
+        ):
+            n.logic_verdict["status"] = "UNPROVEN"
+            n.logic_verdict["explicit_violations"] = []
+            for ob in n.logic_verdict.get("obligations") or ():
+                if ob.get("k3") == "VIOLATED":
+                    ob["k3"] = "UNPROVEN"
+            n.logic_verdict["horn_rules_fired"] = [
+                hr for hr in (n.logic_verdict.get("horn_rules_fired") or ()) if "ExplicitSafetyViolation" not in hr
+            ]
+            n.context["disproof_unreachable_io_wrapper"] = True
+            llr_by_node[n.node_id]["hoare_k3"] = 0.0
+            llr_by_node[n.node_id]["unreachable_io_wrapper"] = -0.55
+            re_feats = {sig: SIGNAL_PROBS.get(sig, 0.30) for sig in n.signals}
+            n.prior_probability = round(min(noisy_or_probability(re_feats), 0.78), 6)
 
     # 3a. Symmetric Disproof Engine: Caller-Dominated Guard Propagation & Multi-Sink Infeasibility Disproofs
     caller_guard_llrs, caller_guard_meta = propagate_caller_guards(

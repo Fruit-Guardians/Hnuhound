@@ -167,6 +167,7 @@ def run_preprocess(
     total_skipped_tp = 0
     total_skipped_min = 0
     all_module_manifests_count = 0
+    primary_module_package = ""
     non_exported_classes: set[str] = set()
 
     def _collect_unexported(mfi: ManifestInfo) -> None:
@@ -212,6 +213,8 @@ def run_preprocess(
         _collect_unexported(root_manifest)
         for _mr, _mfi in mod_mf_cache:
             _collect_unexported(_mfi)
+            if not primary_module_package and _mfi.package_name:
+                primary_module_package = _mfi.package_name
 
         base_resolved = idx.source_root.resolve()
         if len(indices) > 1:
@@ -433,7 +436,7 @@ def run_preprocess(
         use_metadata=use_metadata,
         build_paired_dataset=build_paired_dataset,
         sort_by=sort_by,
-        manifest_package=manifest.package_name or "",
+        manifest_package=manifest.package_name or primary_module_package or "",
         plugin_mode=(all_module_manifests_count > 0 or len(indices) > 1),
         non_exported_classes=non_exported_classes,
         reachable_only=reachable_only,

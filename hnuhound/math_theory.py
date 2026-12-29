@@ -859,8 +859,8 @@ _ZIP_SLIP_PATH_SINK_RE = re.compile(
 )
 _ZIP_SLIP_GUARD_RE = re.compile(
     r"(?:\b(?:getCanonicalPath|toRealPath)\b|"
-    r"\b(?:validateArchiveEntry|validateZipEntry|verifyZipEntry|checkZipEntry|sanitizeFilepath|sanitizeUnknownFile|ensureInDirectory|isValidEntryName|detectPossibleDirectoryTraversal)\s*\(|"
     r"(?=.*\bisAbsolute\s*\()(?=.*\bnormalize\s*\(\s*\))|"
+    r"(?=.*\.toAbsolutePath\s*\(\s*\))(?=.*\.normalize\s*\(\s*\))(?=.*\.startsWith\s*\()|"
     r"""\.contains\s*\(\s*"\.\."\s*\)(?!.*\.resolve\s*\())""",
     re.DOTALL,
 )
@@ -1164,6 +1164,7 @@ def evaluate_hoare_k3_logic(
 ) -> LogicVerdict:
     """Evaluate Hoare safety obligations in Kleene's 3-valued logic K3 + RoleCast/Quantifier rules."""
     ctx = context or {}
+    ssa_verified_guards: set[str] = set(ctx.get("ir_ssa_verified_guards") or ())
     explicit_violations: list[str] = [
         name
         for name, pat in _EXPLICIT_VIOLATION_PATTERNS
@@ -1266,7 +1267,7 @@ def evaluate_hoare_k3_logic(
             explicit_violations.append(sv)
 
     # v2.6.0 (1) Jadx decompiled StringBuilder + Runtime.exec / ProcessBuilder OS command execution
-    if "command_exec" in signals and "StringBuilder" in code and ".append(" in code:
+    if "command_exec" in signals and "escape" not in ssa_verified_guards and "StringBuilder" in code and ".append(" in code:
         if re.search(r"\b(?:exec\s*\([^;\n]{0,80}toString\s*\(|ProcessBuilder\s*\()", code):
             if re.search(r"\b(?:getQueryParameter|getStringExtra|getData|getIntent|readLine)\b", code):
                 if not re.search(r"\b(?:sanitize|escape|allowlist|whitelist|Pattern\.matches)\b", code, re.IGNORECASE):
@@ -1346,7 +1347,7 @@ def evaluate_hoare_k3_logic(
     # v2.6.0 (9) Exported / Cross-Component DeepLink -> Untrusted WebView URL/HTML Load or Router Forwarding
     is_routed_target = bool(ctx.get("reachable_via_unvalidated_intent_router"))
     routes_to_wv = bool(ctx.get("routes_unvalidated_uri_to_webview_target"))
-    has_strong_wv_host_guard = bool(
+    has_strong_wv_host_guard = "host" in ssa_verified_guards or bool(
         re.search(
             r"""\b(?:isWikimediaAuthority|isTrustedHost|isAllowedHost|verifyHost|validateHost)\s*\(|\b(?:host|authority)\s*(?:==|!=)\s*"[A-Za-z0-9.-]+"|\b"[A-Za-z0-9.-]+"\s*\.equals(?:IgnoreCase)?\s*\([^;\n]{0,60}\b(?:getHost|getAuthority|host|authority)\b""",
             code,
@@ -1409,11 +1410,11 @@ def evaluate_hoare_k3_logic(
         explicit_violations.append("unbounded_archive_inflate_loop")
 
     # Java/Android ZipSlip: data-flow verified ZipEntry.getName() -> File/FileOutputStream without canonical guard
-    if _has_zip_slip_entry_name_flow(code):
+    if "path" not in ssa_verified_guards and _has_zip_slip_entry_name_flow(code):
         explicit_violations.append("zip_slip_unvalidated_entry")
 
     # Java/Android Arbitrary File Write: dynamic String path/filename -> File/FileOutputStream without canonical guard
-    if _has_arbitrary_file_write_flow(code):
+    if "path" not in ssa_verified_guards and _has_arbitrary_file_write_flow(code):
         explicit_violations.append("java_arbitrary_file_write")
 
     # Android Intent Redirection + FLAG_GRANT_READ/WRITE_URI_PERMISSION without caller verification

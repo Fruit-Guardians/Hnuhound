@@ -71,7 +71,7 @@ pub extern "C" fn hnuhound_free_str(ptr: *mut c_char) {
 #[no_mangle]
 pub extern "C" fn hnuhound_version() -> *mut c_char {
     to_c_string_ptr(format!(
-        "{{\"name\":\"hnuhound_core\",\"version\":\"2.8.0\",\"available\":true,\"ast\":\"tree-sitter\",\"languages\":[\"java\",\"c\",\"cpp\",\"js\",\"ts\",\"php\"],\"smali\":true,\"ir_ssa\":true,\"path_symbolic\":true,\"threads\":{}}}",
+        "{{\"name\":\"hnuhound_core\",\"version\":\"2.9.0\",\"available\":true,\"ast\":\"tree-sitter\",\"languages\":[\"java\",\"c\",\"cpp\",\"js\",\"ts\",\"php\"],\"smali\":true,\"ir_ssa\":true,\"path_symbolic\":true,\"threads\":{}}}",
         rayon::current_num_threads()
     ))
 }

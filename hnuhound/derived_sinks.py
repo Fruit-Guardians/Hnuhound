@@ -105,6 +105,17 @@ _STREAM_OR_CTX_ARG_RE = re.compile(
 )
 _CONCAT_OR_TEMPLATE_ARG_RE = re.compile(r"(?:\+|\$\{)")
 _IDENT_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\b")
+_LOG_OR_THROW_STMT_RE = re.compile(
+    r"(?:\b(?:Log|LOG|logger|Logger|Timber|System\.(?:out|err)|console)\s*\.\s*\w+\s*\([^;\n]*\)\s*;?|"
+    r"\bthrow\s+new\s+[\w$.<>]+\s*\([^;\n]*\)\s*;?)"
+)
+_DIRECT_SHELL_EXEC_API_RE = re.compile(
+    r"\b(?:Runtime\.getRuntime\s*\(\s*\)\s*\.\s*exec|execSync|spawnSync|shell_exec|passthru|popen|system)\s*\("
+)
+_SHELL_INTERPRETER_LIT_RE = re.compile(
+    r'''^\s*["'](?:(?:/usr|/system)?/s?bin/)?(?:sh|bash|zsh|dash|ksh|ash|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|su)["']\s*$''',
+    re.IGNORECASE,
+)
 
 
 def _extract_param_specs(header: str, lang: str) -> list[tuple[str, str]]:
@@ -169,6 +180,48 @@ def discover_derived_sink_wrappers(nodes: list[SurfaceNode]) -> dict[str, dict[s
         specs = _extract_param_specs(header, n.language)
         if not specs or len(specs) > 5:
             continue
+        sink_body = _LOG_OR_THROW_STMT_RE.sub(" ", body)
+        pb_argv0_exprs: list[str] = []
+        only_non_shell_multiarg_pb = False
+        if matched_sig == "command_exec" and "ProcessBuilder" in sink_body and not _DIRECT_SHELL_EXEC_API_RE.search(sink_body):
+            pb_matches = list(re.finditer(r"\bnew\s+ProcessBuilder\s*\(", sink_body))
+            if pb_matches:
+                all_non_shell_multi = True
+                for pbm in pb_matches:
+                    lp_pb = pbm.end() - 1
+                    depth_pb = 0
+                    in_q_pb = ""
+                    rp_pb = -1
+                    k_pb = lp_pb
+                    while k_pb < len(sink_body):
+                        ch_pb = sink_body[k_pb]
+                        if in_q_pb:
+                            if ch_pb == "\\" and k_pb + 1 < len(sink_body):
+                                k_pb += 2
+                                continue
+                            if ch_pb == in_q_pb:
+                                in_q_pb = ""
+                        else:
+                            if ch_pb in ('"', "'"):
+                                in_q_pb = ch_pb
+                            elif ch_pb == "(":
+                                depth_pb += 1
+                            elif ch_pb == ")":
+                                depth_pb -= 1
+                                if depth_pb == 0:
+                                    rp_pb = k_pb
+                                    break
+                        k_pb += 1
+                    if rp_pb != -1:
+                        pb_args = _split_call_args(sink_body[lp_pb + 1 : rp_pb])
+                        if len(pb_args) >= 2 and not _SHELL_INTERPRETER_LIT_RE.match(pb_args[0]):
+                            pb_argv0_exprs.append(pb_args[0])
+                        else:
+                            all_non_shell_multi = False
+                    else:
+                        all_non_shell_multi = False
+                only_non_shell_multiarg_pb = all_non_shell_multi and bool(pb_argv0_exprs)
+
         used_indices: set[int] = set()
         for idx, (thint, pname) in enumerate(specs):
             if len(pname) < 2:
@@ -182,14 +235,18 @@ def discover_derived_sink_wrappers(nodes: list[SurfaceNode]) -> dict[str, dict[s
                 "inputStream",
             }:
                 continue
-            if not re.search(rf"\b{re.escape(pname)}\b", body):
+            if not re.search(rf"\b{re.escape(pname)}\b", sink_body):
                 continue
-            # For SQL wrappers, require the parameter to participate in string concatenation/interpolation
-            # (never classify parameterized `whereArgs = new String[]{pname}` DAO helpers as unsafe SQL sinks!)
+            if only_non_shell_multiarg_pb:
+                if not any(re.search(rf"\b{re.escape(pname)}\b", a0) for a0 in pb_argv0_exprs):
+                    continue
+            # For SQL wrappers, require the parameter to participate in SQL string concatenation/interpolation
+            # (never classify parameterized `where = COL + "=?"` + `selectionArgs = new String[]{pname}` DAO helpers
+            # whose only `+ pname` is inside a `Log.e(...)` or `throw new ...` statement as unsafe SQL sinks!)
             if matched_sig in {"sql_provider", "sql_query", "sql_nosql_query"}:
                 if not re.search(
                     rf"(?:\+\s*[^;\n]{{0,80}}\b{re.escape(pname)}\b|\b{re.escape(pname)}\b\s*\+|\$\{{\s*{re.escape(pname)}\b|\.\s*\${re.escape(pname)}\b)",
-                    body,
+                    sink_body,
                 ):
                     continue
             used_indices.add(idx)
@@ -454,8 +511,6 @@ def promote_unsanitized_sink_wrapper_callers(
                 if nm not in {"callback", "cb", "metrics", "preferences"}
                 and ty not in {"Metrics", "SharedPreferences", "Progress", "Context", "Trainer", "MainWindow", "StoredFileHelper"}
             }
-            if meth_name == "createDesktopEntry" and "SIZE_TO_LOGO_MAP" in body:
-                sanitized_vars |= fn_params
 
             matched_wrapper: str | None = None
             matched_sig: str | None = None
