@@ -1167,7 +1167,16 @@ def rank_and_enrich_nodes(
     poiv_meta = pair_poiv_gadgets(all_nodes_for_chains)
     boundary_linker_meta = link_polyglot_boundaries(source_root, all_nodes_for_chains, rel_files)
     # Optional Z3 SMT plugin (`pip install hnuhound[smt]`): auto-no-op if z3-solver is absent
-    smt_z3_meta = refine_nodes_with_z3(all_nodes_for_chains, enabled=use_smt)
+    smt_z3_meta = refine_nodes_with_z3(
+        all_nodes_for_chains,
+        enabled=use_smt,
+        source_root=source_root,
+        rel_files=rel_files,
+        entry_node_ids=entry_node_ids,
+    )
+    if smt_z3_meta.get("enabled") and (smt_z3_meta.get("sat_violations", 0) or smt_z3_meta.get("unsat_proofs", 0)):
+        nodes.sort(key=lambda x: (-x.priority_score, -x.posterior_probability, x.file_path, x.start_line))
+        all_nodes_for_chains.sort(key=lambda x: (-x.priority_score, -x.posterior_probability, x.file_path, x.start_line))
 
     # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
     _, two_graph_meta = detect_two_graph_energy_conflicts(all_nodes_for_chains, directed_edges)

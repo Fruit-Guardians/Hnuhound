@@ -249,10 +249,18 @@ def parse_cpp_file(
             end_line = int(am["end_line"])
             if end_line - start_line + 1 < min_func_lines or ec <= sc:
                 continue
+            body = text[sc:ec]
+            # Heal unexpanded C export/visibility macro modifiers before function names (e.g. `voidpf ZLIB_INTERNAL zcalloc(...)`)
+            if re.fullmatch(r"[A-Z_][A-Z0-9_]{2,}", bare_name):
+                b_idx = body.find("{")
+                hdr_s = body[:b_idx] if b_idx != -1 else body[:240]
+                m_real = re.search(rf"\b{re.escape(bare_name)}\s+\**\s*([A-Za-z_]\w*)\s*\(", hdr_s)
+                if m_real and m_real.group(1) not in CPP_KEYWORDS:
+                    meth_name = m_real.group(1)
+                    bare_name = meth_name
             explicit_cls = str(am.get("class_name") or "").strip()
             raw_sym = f"{explicit_cls}::{meth_name}" if explicit_cls else meth_name
             cls_name = explicit_cls or file_path.stem
-            body = text[sc:ec]
             match_body = mask_ast_noise_spans(body, am.get("mask_spans"))
             candidates.append((cls_name, meth_name, raw_sym, start_line, end_line, body, match_body))
     else:

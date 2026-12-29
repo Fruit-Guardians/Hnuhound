@@ -13,6 +13,7 @@ from typing import Any
 
 from .cpp_parser import parse_cpp_file
 from .derived_sinks import promote_unsanitized_sink_wrapper_callers
+from .smt_z3 import promote_custom_alloc_wrapper_callers
 from .cybernetics import load_belief_state, load_runtime_observations, save_belief_state
 from .data_pipeline import load_exclude_patterns
 from .fs_walk import index_sources
@@ -447,6 +448,7 @@ def run_preprocess(
             all_nodes.extend(parsed)
 
     promote_unsanitized_sink_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
+    promote_custom_alloc_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
     total_before_selection = len(all_nodes)
     exclude_patterns = load_exclude_patterns(exclude_file=exclude_file, inline_patterns=exclude_nodes)
     runtime_obs = load_runtime_observations(runtime_traces)
