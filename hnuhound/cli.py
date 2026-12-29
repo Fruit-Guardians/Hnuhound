@@ -23,6 +23,12 @@ from .manifest_parser import ManifestInfo, parse_android_manifest
 from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .ranking import rank_and_enrich_nodes
+from .security_audit_v216 import (
+    generate_default_threat_model,
+    load_threat_model,
+    triage_sarif_findings,
+    verify_patch_counterfactual,
+)
 from .rust_bridge import rust_ast_extract_files, rust_prefilter_c_style
 
 
@@ -102,6 +108,9 @@ def run_preprocess(
     reachable_only: bool = False,
     external_summaries: dict[str, dict[str, Any]] | None = None,
     auto_eig_second_pass: bool = True,
+    threat_model: dict[str, Any] | None = None,
+    sarif_payload: dict[str, Any] | None = None,
+    baseline_nodes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -444,6 +453,7 @@ def run_preprocess(
         reachable_only=reachable_only,
         external_summaries=external_summaries,
         auto_eig_second_pass=auto_eig_second_pass,
+        threat_model=threat_model,
     )
     total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -519,6 +529,8 @@ def run_preprocess(
             )
         ],
         "nodes": ranked_nodes,
+        "sarif_triage": triage_sarif_findings(sarif_payload, ranked_nodes) if sarif_payload is not None else None,
+        "patch_verification": verify_patch_counterfactual(baseline_nodes, ranked_nodes) if baseline_nodes is not None else None,
     }
 
 
@@ -1166,6 +1178,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional JSON file mapping third-party external library symbols to FuncSummary contracts (role/guards/clear_chars/sink_kind)",
     )
     p.add_argument(
+        "--threat-model",
+        type=Path,
+        default=None,
+        help="Optional editable JSON threat model (project_class, high_value_paths, excluded_paths, signal_llr_overrides)",
+    )
+    p.add_argument(
+        "--init-threat-model",
+        type=Path,
+        default=None,
+        help="Write an auto-inferred starter threat model JSON to this path for manual customization",
+    )
+    p.add_argument(
+        "--triage-sarif",
+        type=Path,
+        default=None,
+        help="Deterministically triage an external SARIF 2.1.0 report against Hnuhound IR/SSA + K3 evidence",
+    )
+    p.add_argument(
+        "--verify-patch-against",
+        type=Path,
+        default=None,
+        help="Compare current post-patch scan against a baseline nodes.json for deterministic regression/fix verification",
+    )
+    p.add_argument(
         "--no-auto-eig",
         action="store_true",
         help="Disable automatic Shannon EIG verification & Round-2 closed-loop external summary re-solving",
@@ -1267,7 +1303,20 @@ def main(argv: list[str] | None = None) -> int:
         reachable_only=args.reachable_only,
         external_summaries=ext_summaries_payload,
         auto_eig_second_pass=not args.no_auto_eig,
+        threat_model=load_threat_model(args.threat_model) if args.threat_model and args.threat_model.is_file() else None,
+        sarif_payload=json.loads(args.triage_sarif.read_text(encoding='utf-8')) if args.triage_sarif and args.triage_sarif.is_file() else None,
+        baseline_nodes=json.loads(args.verify_patch_against.read_text(encoding='utf-8')) if args.verify_patch_against and args.verify_patch_against.is_file() else None,
     )
+    if args.init_threat_model is not None:
+        tm_init = generate_default_threat_model(res['nodes'], project_name=source_paths[0].name)
+        args.init_threat_model.parent.mkdir(parents=True, exist_ok=True)
+        args.init_threat_model.write_text(json.dumps(tm_init, indent=2, ensure_ascii=False), encoding='utf-8')
+    if res.get('sarif_triage') is not None:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        (args.out_dir / 'sarif_triage.json').write_text(json.dumps(res['sarif_triage'], indent=2, ensure_ascii=False), encoding='utf-8')
+    if res.get('patch_verification') is not None:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        (args.out_dir / 'patch_verification.json').write_text(json.dumps(res['patch_verification'], indent=2, ensure_ascii=False), encoding='utf-8')
     write_outputs(
         res,
         args.out_dir,

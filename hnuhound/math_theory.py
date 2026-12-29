@@ -390,6 +390,7 @@ VIOLATION_IMPACT: dict[str, float] = {
     "android_intent_grant_uri_redirect": 92.0,
     "zip_slip_unvalidated_entry": 90.0,
     "java_xxe_insecure_factory": 88.0,
+    "cold_path_loop_overflow": 92.0,
     "quantifier_mismatch_forall_implements_exists": 92.0,
     "fail_open_auth_return_true": 92.0,
     "unchecked_alloc_before_copy": 92.0,
@@ -1475,6 +1476,14 @@ def evaluate_hoare_k3_logic(
         and not is_xxe_dom_create_only(code)
     ):
         explicit_violations.append("java_xxe_insecure_factory")
+
+    # Cold-path copy-loop offset / inverted overflow-branch invariant (EDK II CVE-2026-97631 style)
+    from .security_audit_v216 import detect_cold_path_loop_overflow
+    _cold_loop = detect_cold_path_loop_overflow(code)
+    if _cold_loop.get("detected"):
+        explicit_violations.append("cold_path_loop_overflow")
+        ctx["cold_path_loop_overflow"] = _cold_loop
+
 
     # v2.7.0 IR/SSA Constant-Overwrite Disproof vs Multi-Hop / JNI / IDA-C SSA Violations
     ssa_viols = list(ctx.get("ir_ssa_explicit_violations") or ())

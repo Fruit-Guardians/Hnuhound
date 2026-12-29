@@ -16,7 +16,7 @@ class TestV2120BoundaryContractsAndEigSummaries(unittest.TestCase):
     """v2.12.0 Unified Cross-Component IPC & Bidirectional JNI BoundaryContracts + EIG External Summaries."""
 
     def test_version_bumped_to_2_12_0(self) -> None:
-        self.assertIn(hnuhound.__version__, ("2.12.0", "2.13.0", "2.14.0", "2.15.0"))
+        self.assertIn(hnuhound.__version__, ("2.12.0", "2.13.0", "2.14.0", "2.15.0", "2.16.0"))
 
     def _run_both_backends(self, root: Path, **kwargs):
         res_rust = run_preprocess(root, **kwargs)

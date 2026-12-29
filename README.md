@@ -62,8 +62,14 @@
     - **近图 vs 远图双图截断能量差（Two-Graph Energy Gap）**：在截断对数几率场 $s_H(v) = \operatorname{clip}(\operatorname{logit} P(v), -H, H)$ 上以 $O(|V|+|E|)$ 精确比较同文件/同簇近图与跨过程调用/SSA 远图的 Dirichlet 能量及反事实偏移响应差 $g_{\text{2G}}(v)$，直接作为 `recommend_next_probes` 的 EIG 触发器。
     - **极小可信核验内核（Trusted Comparator Kernel，`comparator_kernel.py`）**：将 Rust/Python 求解器输出与 Round-1 自动摘要提案严格视为不可信数据，通过封闭世界模式闸门与独立见证链核验，隔离非法/无见证/矛盾提案并标注 `comparator_provenance`（`deterministic_ssa` / `auto_eig_round2`）。
     - **局部-全局契约障碍（离散层上同调 $H^1$ / $\Sha$ 思想）**：在 4 域（`auth`/`path`/`escape`/`bounds`）安全契约离散层上执行边界固定拉普拉斯松弛，捕捉调用方局部做了错域校验或跨分片边界缺失守卫的不可消除 $H^1$ 障碍并施加有界正向 LLR（$\le 0.32$）。
+15. **三轴法定人数、攻击面收敛与确定性分诊验证闭环（`hnuhound/security_audit_v216.py`，`v2.16.0`）**：
+    - **Deterministic 3-Axis Quorum Gate（与 Log-Odds + BSD 双图能量差正交互补）**：在连续对数几率后验与双图能量差探针之上，按 `Reachability` × `Impact/Sink` × `Missing Defenses` 三条独立轴做离散置信分级（`HIGH` 3/3、`MEDIUM` 2/3、`LOW` $\le 1/3$）；仅对非 `VIOLATED` 单轴噪声节点施加有界衰减（`-0.45 LLR`），不覆盖确定性 K3 判决。
+    - **早期可达性（Pre-Auth 解析暴露）与配置交互冲突检测**：自动标记未鉴权/外部可达入口上的复杂解析器暴露面，并扫描 `AndroidManifest.xml`、`network_security_config*.xml`、`SecurityConfig*.java`、`sshd_config` 等配置中的 fail-open 冲突组合（如 `android_exported_grant_uri_no_perm`）。
+    - **冷路径循环偏移 / 溢出分支不变量检测**：针对固件与 C/C++ 分片拷贝循环，检测 `if (total > MAX)` 分支内的反向余量相减（`total - MAX`）及按累计总量推进指针（`dst += total` 对比单次 `memcpy` 长度），触发确定性 K3 `VIOLATED`（`cold_path_loop_overflow`）。
+    - **自动化变体扩展（Automated Variant Expansion）**：以 `VIOLATED` / `confirmed_tp` 节点为种子，通过信号集与 API 指纹 Jaccard 相似度在 `UNPROVEN` 节点中自动挖掘同构兄弟函数。
+    - **可编辑威胁模型、外部 SARIF 2.1.0 确定性分诊与补丁反事实二阶段验证**：支持 `--init-threat-model` / `--threat-model`（`Public`/`Gated`/`Private` 信任边界校准）、`--triage-sarif`（输出 `sarif_triage.json`，遵循“缺失内部运行时上下文不作为压制证据”）与 `--verify-patch-against`（输出 `patch_verification.json`，判定 `PASS` / `INCOMPLETE_FIX` / `REGRESSION_INTRODUCED`）。
 
-## 真实 CVE 反事实命中与开源仓库实测（`v2.15.0`）
+## 真实 CVE 反事实命中与开源仓库实测（`v2.16.0`）
 
 | 开源仓库 / 真实漏洞 | `v2.15.0` 命中排名与状态 | 补丁后反事实验证 / 源码人工核验结论 |
 | :--- | :--- | :--- |
@@ -71,7 +77,9 @@
 | **AWS DJL CVE-2025-0851**（修复前 vs `7415cc5f7`） | **Top-3** `ZipUtils.unzip`（92.07 分）& **Top-4** `TarUtils.untar`（91.79 分） | 官方补丁后两者均降出 Top-30；Round-2 发现通过 Comparator 核验 |
 | **NewPipe**（`5e7ad6ffd`） | **Top-1** `[VIOLATED]`（97.43 分，`StateSaver.tryToRestore`） | 源码核实：`ObjectInputStream.readObject()` 无白名单反序列化 `SavedState` 路径 |
 | **Amaze File Manager**（`7b2a38bf9`） | **Top-2** `DbViewerFragment.onCreateView` & **Top-5** `CompressedHelper.isEntryPathValid` | 源码核实：SQL `rawQuery` 直接拼接 `tableName`；ZipSlip 校验仅查前缀 `startsWith("../")` 可绕过 |
-| **Apktool**（`e5c88ece`） | **Top-1** `[VIOLATED]`（87.70 分，`FileDirectory.getFileOutputLocal`） | 全库唯一 `[VIOLATED]` 精准锁定路径穿越写文件面（已收紧纯 `newDocument()` DOM 构造误报，消除原 Top-2 `modNetworkSecurityConfig`） |
+| **Apktool**（`e5c88ece`） | **Top-1** `[VIOLATED]`（91.65 分，`FileDirectory.getFileOutputLocal`） | 全库唯一 `[VIOLATED]` 精准锁定路径穿越写文件面（已收紧纯 `newDocument()` DOM 构造误报）；3-Axis Quorum 额外衰减 2 个单轴噪声节点 |
+
+> `v2.16.0` 实测亮点：5 大真实开源仓库 `VIOLATED` 计数零回归；3-Axis Quorum 在 Amaze/Apktool/DJL/Jadx/NewPipe 分别降噪 `12 / 2 / 26 / 2 / 5` 个单轴节点；配置交互检测在 Amaze 与 NewPipe 均自动捕获 `AndroidManifest.xml` 的 `android_exported_grant_uri_no_perm` 高危冲突；变体扩展在 Jadx 上从 `AndroidGradleGenerator` 自动挖掘出同构兄弟类 `SimpleJavaGradleGenerator.saveSettingsGradle`（相似度 `0.82`），在 Amaze 上挖掘 `24` 个结构变体。
 
 ## 单文件、多文件与多源根模式
 
@@ -138,6 +146,11 @@ python -m hnuhound --sources /path/to/cpp_src --cegar-rounds 3 --cegar-probes 60
 # 精度与信息量优先深度预设（自动提升至 >=6 轮 × 80 探针、Top-80 增强 chains.json、140 行 2-hop IB 切片、Top-300 节点）
 python -m hnuhound --sources /path/to/cpp_src --deep --out-dir ./deep_out
 
+# v2.16.0：初始化/应用可编辑威胁模型、对外部 SARIF 2.1.0 做确定性分诊、对补丁前后做反事实二阶段验证
+python -m hnuhound --sources /path/to/repo --init-threat-model ./threat_model.json --out-dir ./preprocess_out
+python -m hnuhound --sources /path/to/repo --threat-model ./threat_model.json --triage-sarif ./external.sarif --out-dir ./preprocess_out
+python -m hnuhound --sources /path/to/repo_patched --verify-patch-against ./baseline/nodes.json --out-dir ./verify_out
+
 # （可选，推荐）一键编译启用多核 Rust + Tree-sitter AST 原生内核（静态内嵌 Java/C/C++/JS/TS/PHP 语法，通过标准库 ctypes 加载，无需 pip 安装任何依赖；未编译时自动回退纯 Python）
 python -m hnuhound.rust_bridge --build
 ```
@@ -162,6 +175,8 @@ hnuhound --sources /path/to/src --out-dir ./preprocess_out
 - `next_probes.json`：按期望信息增益（EIG）排序的 Top-20 主动动态探测目标清单（指导下一轮 Hook / Fuzz / 覆盖验证）。
 - `api_surface.json`（发现 HTTP API、RN `NativeModules` 或客户端签名点时生成）：按 **IDOR 越权 / 状态机 / 签名鉴权 / 设备共享 ACL** 四类归档的客户端→服务端业务攻击面清单，直接用于双账号/抓包/乱序动态验证。
 - `cybernetic_state.json`（或 `--state` 指定路径）：跨轮次持久化的卡尔曼节点信念状态 $(\hat{\theta}_i, \sigma_i^2)$。
+- `sarif_triage.json`（启用 `--triage-sarif` 时生成）：外部 SARIF 2.1.0 告警的确定性三态分诊结果（`confirmed` / `not_actionable` / `needs_review`）与证据链。
+- `patch_verification.json`（启用 `--verify-patch-against` 时生成）：补丁前后节点反事实对比结论（`PASS` / `INCOMPLETE_FIX` / `REGRESSION_INTRODUCED`）与残余/新增违背列表。
 - `report.md`：包含分片博弈配额表、根因聚类表、反证与误报分析段、控制论主动探测表、Pairwise LTR 评估摘要、文件级风险表与 Top 节点可解释归因表（**同表并行展示 `Score(P)` 存在概率与运行时修正 $\Delta$、`Impact` 潜在危害及 `Risk` 期望风险**）的 Markdown 汇总报告。
 
 ## 运行测试

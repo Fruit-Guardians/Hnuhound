@@ -86,6 +86,12 @@ from .math_theory import (
     solve_stackelberg_allocation,
 )
 from .models import SurfaceNode
+from .security_audit_v216 import (
+    analyze_attack_surface_exposure,
+    apply_threat_model,
+    evaluate_three_axis_quorum,
+    expand_confirmed_variants,
+)
 
 BUILD_MARKERS: frozenset[str] = frozenset(
     {
@@ -486,6 +492,7 @@ def rank_and_enrich_nodes(
     base_rate_intercept: float = -1.65,
     external_summaries: dict[str, dict[str, Any]] | None = None,
     auto_eig_second_pass: bool = True,
+    threat_model: dict[str, Any] | None = None,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
     exp_cls_for_ssa = {
@@ -1114,6 +1121,14 @@ def rank_and_enrich_nodes(
         nodes = kept_reach
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
+    # v2.16.0: Early Reachability + Config Conflicts, 3-Axis Quorum Gate, Variant Expansion & Editable Threat Model
+    attack_surface_meta = analyze_attack_surface_exposure(
+        all_nodes_for_chains, source_root, rel_files, entry_node_ids
+    )
+    quorum_meta = evaluate_three_axis_quorum(all_nodes_for_chains, entry_node_ids, directed_edges)
+    variant_meta = expand_confirmed_variants(all_nodes_for_chains)
+    threat_model_meta = apply_threat_model(all_nodes_for_chains, threat_model)
+
     # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
     _, two_graph_meta = detect_two_graph_energy_conflicts(all_nodes_for_chains, directed_edges)
     evidence_meta = attach_evidence_balance(all_nodes_for_chains)
@@ -1302,6 +1317,10 @@ def rank_and_enrich_nodes(
         },
         "tensor_cp_als": tensor_meta,
         "joint_restriction_rank": restriction_rank_meta,
+        "three_axis_quorum": quorum_meta,
+        "attack_surface_reduction": attack_surface_meta,
+        "variant_expansion": variant_meta,
+        "threat_model": threat_model_meta,
         "git_counterfactual_mining": git_feature_mining,
         "root_cause_clustering": cluster_meta,
         "vendored_duplicates_collapsed": vendored_dups_collapsed,

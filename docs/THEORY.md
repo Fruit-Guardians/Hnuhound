@@ -223,3 +223,27 @@ $$p_k = \frac{\sigma_k}{\sum_j \sigma_j}, \qquad r_{\text{eff}}\bigl(M^{(s)}\big
    - 解析 OpenHarmony `*.idl`、`sa_profile/*.json`、`*.cfg`（`uid`、`CAP_*` 能力与特权权限）、Android `*file_paths*.xml` / `network_security_config.xml` 与 Web 全局鉴权中间件，转化为标准观测写入卡尔曼控制器并校准 `Impact`。
 2. **按需 Mini-CEGAR 深层精化（`run_demand_driven_cegar`）**：
    - 仅对每轮 Top-$M$ 最高 EIG 且**尚未探测过**的 `UNPROVEN` 节点执行 4 项 Pass-0 未覆盖的细粒度分析（前序支配守卫、2 跳调用方实参污点/常量溯源、被调自定义校验函数体钻取、头文件/类 `const` 成员不变量），经卡尔曼控制器一次性吸收并沿图阻尼扩散，确保零重复计分。
+
+---
+
+## 13. 三轴法定人数、攻击面收敛与确定性验证闭环（`hnuhound/security_audit_v216.py`，`v2.16.0`）
+
+在连续贝叶斯对数几率主干与双图截断能量差（第 11.4 节）的基础上，`v2.16.0` 进一步引入五项正交且零依赖的确定性审计机制：
+
+1. **三轴法定人数门控（Deterministic 3-Axis Quorum，`evaluate_three_axis_quorum`）**：
+   - **与 Log-Odds 和 BSD 双图能量差的分工**：Log-Odds 负责连续概率累加排序，BSD 双图能量差 $g_{\text{2G}}(v)$ 负责检测局部/全局图视图冲突并触发 EIG 探针，而 3-Axis Quorum 负责**离散维度置信度认证**——将证据拆分为独立三轴：
+     - $A_1$（Reachability）：入口点、入口可达、早期未鉴权解析暴露或跨过程链可达；
+     - $A_2$（Impact / Sink）：高危安全汇点、显式不变量违背或高危害得分；
+     - $A_3$（Missing Defenses）：`K3 = VIOLATED`、无守卫 `UNPROVEN`、正向因果 ACE 或反证为空。
+   - 按命中轴数 $q = A_1 + A_2 + A_3 \in \{0,1,2,3\}$ 分级（`HIGH` $q=3$、`MEDIUM` $q=2$、`LOW` $q \le 1$）；仅对非 `VIOLATED` 的单轴节点（$q \le 1$）施加有界衰减 $\Delta \ell_{\text{quorum}} = -0.45$，严守“不覆盖确定性 K3 逻辑判决”的不变量。
+2. **早期可达性与配置交互冲突检测（`analyze_attack_surface_exposure`）**：
+   - 对未鉴权/外部可达入口上直接承载复杂解析原语（反序列化、XML/Zip/Tar/ASN.1/二进制包解析）的节点标记 `early_reachability`，提升攻击面收敛优先级；
+   - 跨配置文件检测 fail-open 交互组合（例如 `AndroidManifest.xml` 中导出 `ContentProvider` 同时开启 `grantUriPermissions="true"` 却缺少 `readPermission`/`writePermission`，或 `usesCleartextTraffic`/`debuggable` 与安全配置冲突）。
+3. **冷路径循环偏移与溢出分支不变量（`detect_cold_path_loop_overflow`）**：
+   - 针对 C/C++ 与固件分片缓冲拷贝循环，识别 `if (total > MAX)` 溢出处理冷路径中的反向相减（`total - MAX` 替代剩余容量 `MAX - total`）以及目标指针按累计总量推进（`dst += total` 对比单次 `memcpy(..., copy)`），直接产出确定性 K3 `VIOLATED`（`cold_path_loop_overflow`）。
+4. **自动化变体扩展（`expand_confirmed_variants`）**：
+   - 以全仓 `VIOLATED` 与 `confirmed_tp` 节点为种子集，计算候选 `UNPROVEN` 节点与种子在信号集与调用 API 指纹上的加权 Jaccard 相似度，自动关联同构兄弟变体并标注 `variant_expansion`。
+5. **可编辑威胁模型、SARIF 2.1.0 分诊与补丁反事实二阶段验证**：
+   - `apply_threat_model` 支持按 `Public` / `Gated` / `Private` 暴露等级与路径/信号规则做可审计的 LLR 偏置校准；
+   - `triage_sarif_findings` 将外部工具 SARIF 2.1.0 结果与 Hnuhound 的 K3/反证/3-Axis 证据交叉核验，输出 `confirmed` / `not_actionable` / `needs_review`，并遵循“缺失内部运行时配置上下文不得作为误报压制依据”的保守原则；
+   - `verify_patch_counterfactual` 对比补丁前后的 `VIOLATED` 集合与高危节点，确定性给出 `PASS`、`INCOMPLETE_FIX` 或 `REGRESSION_INTRODUCED`。
