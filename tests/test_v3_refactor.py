@@ -196,5 +196,50 @@ func SafeDownloadHandler(w http.ResponseWriter, r *http.Request) {
         self.assertIn("GetUserHandler", md)
 
 
+    def test_score_trace_and_extensible_scoring_hook(self) -> None:
+        from hnuhound.ranking import rank_and_enrich_nodes
+
+        class _DemoBoostHook:
+            name = "demo_tp_boost"
+            def apply(self, nodes, pipeline_ctx):
+                for n in nodes:
+                    n.priority_score = min(99.0, n.priority_score + 5.0)
+                return {"boosted": len(nodes)}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app.py").write_text(
+                "import os\ndef handler(req):\n    os.system(req.args.get('cmd'))\n",
+                encoding="utf-8",
+            )
+            res = run_preprocess(root)
+            self.assertGreater(len(res["nodes"]), 0)
+            n0 = res["nodes"][0]
+            st = n0.context.get("score_trace")
+            self.assertIsInstance(st, dict)
+            self.assertIn("events", st)
+            self.assertGreater(len(st["events"]), 0)
+            self.assertIn("score_attribution", res["theory"])
+
+            # Verify ScoringHook runs and is recorded in score_trace
+            n_copy = SurfaceNode(
+                node_id="app.py:mod::handler:2", language="python", file_path="app.py",
+                module_name="app", line_count=3, class_name="mod", method_name="handler",
+                start_line=2, end_line=4, signals=["cmd_exec"], has_guard_check=False,
+                prior_probability=0.7,
+            )
+            ranked, _, meta = rank_and_enrich_nodes(
+                root, [n_copy], ["app.py"], scoring_hooks=[_DemoBoostHook()]
+            )
+            self.assertEqual(len(meta["scoring_hooks"]), 1)
+            self.assertEqual(meta["scoring_hooks"][0]["name"], "demo_tp_boost")
+            hook_evs = [
+                e for e in ranked[0].context["score_trace"]["events"]
+                if e["stage"] == "hook:demo_tp_boost"
+            ]
+            self.assertEqual(len(hook_evs), 1)
+            self.assertGreater(hook_evs[0]["delta_score"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

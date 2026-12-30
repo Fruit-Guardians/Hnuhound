@@ -17,6 +17,7 @@ from .ir_ssa_flow import run_ir_ssa_multihop_analysis
 from .sibling_guard_anomaly import detect_sibling_guard_anomalies
 from .merlin_chucky_inference import build_merlin_eig_guard_candidates, run_merlin_chucky_inference
 from .exploitability import synthesize_exploitability_profiles
+from .score_trace import ScoreLedger, ScoringHook
 from .v3_scoring import (
     StageProfiler,
     apply_merlin_closed_loop_refinement,
@@ -670,9 +671,11 @@ def rank_and_enrich_nodes(
     threat_model: dict[str, Any] | None = None,
     use_smt: bool = True,
     legacy_v2_math: bool = False,
+    scoring_hooks: list[ScoringHook] | None = None,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Enrich, prove, stratify, and rank vulnerability candidates (v3 pipeline)."""
     profiler = StageProfiler()
+    score_ledger = ScoreLedger()
     profiler.start("ir_ssa")
     exp_cls_for_ssa = {
         n.class_name.split("$", 1)[0]
@@ -1211,6 +1214,14 @@ def rank_and_enrich_nodes(
         n.posterior_probability = post_p
         n.priority_score = score_100
         n.context["llr_breakdown"] = eff_llrs
+        score_ledger.record_bayesian_llr(
+            n,
+            prior_probability=n.prior_probability,
+            eff_llrs=eff_llrs,
+            base_rate_intercept=base_rate_intercept,
+            final_score=score_100,
+            dropped_keys=dedup_info.get("dropped_keys") or [],
+        )
 
     # 3b. Vendored Multi-Plugin Duplicate Collapse + Structural Shingle Root-Cause Clustering
     nodes, vendored_dups_collapsed = _deduplicate_vendored_nodes(nodes)
@@ -1247,7 +1258,7 @@ def rank_and_enrich_nodes(
         meta_obs, sec_metadata = extract_security_metadata(source_root, all_nodes_for_chains)
 
     # 3b-ib. Cybernetic Closed-Loop Kalman Controller (Metadata + External Runtime Telemetry)
-    pre_kalman_scores: dict[str, float] = {n.node_id: n.priority_score for n in all_nodes_for_chains}
+    pre_kalman_scores: dict[str, float] = score_ledger.snapshot_scores(all_nodes_for_chains)
     combined_init_obs = [*meta_obs, *(runtime_observations or [])]
     cyber_meta, next_belief_state = apply_cybernetic_control(
         all_nodes_for_chains,
@@ -1314,6 +1325,12 @@ def rank_and_enrich_nodes(
                 n.risk_score = rsk
                 n.context["severity_tier"] = tier
 
+    score_ledger.record_stage_delta(
+        all_nodes_for_chains,
+        stage="cybernetics_and_cegar",
+        scorer="cybernetics.apply_cybernetic_control + cegar_refiner",
+        before_scores=pre_kalman_scores,
+    )
     cegar_summary = {
         "enabled": cegar_rounds > 0,
         "rounds_requested": cegar_rounds,
@@ -1381,7 +1398,8 @@ def rank_and_enrich_nodes(
     # v2.17.0: POIV Gadget Pairing + Universal Cross-Language / Cross-Process BoundaryContract Linker
     poiv_meta = pair_poiv_gadgets(all_nodes_for_chains)
     boundary_linker_meta = link_polyglot_boundaries(source_root, all_nodes_for_chains, rel_files)
-    # Optional Z3 SMT plugin (`pip install hnuhound[smt]`): auto-no-op if z3-solver is absent
+    pre_smt_scores = score_ledger.snapshot_scores(all_nodes_for_chains)
+    # Z3 SMT refinement (first-class in v3)
     smt_z3_meta = refine_nodes_with_z3(
         all_nodes_for_chains,
         enabled=use_smt,
@@ -1393,9 +1411,45 @@ def rank_and_enrich_nodes(
         nodes.sort(key=lambda x: (-x.priority_score, -x.posterior_probability, x.file_path, x.start_line))
         all_nodes_for_chains.sort(key=lambda x: (-x.priority_score, -x.posterior_probability, x.file_path, x.start_line))
 
+    score_ledger.record_stage_delta(
+        all_nodes_for_chains,
+        stage="smt_z3",
+        scorer="smt_z3.refine_nodes_with_z3",
+        before_scores=pre_smt_scores,
+    )
     profiler.stop("scoring_and_cegar")
     profiler.start("stratify_and_finalize")
+
+    # Run any registered external v3 ScoringHooks with automatic score-delta tracing
+    hook_reports: list[dict[str, Any]] = []
+    if scoring_hooks:
+        hook_ctx = {
+            "source_root": source_root,
+            "rel_files": rel_files,
+            "directed_edges": directed_edges,
+            "entry_node_ids": entry_node_ids,
+            "merlin_chucky_meta": merlin_chucky_meta,
+        }
+        for hk in scoring_hooks:
+            h_before = score_ledger.snapshot_scores(all_nodes_for_chains)
+            h_meta = hk.apply(all_nodes_for_chains, hook_ctx)
+            h_changed = score_ledger.record_stage_delta(
+                all_nodes_for_chains,
+                stage=f"hook:{hk.name}",
+                scorer=f"hook.{hk.name}",
+                before_scores=h_before,
+            )
+            hook_reports.append({"name": hk.name, "nodes_modified": h_changed, "meta": h_meta or {}})
+
+    pre_tier_scores = score_ledger.snapshot_scores(all_nodes_for_chains)
     v3_tier_meta = stratify_evidence_tiers(all_nodes_for_chains)
+    score_ledger.record_stage_delta(
+        all_nodes_for_chains,
+        stage="tier_stratification",
+        scorer="v3_scoring.stratify_evidence_tiers",
+        before_scores=pre_tier_scores,
+    )
+    score_attribution_meta = score_ledger.attach_to_nodes(all_nodes_for_chains)
     exploitability_meta = synthesize_exploitability_profiles(all_nodes_for_chains)
     if not legacy_v2_math:
         nodes.sort(key=lambda x: (-x.priority_score, int(x.context.get("evidence_tier_rank", 2)), -x.posterior_probability, x.file_path, x.start_line))
@@ -1599,6 +1653,8 @@ def rank_and_enrich_nodes(
             "evidence_tiers": v3_tier_meta,
         },
         "exploitability_profiles": exploitability_meta,
+        "score_attribution": score_attribution_meta,
+        "scoring_hooks": hook_reports,
         "pipeline_profile": profiler.summary(),
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
         "logic_k3_distribution": dict(k3_counts),

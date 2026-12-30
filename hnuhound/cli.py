@@ -30,6 +30,7 @@ from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .polyglot_v217 import export_sarif_v210
 from .go_parser import parse_go_file
+from .score_trace import build_score_trace_jsonl_records
 from .python_parser import parse_python_file
 from .ranking import rank_and_enrich_nodes
 from .security_audit_v216 import (
@@ -1163,6 +1164,12 @@ def write_outputs(
         render_markdown_report(result, collapse_clusters=collapse_clusters),
         encoding="utf-8",
     )
+    trace_records = build_score_trace_jsonl_records(result.get("nodes") or [])
+    if trace_records:
+        (out_dir / "score_trace.jsonl").write_text(
+            "\n".join(json.dumps(rec, ensure_ascii=False) for rec in trace_records) + "\n",
+            encoding="utf-8",
+        )
 
 
 def _split_csv(val: str | None) -> list[str]:
