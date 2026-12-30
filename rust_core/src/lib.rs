@@ -1286,7 +1286,10 @@ pub extern "C" fn hnuhound_extract_typed_calls_json(req_ptr: *const c_char) -> *
             }
 
             // Fallback regex path (when language omitted or Kotlin)
-            let first_brace = n.snippet.find('{').unwrap_or_else(|| n.snippet.len().min(260));
+            let mut first_brace = n.snippet.find('{').unwrap_or_else(|| n.snippet.len().min(260));
+            while first_brace > 0 && !n.snippet.is_char_boundary(first_brace) {
+                first_brace -= 1;
+            }
             let header = &n.snippet[..first_brace];
             let params = param_re
                 .captures(header)
