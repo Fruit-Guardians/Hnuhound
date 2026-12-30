@@ -269,5 +269,39 @@ class TestV3ModularPipeline(unittest.TestCase):
             self.assertIsNotNone(dead)
             self.assertEqual(dead["result"], "UNSAT")
 
+    def test_ffi_subpackage_and_ffi_bridge_facade(self) -> None:
+        from hnuhound import ffi_bridge as ffi_facade
+        from hnuhound.ffi import (
+            FFIEndpointSummary,
+            FFIParamSpec,
+            NativeFuncRecord,
+            NativeSinkEffect,
+            analyze_cross_language_ffi,
+            decode_jni_overload_param_types,
+            parse_cpython_arg_format,
+        )
+        from hnuhound.ffi import linker, models, native_sinks, parsers, verifiers
+
+        self.assertIs(ffi_facade.analyze_cross_language_ffi, analyze_cross_language_ffi)
+        self.assertIs(ffi_facade.parse_cpython_arg_format, parse_cpython_arg_format)
+        self.assertIs(ffi_facade.decode_jni_overload_param_types, decode_jni_overload_param_types)
+        self.assertIs(ffi_facade.FFIParamSpec, FFIParamSpec)
+        self.assertIs(ffi_facade.NativeFuncRecord, NativeFuncRecord)
+        self.assertIs(ffi_facade.NativeSinkEffect, NativeSinkEffect)
+        self.assertIs(ffi_facade.FFIEndpointSummary, FFIEndpointSummary)
+
+        self.assertTrue(callable(models._strip_c_comments_keep_lines))
+        self.assertTrue(callable(parsers._extract_napi_param_specs))
+        self.assertTrue(callable(native_sinks._summarize_native_taint_sinks))
+        self.assertTrue(callable(verifiers._verify_min_length_obligation))
+        self.assertTrue(callable(linker.analyze_cross_language_ffi))
+
+        specs = parse_cpython_arg_format("s#i", ["&buf", "&buflen", "&count"])
+        self.assertEqual(len(specs), 2)
+        self.assertEqual(specs[0].c_ptr_var, "buf")
+        self.assertEqual(specs[0].c_len_var, "buflen")
+        self.assertEqual(specs[1].c_ptr_var, "count")
+        self.assertEqual(decode_jni_overload_param_types("Java_com_acme_Foo_bar__Ljava_lang_String_2I"), ["String", "int"])
+
 if __name__ == "__main__":
     unittest.main()
