@@ -128,6 +128,164 @@ class _SourceLineReader:
         return ""
 
 
+_SINK_LINE_PATTERNS: list[tuple[frozenset[str], re.Pattern[str]]] = [
+    (
+        frozenset({"python_unsafe_deserialization", "rpc_unauthenticated_zmq_deser", "rpc_untrusted_serde_dispatch", "deserialization_reflect"}),
+        re.compile(r"\b(?:pickle|cPickle|dill|cloudpickle|shelve|marshal)\.(?:loads?|Unpickler)\s*\(|\byaml\.(?:unsafe_load|full_load|load)\s*\(|\btorch\.load\s*\(|\brecv_pyobj\s*\(|\bObjectInputStream\b|\breadObject\s*\(|\bunserialize\s*\("),
+    ),
+    (
+        frozenset({"python_dynamic_attr_pollution", "dynamic_attr_pollution"}),
+        re.compile(r"\bsetattr\s*\(|__setattr__\s*\(|__dict__\s*\["),
+    ),
+    (
+        frozenset({"cold_path_loop_overflow", "unsafe_mem_copy", "c_unsafe_memory_api", "smt_ffi_buffer_bounds", "smt_napi_utf16_unit_overflow", "c_format_string"}),
+        re.compile(r"\b(?:std::)?(?:memcpy|memmove|strcpy|strncpy|strcat|strncat|sprintf|snprintf|vsprintf|gets|scanf|sscanf|napi_get_value_string_utf16|PyArg_ParseTuple\w*)\s*\("),
+    ),
+    (
+        frozenset({"smt_jni_arg_int_overflow", "smt_jni_truncated_array_alloc", "integer_arith_alloc"}),
+        re.compile(r"\b(?:malloc|calloc|realloc|alloca|New(?:Byte|Int|Long|Short|Float|Double)Array)\s*\(|\bnew\s+[A-Za-z_][\w:<>]*\s*\["),
+    ),
+    (
+        frozenset({"python_command_injection", "js_command_injection", "cwe88_arg_injection", "command_exec", "php_command_injection"}),
+        re.compile(r"\b(?:subprocess\.(?:Popen|run|call|check_call|check_output)|os\.(?:system|popen|exec\w*|spawn\w*)|create_subprocess_(?:shell|exec)|execSync|execFile(?:Sync)?|spawn(?:Sync)?|shell_exec|passthru|proc_open|ProcessBuilder)\s*\(|Runtime\.getRuntime\(\)\.exec\s*\("),
+    ),
+    (
+        frozenset({"python_eval_exec", "js_eval_injection", "dynamic_code_exec", "php_code_injection"}),
+        re.compile(r"\b(?:eval|exec|compile|__import__|importlib\.import_module|vm\.runIn\w+)\s*\(|\bnew\s+Function\s*\("),
+    ),
+    (
+        frozenset({"python_ssti", "js_template_injection", "template_ssti"}),
+        re.compile(r"\b(?:render_template_string|from_string|Template|ejs\.render|pug\.render|handlebars\.compile)\s*\("),
+    ),
+    (
+        frozenset({"python_sql_injection", "js_sql_injection", "sql_injection", "php_sql_injection"}),
+        re.compile(r"(?:\.|->)\s*(?:execute|executemany|rawQuery|execSQL|query)\s*\(|\bmysqli_query\s*\("),
+    ),
+    (
+        frozenset({"ipc_unvalidated_protocol_open"}),
+        re.compile(r"\bshell\s*\.\s*openExternal\s*\("),
+    ),
+    (
+        frozenset({"ipc_untrusted_exec_or_openpath"}),
+        re.compile(r"\b(?:shell\s*\.\s*openPath|spawn(?:Sync)?|execFile(?:Sync)?|exec(?:Sync)?)\s*\("),
+    ),
+    (
+        frozenset({"ipc_unconfined_file_access", "path_file_zip", "zip_slip_path_traversal"}),
+        re.compile(r"\b(?:fsProm|fs)\s*\.\s*(?:readFile|writeFile|open|stat|mkdirSync|writeFileSync|unlink|rm|watch)\s*\(|\b(?:extractall|unpack_archive|ZipFile|FileOutputStream)\s*\("),
+    ),
+    (
+        frozenset({"js_prototype_pollution", "prototype_pollution"}),
+        re.compile(r"\b(?:Object\.assign|merge|extend|defaultsDeep)\s*\(|\[\s*[A-Za-z_$][\w$]*\s*\]\s*="),
+    ),
+    (
+        frozenset({"web_view_load", "intent_redirection", "pending_intent_mutable"}),
+        re.compile(r"\b(?:loadUrl|addJavascriptInterface|startActivity|sendBroadcast|PendingIntent\.get\w+)\s*\("),
+    ),
+]
+
+
+def _iter_node_lines(node: SurfaceNode, reader: _SourceLineReader) -> list[tuple[int, str]]:
+    """Return `(line_no, raw_line)` pairs covering `[node.start_line, node.end_line]`."""
+    s_ln = max(1, int(node.start_line or 1))
+    e_ln = max(s_ln, int(node.end_line or s_ln))
+    norm = _norm_rel(node.file_path)
+    # Trigger reader cache via start_line
+    _ = reader.get_line(norm, s_ln, node)
+    disk_lines = reader._cache.get(norm)
+    if disk_lines:
+        lo = max(1, s_ln)
+        hi = min(len(disk_lines), e_ln)
+        return [(ln, disk_lines[ln - 1]) for ln in range(lo, hi + 1)]
+
+    # Fallback: parse snippet with gutter line numbers
+    out: list[tuple[int, str]] = []
+    if node.snippet:
+        for idx, raw_l in enumerate(node.snippet.splitlines()):
+            m = _SNIPPET_LINE_RE.match(raw_l)
+            if m:
+                out.append((int(m.group(1)), m.group(2)))
+            else:
+                out.append((s_ln + idx, raw_l))
+    return out
+
+
+def _is_comment_or_header_line(stripped: str) -> bool:
+    if not stripped:
+        return True
+    if stripped.startswith(("#", "//", "/*", "*", "<!--", "@")):
+        return True
+    return False
+
+
+def _find_violation_sink_line(
+    node: SurfaceNode,
+    violation_kind: str,
+    reader: _SourceLineReader,
+) -> int:
+    """Locate the exact line inside `node` that triggers `violation_kind` (or its primary signals)."""
+    s_ln = max(1, int(node.start_line or 1))
+    e_ln = max(s_ln, int(node.end_line or s_ln))
+
+    # 1. Prefer explicit line reported in `smt_z3` records if present within function span
+    for rec in (node.context or {}).get("smt_z3") or ():
+        if isinstance(rec, dict):
+            rln = int(rec.get("line", 0) or 0)
+            if s_ln <= rln <= e_ln:
+                return rln
+
+    # 2. Match targeted statement regexes for `violation_kind`, then fallback to `node.signals`
+    keys_ordered: list[str] = []
+    if violation_kind:
+        keys_ordered.append(violation_kind)
+    for sig in node.signals or ():
+        if sig not in keys_ordered:
+            keys_ordered.append(sig)
+
+    node_lines = _iter_node_lines(node, reader)
+    if not node_lines:
+        return s_ln
+
+    for key in keys_ordered:
+        for key_set, pat in _SINK_LINE_PATTERNS:
+            if key not in key_set:
+                continue
+            for ln, raw in node_lines:
+                st = raw.strip()
+                if _is_comment_or_header_line(st):
+                    continue
+                if pat.search(st):
+                    return ln
+
+    # 3. For `@decorator` or module-level `__module_init__`, avoid pointing at `from __future__` / `@classmethod`
+    for ln, raw in node_lines:
+        st = raw.strip()
+        if not _is_comment_or_header_line(st) and not st.startswith(("from ", "import ")):
+            return ln
+    return s_ln
+
+
+def _find_callsite_line(
+    caller_node: SurfaceNode,
+    callee_method: str,
+    reader: _SourceLineReader,
+) -> int:
+    """Locate the exact line inside `caller_node` where `callee_method(...)` is invoked."""
+    s_ln = max(1, int(caller_node.start_line or 1))
+    bare = (callee_method or "").rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+    if not bare or bare.startswith("__"):
+        return s_ln
+    pat = re.compile(rf"\b{re.escape(bare)}\s*\(")
+    for ln, raw in _iter_node_lines(caller_node, reader):
+        st = raw.strip()
+        if _is_comment_or_header_line(st):
+            continue
+        if st.startswith(("def ", "async def ", "function ", "class ")):
+            continue
+        if pat.search(st):
+            return ln
+    return s_ln
+
+
 def _build_node_index(
     all_nodes: list[SurfaceNode],
 ) -> tuple[
@@ -275,6 +433,7 @@ def _extract_raw_chains_for_node(
     callers_of: dict[str, list[str]],
     callees_of: dict[str, list[str]],
     by_id: dict[str, SurfaceNode],
+    reader: _SourceLineReader,
 ) -> list[dict[str, Any]]:
     """Return 1..2 best raw chain specifications for `node`."""
     ctx = node.context or {}
@@ -367,17 +526,18 @@ def _extract_raw_chains_for_node(
         )
         if up_nodes:
             u = up_nodes[0]
+            u_call_ln = _find_callsite_line(u, node.method_name, reader)
             steps_cg.append(
                 {
                     "symbol": u.symbol,
                     "rel_path": u.file_path,
-                    "line": int(u.start_line),
+                    "line": u_call_ln,
                     "role": "caller",
                     "detail": f"calls `{node.symbol}` (signals={','.join(u.signals[:2]) or 'entry'})",
                 }
             )
 
-    # Target node step (add SMT / explicit violation detail if available)
+    # Target node step: pinpoint exact violating statement line inside `node`
     smt_recs = list(ctx.get("smt_z3") or ())
     sink_detail_parts: list[str] = []
     if viols:
@@ -389,28 +549,47 @@ def _extract_raw_chains_for_node(
     if smt_recs:
         r0 = smt_recs[0]
         sink_detail_parts.append(f"SMT {r0.get('check')}: {r0.get('result')} ({r0.get('expr', '')})")
+
+    target_sink_ln = _find_violation_sink_line(node, default_rule, reader)
+    down_nodes = sorted(
+        [by_id[cid] for cid in set(callees_of.get(node.node_id, ())) if cid in by_id and cid != node.node_id],
+        key=lambda x: -x.priority_score,
+    )
+
+    if not steps_cg and not down_nodes and target_sink_ln > int(node.start_line):
+        # Pure intra-procedural finding: show function entry -> exact sink statement line
+        steps_cg.append(
+            {
+                "symbol": node.symbol,
+                "rel_path": node.file_path,
+                "line": int(node.start_line),
+                "role": "entry",
+                "detail": f"enters `{node.symbol}`",
+            }
+        )
+
     steps_cg.append(
         {
             "symbol": node.symbol,
             "rel_path": node.file_path,
-            "line": int(node.start_line),
+            "line": target_sink_ln,
             "role": "sink",
             "detail": "; ".join(sink_detail_parts) or "target security surface",
         }
     )
 
-    down_nodes = sorted(
-        [by_id[cid] for cid in set(callees_of.get(node.node_id, ())) if cid in by_id and cid != node.node_id],
-        key=lambda x: -x.priority_score,
-    )
     if down_nodes and len(steps_cg) == 1:
         d = down_nodes[0]
+        dlv = d.logic_verdict or {}
+        d_viols = list(dlv.get("explicit_violations") or ())
+        d_rule = d_viols[0] if d_viols else (d.signals[0] if d.signals else "")
+        d_sink_ln = _find_violation_sink_line(d, d_rule, reader)
         steps_cg[0]["role"] = "entry"
         steps_cg.append(
             {
                 "symbol": d.symbol,
                 "rel_path": d.file_path,
-                "line": int(d.start_line),
+                "line": d_sink_ln,
                 "role": "sink",
                 "detail": f"downstream sink `{d.symbol}` (signals={','.join(d.signals[:2]) or 'callee'})",
             }
@@ -463,7 +642,7 @@ def build_scored_vulnerability_chains(
         if len(scored_chains) >= max_chains:
             break
         k4 = _k4_of(n)
-        raw_list = _extract_raw_chains_for_node(n, callers_of, callees_of, by_id)
+        raw_list = _extract_raw_chains_for_node(n, callers_of, callees_of, by_id, reader)
         if not raw_list:
             continue
 

@@ -133,5 +133,77 @@ ipcMain.on("rendererReq", async (event, args) => {
             self.assertNotIn("=== Vulnerability Chains & Per-Step Risk Breakdown", buf_quiet.getvalue())
 
 
+    def test_exact_sink_statement_and_callsite_line_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            (root / "worker.py").write_text(
+                """
+import pickle
+
+class QueueWorker:
+    @classmethod
+    def decode_payload(cls, raw: bytes):
+        # comment about pickle.loads should be skipped
+        header = raw[:4]
+        if not header:
+            return None
+        return pickle.loads(raw[4:])
+
+    def handle_packet(self, pkt: bytes):
+        tag = pkt[:1]
+        if tag:
+            return self.decode_payload(pkt)
+        return None
+""",
+                encoding="utf-8",
+            )
+            (root / "native_copy.cpp").write_text(
+                """
+#include <cstring>
+void copy_frames(char *dst, const char *src, size_t count, size_t stride) {
+    // comment mentioning memcpy must be ignored
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        std::memcpy(dst + offset, src + i * stride, stride);
+        offset += stride;
+    }
+}
+""",
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "--sources",
+                        str(root),
+                        "--out-dir",
+                        str(out_dir),
+                        "--no-git-churn",
+                        "--print-chains-top",
+                        "5",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            chains_data = json.loads((out_dir / "chains.json").read_text(encoding="utf-8"))
+
+            # Verify Python `decode_payload` points directly at `return pickle.loads(raw[4:])` (line 11), not `@classmethod` (line 5)
+            py_bundles = [b for b in chains_data if b["target"]["symbol"] == "QueueWorker::decode_payload"]
+            self.assertTrue(py_bundles)
+            py_sc = py_bundles[0]["scored_chains"][0]
+            sink_step_py = py_sc["steps"][-1]
+            self.assertIn("pickle.loads", sink_step_py["code_line"])
+            self.assertGreater(sink_step_py["line"], 6)
+
+            # Verify C++ `copy_frames` resolves to 2 intra-procedural steps with sink pointing at `std::memcpy(...)`
+            cpp_bundles = [b for b in chains_data if "copy_frames" in b["target"]["symbol"]]
+            self.assertTrue(cpp_bundles)
+            cpp_sc = cpp_bundles[0]["scored_chains"][0]
+            self.assertGreaterEqual(len(cpp_sc["steps"]), 2)
+            self.assertIn("std::memcpy", cpp_sc["steps"][-1]["code_line"])
+            self.assertGreater(cpp_sc["steps"][-1]["line"], cpp_sc["steps"][0]["line"])
+
 if __name__ == "__main__":
     unittest.main()
