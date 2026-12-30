@@ -672,10 +672,12 @@ def rank_and_enrich_nodes(
     use_smt: bool = True,
     legacy_v2_math: bool = False,
     scoring_hooks: list[ScoringHook] | None = None,
+    disabled_stages: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Enrich, prove, stratify, and rank vulnerability candidates (v3 pipeline)."""
     profiler = StageProfiler()
     score_ledger = ScoreLedger()
+    _disabled = frozenset(disabled_stages or ())
     profiler.start("ir_ssa")
     exp_cls_for_ssa = {
         n.class_name.split("$", 1)[0]
@@ -1116,9 +1118,12 @@ def rank_and_enrich_nodes(
         source_root, rel_files, nodes, directed_edges, symbol_table.file_texts, llr_by_node
     )
 
-    sibling_new_nodes, sibling_anomaly_meta = detect_sibling_guard_anomalies(
-        source_root, rel_files, nodes, symbol_table.file_texts, llr_by_node
-    )
+    if "sibling_guard" in _disabled:
+        sibling_new_nodes, sibling_anomaly_meta = [], {"enabled": False, "disabled_by_flag": True}
+    else:
+        sibling_new_nodes, sibling_anomaly_meta = detect_sibling_guard_anomalies(
+            source_root, rel_files, nodes, symbol_table.file_texts, llr_by_node
+        )
     for _sn in sibling_new_nodes:
         _sn.shard_id = assign_shard_id(_sn.file_path, shards)
         nodes.append(_sn)
@@ -1126,9 +1131,14 @@ def rank_and_enrich_nodes(
 
     profiler.stop("local_and_context")
     profiler.start("merlin_and_closed_loop")
-    merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files)
-    merlin_eig_candidates, merlin_candidate_summaries = build_merlin_eig_guard_candidates(merlin_chucky_meta)
-    merlin_closed_loop_meta = apply_merlin_closed_loop_refinement(nodes, merlin_chucky_meta)
+    if "merlin_chucky" in _disabled:
+        merlin_chucky_meta = {"enabled": False, "disabled_by_flag": True}
+        merlin_eig_candidates, merlin_candidate_summaries = [], {}
+        merlin_closed_loop_meta = {"enabled": False, "promoted_to_satisfied": 0, "sanitizers_applied": []}
+    else:
+        merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files)
+        merlin_eig_candidates, merlin_candidate_summaries = build_merlin_eig_guard_candidates(merlin_chucky_meta)
+        merlin_closed_loop_meta = apply_merlin_closed_loop_refinement(nodes, merlin_chucky_meta)
     profiler.stop("merlin_and_closed_loop")
 
     # Legacy v2 speculative geometry / tensor / sheaf layers: disabled by default in v3
@@ -1412,7 +1422,7 @@ def rank_and_enrich_nodes(
     # Z3 SMT refinement (first-class in v3)
     smt_z3_meta = refine_nodes_with_z3(
         all_nodes_for_chains,
-        enabled=use_smt,
+        enabled=(use_smt and "smt_z3" not in _disabled),
         source_root=source_root,
         rel_files=rel_files,
         entry_node_ids=entry_node_ids,
@@ -1665,6 +1675,7 @@ def rank_and_enrich_nodes(
         "exploitability_profiles": exploitability_meta,
         "score_attribution": score_attribution_meta,
         "scoring_hooks": hook_reports,
+        "disabled_stages": sorted(_disabled),
         "pipeline_profile": profiler.summary(),
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
         "logic_k3_distribution": dict(k3_counts),

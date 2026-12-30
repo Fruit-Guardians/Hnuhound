@@ -30,7 +30,7 @@ from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .polyglot_v217 import export_sarif_v210
 from .go_parser import parse_go_file
-from .score_trace import build_score_trace_jsonl_records
+from .reporting import render_exploitability_markdown, render_score_attribution_markdown, write_score_trace_artifact
 from .python_parser import parse_python_file
 from .ranking import rank_and_enrich_nodes
 from .security_audit_v216 import (
@@ -123,6 +123,7 @@ def run_preprocess(
     baseline_nodes: list[dict[str, Any]] | None = None,
     use_smt: bool = True,
     legacy_v2_math: bool = False,
+    disabled_stages: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -501,6 +502,7 @@ def run_preprocess(
         threat_model=threat_model,
         use_smt=use_smt,
         legacy_v2_math=legacy_v2_math,
+        disabled_stages=disabled_stages,
     )
     total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1052,22 +1054,8 @@ def render_markdown_report(
             f"`{k3}` | {ace:+.2f} | {vg} | `{n.file_path}:{n.start_line}-{n.end_line}` | {sym_disp} | {top_driver} |"
         )
     lines.append("")
-    exp_meta = th.get("exploitability_profiles") or {}
-    exp_profs = exp_meta.get("profiles") or []
-    if exp_profs:
-        lines.append("## Exploitability Profiles (Tier-A Actionable)")
-        lines.append("")
-        lines.append("| Symbol | Tier | Score | Sink Class | Auth Barrier | Repro Skeleton |")
-        lines.append("| :--- | :--- | ---: | :--- | :--- | :--- |")
-        for ep in exp_profs[:15]:
-            sym = str(ep.get("symbol", "")).replace("|", "/")
-            tier = str(ep.get("evidence_tier", ""))
-            sc = f"{float(ep.get('priority_score', 0.0)):.2f}"
-            scls = str(ep.get("sink_class", "")).replace("|", "/")
-            auth = str(ep.get("auth_barrier", ""))
-            repro = str(ep.get("repro_skeleton", "")).replace("|", "/")[:110]
-            lines.append(f"| `{sym}` | `{tier}` | {sc} | {scls} | `{auth}` | `{repro}` |")
-        lines.append("")
+    lines.extend(render_exploitability_markdown(th))
+    lines.extend(render_score_attribution_markdown(th))
     return "\n".join(lines)
 
 
@@ -1164,12 +1152,7 @@ def write_outputs(
         render_markdown_report(result, collapse_clusters=collapse_clusters),
         encoding="utf-8",
     )
-    trace_records = build_score_trace_jsonl_records(result.get("nodes") or [])
-    if trace_records:
-        (out_dir / "score_trace.jsonl").write_text(
-            "\n".join(json.dumps(rec, ensure_ascii=False) for rec in trace_records) + "\n",
-            encoding="utf-8",
-        )
+    write_score_trace_artifact(out_dir, result.get("nodes") or [])
 
 
 def _split_csv(val: str | None) -> list[str]:
@@ -1359,6 +1342,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Export findings with K3/3-Axis Quorum/BoundaryContract ledger as SARIF v2.1.0 (report.sarif.json)",
     )
     p.add_argument(
+        "--disable-stage",
+        default="",
+        help="Comma-separated v3 pipeline stages to disable for ablation (e.g. sibling_guard,merlin_chucky,smt_z3).",
+    )
+    p.add_argument(
         "--legacy-v2-math",
         action="store_true",
         default=False,
@@ -1493,6 +1481,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline_nodes=json.loads(args.verify_patch_against.read_text(encoding='utf-8')) if args.verify_patch_against and args.verify_patch_against.is_file() else None,
         use_smt=not getattr(args, 'no_smt', False),
         legacy_v2_math=bool(getattr(args, 'legacy_v2_math', False)),
+        disabled_stages=frozenset(_split_csv(getattr(args, 'disable_stage', ''))),
     )
     if args.init_threat_model is not None:
         tm_init = generate_default_threat_model(res['nodes'], project_name=source_paths[0].name)

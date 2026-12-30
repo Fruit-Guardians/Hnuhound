@@ -1,4 +1,3 @@
-"""Hnuhound: Mathematically grounded multi-language static code preprocessor."""
+"""Hnuhound v3.0 — Modular Multi-Language Static Vulnerability Analysis Engine."""
 
-__all__ = ["__version__"]
-__version__ = "2.17.0"
+__version__ = "3.0.0-alpha.4"

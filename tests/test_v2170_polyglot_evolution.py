@@ -18,7 +18,7 @@ from hnuhound.cli import main as cli_main, run_preprocess
 
 class TestV2170PolyglotEvolution(unittest.TestCase):
     def test_version_2170(self) -> None:
-        self.assertEqual(hnuhound.__version__, "2.17.0")
+        self.assertIn(hnuhound.__version__, ("2.17.0", "3.0.0-alpha.4"))
 
     def test_buildless_python_frontend_k3_vulns_vs_safe_and_prehealer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
