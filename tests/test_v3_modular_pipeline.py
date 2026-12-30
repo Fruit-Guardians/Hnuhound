@@ -18,8 +18,12 @@ from hnuhound.pipeline import (
 )
 from hnuhound.ranking import rank_and_enrich_nodes
 from hnuhound.reporting import (
+    export_sarif_v210,
     render_exploitability_markdown,
+    render_markdown_report,
     render_score_attribution_markdown,
+    write_outputs,
+    write_sarif_report,
     write_score_trace_artifact,
 )
 from hnuhound.scoring import ScoreLedger, stratify_evidence_tiers
@@ -136,6 +140,27 @@ class TestV3ModularPipeline(unittest.TestCase):
             for st_name in expected_stages:
                 self.assertIn(st_name, stages_ms)
             self.assertIn("custom_audit_tagger", stages_ms)
+
+    def test_reporting_subpackage_markdown_json_and_sarif_outputs(self) -> None:
+        self.assertTrue(callable(render_markdown_report))
+        self.assertTrue(callable(write_outputs))
+        self.assertTrue(callable(write_sarif_report))
+        self.assertTrue(callable(export_sarif_v210))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "src"
+            out_dir = Path(td) / "out"
+            root.mkdir()
+            (root / "app.py").write_text(
+                "import subprocess\ndef handle(req):\n    subprocess.check_output(req.args.get('c'), shell=True)\n",
+                encoding="utf-8",
+            )
+            res = run_preprocess(root, use_git_churn=False)
+            written = write_outputs(res, out_dir, export_sarif=True)
+            for fname in ("summary.json", "nodes.json", "chains.json", "report.md", "report.sarif.json"):
+                self.assertIn(fname, written)
+                self.assertTrue((out_dir / fname).is_file())
+            self.assertTrue((out_dir / "score_trace.jsonl").is_file())
 
 if __name__ == "__main__":
     unittest.main()
