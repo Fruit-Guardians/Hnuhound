@@ -248,5 +248,63 @@ class TestMerlinChuckyInference(unittest.TestCase):
             self.assertLess(llr["p1"].get("merlin_inferred_sanitizer", 0.0), 0.0)
 
 
+
+    def test_merlin_candidates_export_to_eig_summaries_and_markdown_report(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from hnuhound.cli import run_preprocess, write_outputs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "src"
+            out_dir = Path(td) / "out"
+            root.mkdir()
+            (root / "fs_helper.py").write_text(
+                "import os\n\n"
+                "def safe_path_join(base, name):\n"
+                "    return os.path.realpath(os.path.join(base, name))\n",
+                encoding="utf-8",
+            )
+            (root / "routes.py").write_text(
+                "from flask import Flask, request\n"
+                "from fs_helper import safe_path_join\n"
+                "app = Flask(__name__)\n\n"
+                "@app.route('/dl1')\n"
+                "def dl1():\n"
+                "    p = safe_path_join('/srv/data', request.args['f'])\n"
+                "    return open(p).read()\n\n"
+                "@app.route('/dl2')\n"
+                "def dl2():\n"
+                "    p = safe_path_join('/srv/data', request.args['g'])\n"
+                "    return open(p).read()\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root)
+            write_outputs(res, out_dir)
+
+            ir_ssa = (res.get("theory") or {}).get("ir_ssa") or {}
+            cand_map = ir_ssa.get("merlin_candidate_summaries") or {}
+            self.assertIn("fs_helper::safe_path_join", cand_map)
+            self.assertEqual(cand_map["fs_helper::safe_path_join"]["role"], "sanitizer")
+            self.assertIn("path_confinement", cand_map["fs_helper::safe_path_join"]["guards"])
+
+            eig_list = ir_ssa.get("external_eig_summaries") or []
+            matched = [e for e in eig_list if e.get("external_symbol") == "fs_helper::safe_path_join"]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["verification_status"], "merlin_candidate_unapplied")
+            self.assertFalse(matched[0]["auto_applied"])
+
+            cand_file = out_dir / "merlin_guard_candidates.json"
+            self.assertTrue(cand_file.is_file())
+            loaded = json.loads(cand_file.read_text(encoding="utf-8"))
+            self.assertIn("fs_helper::safe_path_join", loaded)
+
+            report_md = (out_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn("## Classical AI Inference: Merlin Sanitizer Candidates & Chucky Anomalies", report_md)
+            self.assertIn("fs_helper::safe_path_join", report_md)
+            self.assertIn("--external-summaries merlin_guard_candidates.json", report_md)
+
+
 if __name__ == "__main__":
     unittest.main()

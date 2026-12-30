@@ -805,6 +805,52 @@ def render_markdown_report(
                 )
         lines.append("")
 
+    ai_inf = ((th.get("geometry_topology") or {}).get("classical_ai_inference") or {})
+    bp_info = ai_inf.get("merlin_belief_propagation") or {}
+    ch_info = ai_inf.get("chucky_missing_check") or {}
+    san_details = bp_info.get("sanitizer_details") or []
+    ch_findings = ch_info.get("findings") or []
+    if san_details or ch_findings:
+        lines.append("## Classical AI Inference: Merlin Sanitizer Candidates & Chucky Anomalies")
+        lines.append(
+            f"- **Merlin BP**: expanded_helpers=`{bp_info.get('expanded_helper_candidates', 0)}` | "
+            f"inferred_sanitizers=`{bp_info.get('inferred_sanitizers', 0)}` | "
+            f"attenuated_unproven_nodes=`{bp_info.get('nodes_attenuated_by_inferred_sanitizer', 0)}` | "
+            f"inferred_sink_wrappers=`{bp_info.get('inferred_sink_wrappers', 0)}`"
+        )
+        if san_details:
+            lines.append("")
+            lines.append("| Candidate Sanitizer | Location | Posterior | Callers | Inferred Guards | Suggested EIG Role |")
+            lines.append("| --- | --- | ---: | ---: | --- | --- |")
+            for item in san_details[:12]:
+                loc = f"{item.get('file_path', '')}:{item.get('start_line', 0)}" if item.get("file_path") else "-"
+                guards_s = ", ".join(item.get("inferred_guards") or []) or "-"
+                role_s = (item.get("suggested_contract") or {}).get("role", "validator")
+                lines.append(
+                    f"| `{item.get('symbol', '')}` | `{loc}` | {float(item.get('posterior_prob', 0.0)):.3f} | "
+                    f"{int(item.get('supporting_callers', 0))} | `{guards_s}` | `{role_s}` |"
+                )
+            lines.append("")
+            lines.append(
+                "> Candidate guard contracts are exported to `merlin_guard_candidates.json` and `summary.json` (`ir_ssa.external_eig_summaries`, `verification_status=merlin_candidate_unapplied`). "
+                "After manual review, reuse via `--external-summaries merlin_guard_candidates.json`."
+            )
+        if ch_findings:
+            lines.append("")
+            lines.append(
+                f"- **Chucky Missing-Check Anomalies**: families=`{ch_info.get('families_analyzed', 0)}` | "
+                f"anomalies=`{ch_info.get('anomalies_found', 0)}`"
+            )
+            lines.append("| Symbol | File | Sink Family | Missing Checks | Support | Distance |")
+            lines.append("| --- | --- | --- | --- | :---: | ---: |")
+            for cf in ch_findings[:12]:
+                mchk = ", ".join(cf.get("missing_checks") or [])
+                lines.append(
+                    f"| `{cf.get('symbol', '')}` | `{cf.get('file_path', '')}` | `{cf.get('sink_family', '')}` | "
+                    f"`{mchk}` | `{cf.get('support', '')}` | {float(cf.get('max_distance', 0.0)):.2f} |"
+                )
+        lines.append("")
+
     clusters = result.get("clusters") or []
     if clusters:
         lines.append("## Top Root-Cause Clusters (Structural Shingle Deduplication)")
@@ -1036,6 +1082,12 @@ def write_outputs(
     if auto_eig_map:
         (out_dir / "eig_summaries.json").write_text(
             json.dumps(auto_eig_map, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    merlin_cand_map = ((result.get("theory") or {}).get("ir_ssa") or {}).get("merlin_candidate_summaries") or {}
+    if merlin_cand_map:
+        (out_dir / "merlin_guard_candidates.json").write_text(
+            json.dumps(merlin_cand_map, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     if save_eig_summaries_path is not None:

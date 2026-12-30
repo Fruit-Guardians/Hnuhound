@@ -15,7 +15,7 @@ from typing import Any
 
 from .ir_ssa_flow import run_ir_ssa_multihop_analysis
 from .sibling_guard_anomaly import detect_sibling_guard_anomalies
-from .merlin_chucky_inference import run_merlin_chucky_inference
+from .merlin_chucky_inference import build_merlin_eig_guard_candidates, run_merlin_chucky_inference
 from .android_flows import (
     analyze_cross_component_intent_and_webview_flows,
     analyze_indirect_js_bridges,
@@ -1107,6 +1107,7 @@ def rank_and_enrich_nodes(
         llr_by_node.setdefault(_sn.node_id, {})
 
     merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files)
+    merlin_eig_candidates, merlin_candidate_summaries = build_merlin_eig_guard_candidates(merlin_chucky_meta)
 
     # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
     forman_rep = compute_forman_ricci_curvature(directed_edges)
@@ -1600,8 +1601,17 @@ def rank_and_enrich_nodes(
             "stats": ir_ssa_res.get("stats", {}),
             "jni_links": ir_ssa_res.get("jni_links", [])[:32],
             "boundary_contracts": sorted(ir_ssa_res.get("boundary_contracts", []), key=lambda b: 0 if b.get("status") in {"violated", "active_sink_summary", "guarded_by_contract", "discharged_by_profile"} else 1)[:256],
-            "external_eig_summaries": ir_ssa_res.get("external_eig_summaries", [])[:32],
+            "external_eig_summaries": (
+                list(ir_ssa_res.get("external_eig_summaries", [])[:32])
+                + [
+                    c for c in merlin_eig_candidates
+                    if c["external_symbol"] not in {
+                        e.get("external_symbol") for e in ir_ssa_res.get("external_eig_summaries", [])
+                    }
+                ]
+            )[:40],
             "auto_verified_summaries": ir_ssa_res.get("auto_verified_summaries", {}),
+            "merlin_candidate_summaries": merlin_candidate_summaries,
             "comparator_kernel": ir_ssa_res.get("comparator_kernel", {}),
             "witness_chains": (ir_ssa_res.get("bundles") or [])[:max_chains if max_chains > 0 else 50],
         },

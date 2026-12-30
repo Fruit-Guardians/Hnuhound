@@ -290,7 +290,7 @@ _PY_DEF_HEADER_RE = re.compile(
 
 def _strip_strings_and_comments(code: str, language: str) -> str:
     cleaned = _strip_comments(code, language)
-    cleaned = re.sub(r'''"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*''', '""' , cleaned)
+    cleaned = re.sub(r'"(?:[^"\\]|\\.)*"|' + r"'(?:[^'\\]|\\.)*'", '""', cleaned)
     return cleaned
 
 
@@ -678,6 +678,98 @@ def _expand_merlin_helper_candidates(
     return bp_nodes, list(edge_set), virtual_ids, virtual_throwing
 
 
+def _classify_sanitizer_contract(
+    body: str,
+    language: str,
+    method_name: str,
+) -> tuple[list[str], dict[str, Any]]:
+    """Infer security guard domains and an EIG-compatible contract suggestion from a helper body."""
+    cleaned = _strip_comments(body or "", language)
+    text = f"{method_name} {cleaned}"
+    guards: list[str] = []
+
+    if re.search(
+        r"(?:\.\./|\.\.\\|\b(?:realpath|abspath|canonical|normpath|is_relative_to|commonpath|safejoin|safe_join|basename|symlink|lstat)\b)",
+        text,
+        re.IGNORECASE,
+    ):
+        guards.append("path_confinement")
+    if re.search(r"\b(?:FD_CLOEXEC|O_NOFOLLOW|F_SETFD|setrlimit|prctl|seccomp)\b", text):
+        guards.append("fd_cloexec_hardening")
+    if re.search(r"(?:ckd_mul|ckd_add|ckd_sub|SIZE_MAX|_MAX\b|overflow|bounds|sizeof)", text, re.IGNORECASE):
+        guards.append("bounds_overflow")
+    if re.search(r"(?:Admin|Auth|Perm|Role|Privilege|Owner|Token|Session|Principal|Security)", text):
+        guards.append("access_control")
+    if re.search(
+        r"\b(?:escape|escapeHtml|encodeURI|encodeURIComponent|htmlspecialchars|URLEncoder|bleach|DOMPurify|strip_tags)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        guards.append("xss_html_escape")
+    if re.search(r"\b(?:shlex|quote|escapeshellarg|escapeshellcmd)\b", text, re.IGNORECASE):
+        guards.append("cmd_arg_escape")
+    if not guards:
+        guards.append("input_validation")
+
+    is_transform = bool(_HELPER_TRANSFORM_SANITIZE_RE.search(cleaned) and _HELPER_RETURN_RE.search(cleaned))
+    role = "sanitizer" if is_transform else "validator"
+    contract: dict[str, Any] = {
+        "role": role,
+        "guards": guards,
+        "source": "merlin_bp",
+    }
+    if role == "sanitizer" and "path_confinement" in guards:
+        contract["clear_chars"] = ["..", "/", "\\"]
+    return guards, contract
+
+
+def build_merlin_eig_guard_candidates(
+    merlin_chucky_meta: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Convert Merlin BP discovered custom sanitizers into EIG-compatible guard candidate
+    summary records and a `{symbol: contract}` map for `--external-summaries` reuse.
+    """
+    bp = (merlin_chucky_meta or {}).get("merlin_belief_propagation") or {}
+    details = bp.get("sanitizer_details") or []
+    eig_records: list[dict[str, Any]] = []
+    candidate_map: dict[str, dict[str, Any]] = {}
+
+    for idx, item in enumerate(details, start=1):
+        sym = str(item.get("symbol") or "").strip()
+        if not sym:
+            continue
+        prob = float(item.get("posterior_prob") or 0.0)
+        callers = int(item.get("supporting_callers") or 2)
+        guards = list(item.get("inferred_guards") or ["input_validation"])
+        contract = dict(item.get("suggested_contract") or {"role": "validator", "guards": guards, "source": "merlin_bp"})
+        role = contract.get("role", "validator")
+        eig_bits = round(prob * math.log1p(max(callers, 1)), 4)
+
+        eig_records.append({
+            "rank": idx,
+            "external_symbol": sym,
+            "owner_type": item.get("owner_type") or "",
+            "method_name": item.get("method_name") or "",
+            "arity": int(item.get("arity") or 1),
+            "eig_bits": eig_bits,
+            "call_sites_count": callers,
+            "affected_sink_paths": callers,
+            "downstream_sinks": guards,
+            "inferred_role": f"merlin_inferred_{role}",
+            "prior_probs": [round(max(0.0, 1.0 - prob), 3), round(min(1.0, prob), 3), 0.0],
+            "suggested_contract": contract,
+            "verification_status": "merlin_candidate_unapplied",
+            "auto_applied": False,
+            "round2_contracts_fired": 0,
+            "file_path": item.get("file_path") or "",
+            "start_line": int(item.get("start_line") or 0),
+            "merlin_posterior_prob": round(prob, 4),
+        })
+        candidate_map[sym] = contract
+
+    return eig_records, candidate_map
+
+
 def _run_merlin_belief_propagation(
     nodes: list[SurfaceNode],
     directed_edges: list[tuple[str, str]],
@@ -789,6 +881,7 @@ def _run_merlin_belief_propagation(
     damping = 0.5
     max_iters = 8
     iters_run = 0
+    supporting_callers_count: dict[str, int] = {}
     for it in range(1, max_iters + 1):
         iters_run = it
         next_src = dict(p_src)
@@ -840,6 +933,7 @@ def _run_merlin_belief_propagation(
                         for sib in callees_of.get(pid, set()):
                             if sib != nid and sib not in known_snk:
                                 competing_san_max = max(competing_san_max, p_san[sib])
+                supporting_callers_count[nid] = supporting_callers
                 if supporting_callers >= 2:
                     raw_san = 1.0 - math.exp(-0.55 * supporting_callers)
                     b2_penalty = 0.70 if competing_san_max >= 0.78 else 1.0
@@ -866,12 +960,31 @@ def _run_merlin_belief_propagation(
         ):
             inferred_sink_wrappers[nid] = round(p_snk[nid], 4)
 
+    sanitizer_details: list[dict[str, Any]] = []
+    for k, prob in sorted(inferred_sanitizers.items(), key=lambda kv: (-kv[1], symbol_by_id.get(kv[0], kv[0])))[:16]:
+        nd = by_id[k]
+        guards, contract = _classify_sanitizer_contract(nd.snippet or "", nd.language, nd.method_name)
+        sanitizer_details.append({
+            "symbol": symbol_by_id[k],
+            "owner_type": nd.class_name or nd.module_name or "",
+            "method_name": nd.method_name or "",
+            "file_path": nd.file_path or "",
+            "start_line": int(nd.start_line or 0),
+            "language": nd.language or "",
+            "posterior_prob": prob,
+            "supporting_callers": int(supporting_callers_count.get(k, len(callers_of.get(k, set())))),
+            "arity": 1,
+            "inferred_guards": guards,
+            "suggested_contract": contract,
+        })
+
     bp_meta = {
         "iterations": iters_run,
         "expanded_helper_candidates": len(virtual_ids),
         "inferred_sanitizers": len(inferred_sanitizers),
         "inferred_sink_wrappers": len(inferred_sink_wrappers),
-        "sanitizer_symbols": [symbol_by_id[k] for k in list(inferred_sanitizers.keys())[:10]],
+        "sanitizer_symbols": [d["symbol"] for d in sanitizer_details[:10]],
+        "sanitizer_details": sanitizer_details,
         "sink_wrapper_symbols": [symbol_by_id[k] for k in list(inferred_sink_wrappers.keys())[:10]],
     }
     return inferred_sanitizers, inferred_sink_wrappers, symbol_by_id, callees_of, bp_meta
