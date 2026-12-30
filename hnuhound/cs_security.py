@@ -730,10 +730,13 @@ def enrich_interprocedural_callgraph(
             llr += 0.18
         elif dist is not None and dist >= 4:
             llr += 0.12
-        if risky_callees:
+        has_repo_entries = bool(entry_ids)
+        if risky_callees and (is_entry_reachable or not has_repo_entries):
             max_callee = risky_callees[0].priority_score
-            # Scale smoothly for both [0,100] and legacy scores
-            callee_llr = min(0.45, max(0.0, (max_callee / 100.0) * 0.45))
+            # Only entry-reachable callers (or pure library repos without entry points)
+            # inherit risky-callee LLR; unreachable nodes in entry-bearing repos never get +LLR.
+            callee_cap = 0.45 if is_entry_reachable else 0.15
+            callee_llr = min(callee_cap, max(0.0, (max_callee / 100.0) * callee_cap))
             llr += callee_llr
             propagated += 1
         elif multi_file and fan_in == 0 and dist is None:
@@ -745,6 +748,7 @@ def enrich_interprocedural_callgraph(
             "fan_out": len(callees),
             "is_entry_point": is_entry_point,
             "entry_reachable": is_entry_reachable,
+            "has_repo_entries": has_repo_entries,
             "entry_distance": dist,
             "call_graph_llr": round(llr, 4),
             "risky_callees": [

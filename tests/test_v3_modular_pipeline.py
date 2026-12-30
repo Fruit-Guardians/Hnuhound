@@ -466,5 +466,97 @@ class TestV3ModularPipeline(unittest.TestCase):
             md = render_markdown_report(res)
             self.assertIn("Per-Finding Score Explanations", md)
 
+    def test_cross_language_scorer_calibration_and_smt_evidence(self) -> None:
+        from hnuhound.cs_security import enrich_interprocedural_callgraph
+        from hnuhound.fs_walk import index_sources
+        from hnuhound.models import SurfaceNode
+        from hnuhound.score_trace import CHANNEL_TO_SCORER, extract_stage_evidence
+        from hnuhound.v3_scoring import deduplicate_correlated_llrs
+
+        # 1. call_graph: not_entry_reachable node in an entry-bearing repo never gets positive LLR
+        entry = SurfaceNode(
+            node_id="e1", language="java", file_path="Main.java", module_name="com.app",
+            class_name="Main", method_name="onCreate", start_line=1, end_line=10,
+            line_count=10, signals=["exported_entry_lifecycle"], priority_score=55.0,
+            snippet="void onCreate() { safeHelper(); }",
+        )
+        sink = SurfaceNode(
+            node_id="s1", language="java", file_path="Sink.java", module_name="com.app",
+            class_name="Sink", method_name="writeFile", start_line=1, end_line=10,
+            line_count=10, signals=["file_write"], priority_score=85.0,
+            snippet="void writeFile(String p) { new FileOutputStream(p); }",
+        )
+        unreachable_caller = SurfaceNode(
+            node_id="u1", language="java", file_path="Dead.java", module_name="com.app",
+            class_name="Dead", method_name="unusedHelper", start_line=1, end_line=10,
+            line_count=10, signals=["file_write"], priority_score=40.0,
+            snippet="void unusedHelper(String p) { writeFile(p); }",
+        )
+        enrich_interprocedural_callgraph(
+            [entry, sink, unreachable_caller],
+            entry_node_ids={"e1"},
+            apply_direct_score_boost=False,
+        )
+        self.assertFalse(unreachable_caller.context["call_graph"]["entry_reachable"])
+        self.assertLessEqual(unreachable_caller.context["call_graph"]["call_graph_llr"], 0.0)
+
+        # 2. v3_scoring: cap shannon_surprisal and business_app_package on UNPROVEN only
+        raw_llrs = {"shannon_surprisal": 0.55, "business_app_package": 0.65}
+        eff_unproven, _ = deduplicate_correlated_llrs(raw_llrs, is_unproven=True)
+        eff_proven, _ = deduplicate_correlated_llrs(raw_llrs, is_unproven=False)
+        self.assertEqual(eff_unproven["shannon_surprisal"], 0.22)
+        self.assertEqual(eff_unproven["business_app_package"], 0.22)
+        self.assertEqual(eff_proven["shannon_surprisal"], 0.55)
+        self.assertEqual(eff_proven["business_app_package"], 0.65)
+
+        # 3. score_trace: business_app_package mapped & smt_z3 list evidence parsed
+        self.assertEqual(CHANNEL_TO_SCORER["business_app_package"], "pipeline.app_package_affinity")
+        z3_node = SurfaceNode(
+            node_id="z1", language="cpp", file_path="parser.cpp", module_name="",
+            class_name="Parser", method_name="Load", start_line=1, end_line=10,
+            line_count=10, signals=["integer_arith_alloc"], priority_score=82.0,
+            snippet="void Load(int n) { malloc(n + 1); }",
+            context={
+                "smt_z3": [{
+                    "check": "smt_bv_alloc_overflow",
+                    "result": "SAT",
+                    "verdict": "VIOLATED",
+                    "expr": "n + 1",
+                    "witness": {"n": 4294967295},
+                }]
+            },
+        )
+        ev, reason = extract_stage_evidence(z3_node, "smt_z3")
+        self.assertIn("smt_bv_alloc_overflow:SAT", reason)
+        self.assertIn("n + 1", reason)
+        self.assertEqual(ev["checks"][0]["check"], "smt_bv_alloc_overflow")
+
+        # 4. fs_walk: non-prod dirs/files skipped & pure org/apache library auto-recovered
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "docs").mkdir()
+            (root / "docs" / "jquery.js").write_text("function f() {}", encoding="utf-8")
+            (root / "docs-util").mkdir()
+            (root / "docs-util" / "helper.h").write_text("int h() { return 0; }", encoding="utf-8")
+            (root / "fuzzing").mkdir()
+            (root / "fuzzing" / "fuzz.c").write_text("int f() { return 0; }", encoding="utf-8")
+            (root / "public" / "libs").mkdir(parents=True)
+            (root / "public" / "libs" / "vendor.js").write_text("var x = 1;", encoding="utf-8")
+            (root / "app.iife.js").write_text("(() => {})();", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "main.c").write_text("int main() { return 0; }", encoding="utf-8")
+            idx = index_sources(root)
+            all_names = [f.name for f in idx.all_source_files]
+            self.assertEqual(all_names, ["main.c"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            apache_dir = root / "src" / "main" / "java" / "org" / "apache" / "commons" / "io"
+            apache_dir.mkdir(parents=True)
+            (apache_dir / "FileUtils.java").write_text("package org.apache.commons.io; class FileUtils {}", encoding="utf-8")
+            idx_apache = index_sources(root)
+            self.assertEqual(len(idx_apache.java_files), 1)
+            self.assertEqual(idx_apache.java_files[0].name, "FileUtils.java")
+
 if __name__ == "__main__":
     unittest.main()

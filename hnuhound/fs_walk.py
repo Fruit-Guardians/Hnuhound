@@ -70,7 +70,25 @@ TEST_SKIP_DIRS: frozenset[str] = frozenset(
         "testdata",
         "example",
         "examples",
+        "docs",
+        "doc",
+        "docs-util",
+        "doxygen",
+        "fuzz",
+        "fuzzing",
+        "fuzzer",
+        "fuzzers",
+        "third_party",
+        "thirdparty",
+        "3rdparty",
     }
+)
+
+# Relative path prefixes for bundled frontend libraries & release helper scripts
+NON_PROD_REL_PREFIXES: tuple[str, ...] = (
+    "public/libs",
+    "static/libs",
+    "extra/release",
 )
 
 # Common third-party Android/Java SDK package prefixes (matched at root OR nested module paths)
@@ -320,7 +338,9 @@ def parse_language_selection(languages: str) -> set[str]:
 
 def _is_minified_js(filename: str) -> bool:
     low = filename.lower()
-    return low.endswith((".min.js", ".min.mjs", ".min.cjs", ".bundle.js", ".d.ts"))
+    return low.endswith(
+        (".min.js", ".min.mjs", ".min.cjs", ".bundle.js", ".iife.js", ".umd.js", ".esm.js", ".prod.js", ".d.ts")
+    )
 
 
 def _is_rn_bundle_js_name(filename: str) -> bool:
@@ -450,6 +470,7 @@ def index_sources(
     exclude_packages: list[str] | tuple[str, ...] | None = None,
     use_default_excludes: bool = True,
     include_tests: bool = False,
+    _skip_default_java_pkg_excludes: bool = False,
     include_headers: bool = True,
     include_minified: bool = False,
     include_bundles: bool = False,
@@ -535,13 +556,14 @@ def index_sources(
         p for p in (normalize_package_prefix(x) for x in (include_packages or ())) if p
     )
     exc_set: list[str] = []
-    if use_default_excludes:
+    if use_default_excludes and not _skip_default_java_pkg_excludes:
         exc_set.extend(DEFAULT_EXCLUDE_PACKAGE_PREFIXES)
     if exclude_packages:
         exc_set.extend(normalize_package_prefix(x) for x in exclude_packages if x.strip())
     exc_prefixes = tuple(sorted(set(p for p in exc_set if p)))
 
     total = 0
+    skipped_default_pkg_dirs = 0
     has_unminified_js = False
     deferred_bundle_js: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(resolved_root):
@@ -560,10 +582,18 @@ def index_sources(
                     idx.skipped_third_party_dirs += 1
                 continue
             child_rel = f"{rel_dir}/{d}" if rel_dir else d
+            child_low = child_rel.lower()
+            if not include_tests and use_default_excludes and any(
+                child_low == np or child_low.startswith(np + "/") or ("/" + np + "/") in ("/" + child_low + "/")
+                for np in NON_PROD_REL_PREFIXES
+            ):
+                idx.skipped_third_party_dirs += 1
+                continue
             if inc_prefixes and not _could_lead_to_included_prefix(child_rel, inc_prefixes):
                 continue
             if not inc_prefixes and _matches_package_anywhere(child_rel, exc_prefixes):
                 idx.skipped_third_party_dirs += 1
+                skipped_default_pkg_dirs += 1
                 continue
             if inc_prefixes and _matches_package_anywhere(child_rel, exc_prefixes):
                 if not _matches_package_anywhere(child_rel, inc_prefixes):
@@ -629,5 +659,31 @@ def index_sources(
     if want_js and not has_unminified_js and deferred_bundle_js:
         idx.js_ts_files.extend(deferred_bundle_js)
         idx.skipped_minified_files = max(0, idx.skipped_minified_files - len(deferred_bundle_js))
+
+    # Auto-recover when scanning a library whose own root namespace is in DEFAULT_EXCLUDE_PACKAGE_PREFIXES
+    # (e.g. apache/commons-io under org/apache/, google/guava under com/google/, square/okhttp under okhttp3/).
+    if (
+        want_java
+        and use_default_excludes
+        and not _skip_default_java_pkg_excludes
+        and not inc_prefixes
+        and not (idx.java_files or idx.kotlin_files or idx.smali_files)
+        and skipped_default_pkg_dirs > 0
+        and mf_path is None
+    ):
+        return index_sources(
+            source_root,
+            languages=languages,
+            include_packages=include_packages,
+            exclude_packages=exclude_packages,
+            use_default_excludes=use_default_excludes,
+            include_tests=include_tests,
+            include_headers=include_headers,
+            include_minified=include_minified,
+            include_bundles=include_bundles,
+            max_files=max_files,
+            explicit_manifest=explicit_manifest,
+            _skip_default_java_pkg_excludes=True,
+        )
 
     return idx

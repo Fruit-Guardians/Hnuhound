@@ -54,6 +54,9 @@ CHANNEL_TO_SCORER: dict[str, str] = {
     "shared_prefs_taint_flow": "android_flows.analyze_shared_preferences_flows",
     "cross_component_intent_flow": "android_flows.analyze_cross_component_intent_and_webview_flows",
     "minified_third_party_sdk": "ranking.minified_third_party_sdk_penalty",
+    "business_app_package": "pipeline.app_package_affinity",
+    "framework_sdk_layer": "pipeline.app_package_affinity",
+    "client_proxy": "pipeline.client_proxy_attenuation",
     "git_churn": "feature_miner.compute_git_churn_prior",
     "learned_git_prior": "feature_miner.mine_git_fix_features",
 }
@@ -197,18 +200,23 @@ def extract_channel_evidence(
     elif channel == "call_graph":
         cg = ctx.get("call_graph") or {}
         if isinstance(cg, dict):
+            has_entries = cg.get("has_repo_entries", True)
             ev = {
                 "is_entry_point": bool(cg.get("is_entry_point")),
                 "entry_reachable": bool(cg.get("entry_reachable")),
-                "min_entry_hops": cg.get("min_entry_hops"),
-                "caller_count": cg.get("caller_count", cg.get("in_degree")),
-                "callee_count": cg.get("callee_count", cg.get("out_degree")),
+                "has_repo_entries": bool(has_entries),
+                "min_entry_hops": cg.get("min_entry_hops", cg.get("entry_distance")),
+                "caller_count": cg.get("caller_count", cg.get("fan_in", cg.get("in_degree"))),
+                "callee_count": cg.get("callee_count", cg.get("fan_out", cg.get("out_degree"))),
             }
             if ev["is_entry_point"]:
                 parts.append("entry_point")
             elif ev["entry_reachable"]:
                 hops = ev["min_entry_hops"]
                 parts.append(f"entry_reachable(hops={hops})" if hops is not None else "entry_reachable")
+            elif not has_entries and cg.get("risky_callees"):
+                top_c = cg["risky_callees"][0].get("symbol", "") if isinstance(cg["risky_callees"][0], dict) else ""
+                parts.append(f"library_mode(calls {top_c})" if top_c else "library_mode(calls risky callee)")
             else:
                 parts.append("not_entry_reachable")
             if ev["caller_count"] is not None:
@@ -350,6 +358,18 @@ def extract_channel_evidence(
         ev = {"framework_sdk_layer": ctx.get("framework_sdk_layer"), "file_path": node.file_path}
         parts.append("minified/third-party SDK attenuation")
 
+    elif channel == "business_app_package":
+        ev = {"in_app_package": bool(ctx.get("in_app_package", True)), "module": node.module_name}
+        parts.append(f"app_package({node.module_name})" if node.module_name else "in_app_package")
+
+    elif channel == "framework_sdk_layer":
+        ev = {"framework_sdk_layer": True, "module": node.module_name}
+        parts.append(f"framework_sdk_layer({node.module_name})" if node.module_name else "framework_sdk_layer")
+
+    elif channel == "client_proxy":
+        ev = {"is_client_proxy": True}
+        parts.append("client-side IPC/RPC proxy attenuation")
+
     else:
         if channel in ctx:
             val = ctx[channel]
@@ -435,12 +455,37 @@ def extract_stage_evidence(node: SurfaceNode, stage: str) -> tuple[dict[str, Any
 
     elif stage == "smt_z3":
         smt = ctx.get("smt_z3")
-        if isinstance(smt, dict):
+        if isinstance(smt, list) and smt:
+            verdicts: list[str] = []
+            details: list[dict[str, Any]] = []
+            for c in smt[:3]:
+                if not isinstance(c, dict):
+                    continue
+                chk = str(c.get("check") or c.get("rule") or "smt")
+                res = str(c.get("result") or c.get("verdict") or c.get("status") or "?")
+                verd = str(c.get("verdict") or "")
+                expr = c.get("expr") or c.get("length_expr") or c.get("buffer") or ""
+                item_d: dict[str, Any] = {"check": chk, "result": res, "verdict": verd}
+                if expr:
+                    item_d["expr"] = str(expr)[:80]
+                if c.get("capacity") is not None:
+                    item_d["capacity"] = c.get("capacity")
+                if isinstance(c.get("witness"), dict) and c["witness"]:
+                    item_d["witness"] = {k: c["witness"][k] for k in list(c["witness"].keys())[:3]}
+                details.append(item_d)
+                tag = f"{chk}:{res}"
+                if expr:
+                    tag += f"({str(expr)[:40]})"
+                verdicts.append(tag)
+            ev = {"checks": details}
+            if verdicts:
+                parts.append("Z3 " + ", ".join(verdicts))
+        elif isinstance(smt, dict):
             checks = smt.get("checks") or []
             verdicts = []
             for c in checks[:3]:
                 if isinstance(c, dict):
-                    verdicts.append(f"{c.get('rule', 'smt')}:{c.get('verdict', c.get('status', '?'))}")
+                    verdicts.append(f"{c.get('rule', c.get('check', 'smt'))}:{c.get('verdict', c.get('status', '?'))}")
             ev = {
                 "verdict": smt.get("verdict") or smt.get("status"),
                 "checks": verdicts,

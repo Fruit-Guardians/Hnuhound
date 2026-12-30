@@ -123,6 +123,14 @@ def deduplicate_correlated_llrs(
         # unverified wrappers (e.g. frontend fetch helpers) cannot inflate into top ranks
         if is_unproven and k == "causal_ace" and fv > 0.45:
             fv = 0.45
+        # v3 calibration: cap heuristic shannon_surprisal on UNPROVEN nodes so rare-signal
+        # entropy acts as a mild tie-breaker instead of inflating unproven nodes into 75+
+        if is_unproven and k == "shannon_surprisal" and fv > 0.22:
+            fv = 0.22
+        # v3 calibration: cap Android business_app_package prior affinity on UNPROVEN nodes
+        # (full +0.65 boost reserved for VIOLATED / LATENT_VIOLATED findings)
+        if is_unproven and k == "business_app_package" and fv > 0.22:
+            fv = 0.22
         effective[k] = fv
 
     pooled_family: dict[str, Any] = {}

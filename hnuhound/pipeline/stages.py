@@ -346,6 +346,11 @@ def stage_local_metrics(ctx: PipelineContext) -> None:
         else:
             k3_llr = 0.0
         causal_llr = round(causal.ace * 2.2, 4)
+        if causal.mediator_blocked and causal_llr > 0.0:
+            # Blocked mediator (guard/sanitizer on path) must never contribute positive causal LLR
+            causal_llr = -0.12 if causal.causal_path_linked else 0.0
+            causal.ace = round(min(float(causal.ace), -0.05 if causal.causal_path_linked else 0.0), 3)
+            n.causal_analysis["ace"] = causal.ace
         if causal.constant_sink_only and logic.status != "VIOLATED":
             causal_llr = min(causal_llr, -0.95)
         complexity_llr = round(
