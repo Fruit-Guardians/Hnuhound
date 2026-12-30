@@ -146,5 +146,22 @@ class TestMerlinChuckyInference(unittest.TestCase):
         self.assertNotIn("helpers::is_authenticated", meta["merlin_belief_propagation"]["sink_wrapper_symbols"])
 
 
+    def test_chucky_strips_comments_and_isolates_c_mem_copy_language(self) -> None:
+        # C comment mentioning "system-call" must NOT match cmd_exec
+        c_node = _mk_node(
+            "c1", "iso", "wb_write_to_temp",
+            "/* use system-call to reduce copy */\nint wb_write_to_temp(int x) { return x + 1; }",
+            lang="c", signals=["path_fs_io"],
+        )
+        # JS/TS function calling read() must NOT match C mem_copy family
+        js_node = _mk_node(
+            "j1", "lint", "validateFile",
+            "function validateFile(s) { return s.read(); }",
+            lang="js", signals=["path_fs_io"],
+        )
+        meta = run_merlin_chucky_inference([c_node, js_node], [], {"c1": {}, "j1": {}})
+        self.assertEqual(meta["chucky_missing_check"]["families_analyzed"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

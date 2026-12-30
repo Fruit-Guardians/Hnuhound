@@ -39,21 +39,36 @@ from .models import SurfaceNode
 # Sink family buckets for Chucky neighborhood grouping (avoids noisy cross-domain neighbors)
 _SINK_FAMILY_PATTERNS: dict[str, re.Pattern[str]] = {
     "cmd_exec": re.compile(
-        r"\b(?:exec|execSync|execFile|spawn|spawnSync|system|popen|os\.system|subprocess\.(?:run|Popen|call|check_output|check_call)|Runtime\.getRuntime\(\)\.exec|ProcessBuilder|shell_exec|passthru)\b"
+        r"\b(?:exec|execSync|execFile|spawn|spawnSync|system|popen|os\.system|subprocess\.(?:run|Popen|call|check_output|check_call)|Runtime\.getRuntime\(\)\.exec|ProcessBuilder|shell_exec|passthru)\s*\("
     ),
     "fs_io": re.compile(
-        r"\b(?:readFile|readFileSync|writeFile|writeFileSync|unlink|unlinkSync|createReadStream|createWriteStream|open|os\.remove|shutil\.copy|Files\.read|Files\.write|FileInputStream|FileOutputStream|fopen|file_get_contents)\b"
+        r"\b(?:readFile|readFileSync|writeFile|writeFileSync|unlink|unlinkSync|createReadStream|createWriteStream|open|os\.remove|shutil\.copy|Files\.read|Files\.write|FileInputStream|FileOutputStream|fopen|file_get_contents)\s*\("
     ),
     "mem_copy": re.compile(
-        r"\b(?:memcpy|memmove|strcpy|strncpy|strcat|sprintf|snprintf|gets|read|recv)\b"
+        r"\b(?:memcpy|memmove|strcpy|strncpy|strcat|sprintf|snprintf|gets|read|recv)\s*\("
     ),
     "sql_exec": re.compile(
-        r"\b(?:execute|executemany|execSQL|rawQuery|query|createStatement|prepareStatement|mysqli_query)\b"
+        r"\b(?:execute|executemany|execSQL|rawQuery|query|createStatement|prepareStatement|mysqli_query)\s*\("
     ),
     "code_eval": re.compile(
-        r"\b(?:eval|Function|vm\.runIn|pickle\.loads|yaml\.load|unserialize|ObjectInputStream|readObject)\b"
+        r"\b(?:eval|Function|vm\.runIn|pickle\.loads|yaml\.load|unserialize|ObjectInputStream|readObject)\s*\("
     ),
 }
+_C_CPP_LANGS = frozenset({"c", "cpp", "c++", "cc", "cxx", "h", "hpp", "hh"})
+_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
+_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_HASH_COMMENT_RE = re.compile(r"#[^\n]*")
+
+
+def _strip_comments(code: str, language: str) -> str:
+    if not code:
+        return ""
+    lang = (language or "").lower()
+    if lang == "python":
+        return _HASH_COMMENT_RE.sub("", code)
+    cleaned = _BLOCK_COMMENT_RE.sub(" ", code)
+    cleaned = _LINE_COMMENT_RE.sub("", cleaned)
+    return cleaned
 
 # Structural evidence that a helper actually performs validation/filtering (anti-wrapper P4 guard)
 _GUARD_BODY_STRUCTURE_RE = re.compile(
@@ -106,9 +121,12 @@ _IGNORE_COND_CALLS = frozenset({
 
 
 def _extract_sink_families(node: SurfaceNode) -> list[str]:
-    code = node.snippet or ""
+    code = _strip_comments(node.snippet or "", node.language)
+    lang = (node.language or "").lower()
     fams: list[str] = []
     for fam, pat in _SINK_FAMILY_PATTERNS.items():
+        if fam == "mem_copy" and lang not in _C_CPP_LANGS:
+            continue
         if pat.search(code):
             fams.append(fam)
     return fams
@@ -120,7 +138,7 @@ def _extract_wl1_structural_set(node: SurfaceNode) -> set[str]:
     Deliberately capped at H=1 and stripped of variable names to avoid both WL
     over-specialization and P4 spurious identifier correlations.
     """
-    code = node.snippet or ""
+    code = _strip_comments(node.snippet or "", node.language)
     feats: set[str] = set()
     for tag, pat in _WL_STRUCT_OPS:
         if pat.search(code):
@@ -142,7 +160,7 @@ def _jaccard(a: set[str], b: set[str]) -> float:
 
 def _extract_normalized_conditions(node: SurfaceNode) -> set[str]:
     """Extract Chucky-style normalized condition predicates from a function snippet."""
-    code = node.snippet or ""
+    code = _strip_comments(node.snippet or "", node.language)
     preds: set[str] = set()
 
     # 1. Explicit branch/assert conditions

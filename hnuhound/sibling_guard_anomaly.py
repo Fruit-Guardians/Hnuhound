@@ -29,7 +29,7 @@ _PUBLIC_ROUTE_EXEMPT_RE = re.compile(
     r"health|healthz|ready|readyz|live|livez|ping|status|metrics|version|"
     r"public|static|assets|favicon|robots|sitemap|manifest|docs|openapi|swagger|redoc|"
     r"oauth|callback|sso|saml|webhook|forgot|reset[-_]?password|verify[-_]?email|"
-    r"captcha|csrf|well-known)(?:$|/|_|\.)",
+    r"captcha|csrf|well-known|mine|me|self|profile|center|updatePass|updateAvatar|updateEmail)(?:$|/|_|\.|-)",
     re.IGNORECASE,
 )
 
@@ -59,7 +59,8 @@ _AUTH_GUARD_RE = re.compile(
     r"checkCallingOrSelfPermission|get_current_user|require_auth|require_admin|check_permission|"
     r"check_permissions|check_auth|check_role|check_access|has_permission|is_authenticated|is_authorized|"
     r"ensure_authenticated|verify_session|verify_token|login_required|requireLogin|Auth::check|"
-    r"SecurityContextHolder\.getContext)\s*(?:\(|,|\)))",
+    r"isAuthorized|denyAll|appendUserId|allowAll|SecurityUtils\.getCurrentUser(?:Id|name)|"
+    r"AuthenticationPrincipal|SecurityContextHolder\.getContext)\s*(?:\(|,|\)))",
     re.IGNORECASE,
 )
 
@@ -111,6 +112,11 @@ _SKIP_METHOD_NAMES = frozenset({
 _JS_ROUTE_RE = re.compile(
     r"\b(?P<router>[A-Za-z_$][\w$]*)\s*\.\s*(?P<method>get|post|put|delete|patch|all)\s*\(\s*"
     r"['\"](?P<path>/[^'\"]{0,120})['\"]\s*,(?P<rest>[^\n{]{0,220})\{",
+    re.IGNORECASE,
+)
+_JS_MOUNTED_ROUTE_RE = re.compile(
+    r"\b(?P<router>[A-Za-z_$][\w$]*)\s*\.\s*(?P<method>get|post|put|delete|patch|all)\s*\(\s*"
+    r"['\"](?P<path>/[^'\"]{0,120})['\"]\s*,(?P<rest>[^\n{;]{1,260})\)",
     re.IGNORECASE,
 )
 _JS_RPC_REG_RE = re.compile(
@@ -248,6 +254,8 @@ def _is_sensitive_unit(http_method: str, name: str, route: str, code: str, node:
     if _FS_IO_RE.search(code) and not _is_const_static_fs(code):
         return True
     code_no_lits = _STR_LITERAL_RE.sub("", code)
+    if re.search(r"/(?:api|rest|admin)/[^\s]*(?::[A-Za-z_]|\{[A-Za-z_])", route, re.IGNORECASE):
+        return True
     if _SENSITIVE_OP_RE.search(name) or _SENSITIVE_OP_RE.search(route) or _SENSITIVE_OP_RE.search(code_no_lits):
         return True
     return False
@@ -262,6 +270,9 @@ def _match_existing_node(
         if n.method_name in {"<top-level>", "<module>", "<anon>"}:
             continue
         if n.start_line <= end_line and n.end_line >= start_line:
+            # Do not collapse a concise route registration into a giant enclosing setup function
+            if (n.end_line - n.start_line) > 120 and (end_line - start_line) <= 15 and abs(n.start_line - start_line) > 5:
+                continue
             d = abs(n.start_line - start_line)
             if d < best_dist:
                 best = n
@@ -275,8 +286,11 @@ def _extract_js_ts_units(
     units: list[_SiblingUnit] = []
     global_auth = bool(_JS_GLOBAL_AUTH_USE_RE.search(text))
 
-    # 1. HTTP routes (Express / Koa / Fastify style)
+    # 1. HTTP routes (Express / Koa / Fastify inline-body AND centralized mounted routes)
+    inline_starts: set[int] = set()
+    http_units: list[_SiblingUnit] = []
     for m in _JS_ROUTE_RE.finditer(text):
+        inline_starts.add(m.start())
         router = m.group("router")
         method = m.group("method").upper()
         route_path = m.group("path")
@@ -289,7 +303,7 @@ def _extract_js_ts_units(
         nd = _match_existing_node(nodes_by_file, rel_path, s_line, e_line)
         auth_g = ["router.use(auth)"] if global_auth else _find_auth_guards(full_code)
         path_g = _find_path_guards(full_code)
-        units.append(
+        http_units.append(
             _SiblingUnit(
                 group_id=f"http_route:{rel_path}:{router}",
                 group_kind="http_route",
@@ -310,6 +324,56 @@ def _extract_js_ts_units(
                 node=nd,
             )
         )
+
+    for m in _JS_MOUNTED_ROUTE_RE.finditer(text):
+        if m.start() in inline_starts:
+            continue
+        # Skip client-side HTTP calls (e.g., axios.get('/x', opts), http.post('/x', data))
+        router = m.group("router")
+        if router.lower() in {"axios", "http", "https", "client", "fetch", "got", "superagent", "request", "frisby"}:
+            continue
+        method = m.group("method").upper()
+        route_path = m.group("path")
+        full_code = m.group(0)
+        s_line = text.count("\n", 0, m.start()) + 1
+        e_line = text.count("\n", 0, m.end()) + 1
+        nd = None
+        auth_g = ["router.use(auth)"] if global_auth else _find_auth_guards(full_code)
+        path_g = _find_path_guards(full_code)
+        http_units.append(
+            _SiblingUnit(
+                group_id=f"http_route:{rel_path}:{router}",
+                group_kind="http_route",
+                rel_path=rel_path,
+                language="js",
+                name=f"{router}.{method}_{route_path}",
+                route_or_action=route_path,
+                http_method=method,
+                start_line=s_line,
+                end_line=e_line,
+                code=full_code,
+                auth_guards=auth_g,
+                path_guards=path_g,
+                touches_fs=bool(_FS_IO_RE.search(full_code)),
+                is_sensitive=_is_sensitive_unit(method, router, route_path, full_code, nd),
+                is_public_exempt=bool(_PUBLIC_ROUTE_EXEMPT_RE.search(route_path)),
+                is_exposed_surface=True,
+                node=nd,
+            )
+        )
+
+    # For large centralized routers (>=15 routes in one file), sub-group by top-level path prefix
+    # (e.g. /rest/admin, /api, /rest) so distinct security zones don't dilute each other.
+    by_gid: dict[str, list[_SiblingUnit]] = {}
+    for hu in http_units:
+        by_gid.setdefault(hu.group_id, []).append(hu)
+    for gid, items in by_gid.items():
+        if len(items) >= 15:
+            for hu in items:
+                segs = [seg for seg in hu.route_or_action.split("/") if seg and not seg.startswith(":")]
+                prefix = "/".join(segs[:2]) if len(segs) >= 2 and segs[0] in {"rest", "api", "v1", "v2"} else (segs[0] if segs else "root")
+                hu.group_id = f"{gid}:/{prefix}"
+    units.extend(http_units)
 
     # 2. RPC / Tool / IPC registrations
     for m in _JS_RPC_REG_RE.finditer(text):

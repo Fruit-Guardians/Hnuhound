@@ -390,5 +390,48 @@ class LogApi:
             self.assertEqual(sga.get("anomalies_found", 0), 0, f"Unexpected FP: {sga}")
 
 
+    def test_express_centralized_mounted_routes_and_spring_self_service(self) -> None:
+        js_code = """\
+function configureApp(app) {
+  app.get('/api/Recycles', recycles.blockRecycleItems());
+  app.post('/api/Recycles', security.isAuthorized());
+  app.get('/api/Recycles/:id', recycles.getRecycleItem());
+  app.put('/api/Recycles/:id', security.denyAll());
+  app.delete('/api/Recycles/:id', security.denyAll());
+}
+"""
+        java_code = """\
+@RestController
+public class UserController {
+    @DeleteMapping("/users")
+    @PreAuthorize("@el.check('user:del')")
+    public void deleteUser(Set<Long> ids) { userService.delete(ids); }
+
+    @PutMapping("/users/resetPwd")
+    @PreAuthorize("@el.check('user:resetPwd')")
+    public void resetPwd(Set<Long> ids) { userService.resetPwd(ids); }
+
+    @PutMapping("/users/roles")
+    @PreAuthorize("@el.check('user:roles')")
+    public void assignRoles(Long id) { userService.assignRoles(id); }
+
+    @PutMapping("/center")
+    public void centerUser(User u) {
+        if (!u.getId().equals(SecurityUtils.getCurrentUserId())) throw new RuntimeException();
+        userService.updateCenter(u);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "server.ts").write_text(js_code, encoding="utf-8")
+            (root / "UserController.java").write_text(java_code, encoding="utf-8")
+            nodes, _shards, meta = _scan_dir(root)
+            sga = meta.get("geometry_topology", {}).get("sibling_guard_anomaly", {})
+            syms = [f["symbol"] for f in sga.get("findings", [])]
+            self.assertTrue(any("Recycles" in s for s in syms), f"Expected Recycles hit, got {syms}")
+            self.assertFalse(any("centerUser" in s for s in syms), f"Self-service centerUser should not be flagged: {syms}")
+
+
 if __name__ == "__main__":
     unittest.main()
