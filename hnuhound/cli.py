@@ -21,6 +21,11 @@ from .java_parser import parse_java_file
 from .smali_parser import parse_smali_batch
 from .js_parser import is_js_bundle_file, parse_js_file
 from .manifest_parser import ManifestInfo, parse_android_manifest
+from .chain_explain import (
+    build_scored_vulnerability_chains,
+    format_scored_chains_terminal,
+    render_scored_chains_markdown,
+)
 from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .polyglot_v217 import export_sarif_v210
@@ -510,6 +515,36 @@ def run_preprocess(
         and all_module_manifests_count == 0
     )
 
+    chain_bundles = theory_meta.get("call_chain_bundles", [])
+    cg_edges_preview: list[tuple[str, str]] = []
+    for b in chain_bundles:
+        tgt_id = str((b.get("target") or {}).get("node_id") or "")
+        if not tgt_id:
+            continue
+        for up in b.get("upstream_callers") or ():
+            uid = str(up.get("node_id") or "")
+            if uid:
+                cg_edges_preview.append((uid, tgt_id))
+        for dn in b.get("downstream_callees") or ():
+            did = str(dn.get("node_id") or "")
+            if did:
+                cg_edges_preview.append((tgt_id, did))
+
+    scored_chains = build_scored_vulnerability_chains(
+        ranked_nodes,
+        all_nodes,
+        cg_edges_preview,
+        source_roots=[common_root, *roots],
+        max_chains=max(1, max_chains),
+    )
+    sc_by_nid: dict[str, list[dict[str, Any]]] = {}
+    for sc in scored_chains:
+        sc_by_nid.setdefault(str(sc.get("node_id") or ""), []).append(sc)
+    for b in chain_bundles:
+        tgt_id = str((b.get("target") or {}).get("node_id") or "")
+        if tgt_id in sc_by_nid:
+            b["scored_chains"] = sc_by_nid[tgt_id]
+
     return {
         "stats": {
             "source_root": src_display,
@@ -542,7 +577,8 @@ def run_preprocess(
             for k, v in theory_meta.items()
             if k not in {"call_chain_bundles", "root_cause_clusters", "paired_samples", "fp_diagnosis_full", "api_surface_full", "next_probes", "cybernetic_state"}
         },
-        "chains": theory_meta.get("call_chain_bundles", []),
+        "chains": chain_bundles,
+        "scored_chains": scored_chains,
         "clusters": theory_meta.get("root_cause_clusters", []),
         "paired_samples": theory_meta.get("paired_samples", []),
         "fp_diagnosis_full": theory_meta.get("fp_diagnosis_full", {}),
@@ -919,6 +955,10 @@ def render_markdown_report(
     else:
         display_nodes = nodes[:max_preview_nodes]
 
+    md_chains = render_scored_chains_markdown(result.get("scored_chains") or [], max_display=15)
+    if md_chains:
+        lines.append(md_chains)
+
     collapse_note = ", 1 row per root-cause cluster" if collapse_clusters else ", all cluster members expanded"
     lines.append(f"## Top Ranked Nodes (sorted by `{th.get('sort_by', 'score')}`{collapse_note}, showing up to {max_preview_nodes})")
     lines.append("> `Score(P)` = posterior vulnerability likelihood (0-100) | `Impact` = potential CWE/CVSS severity (0-100) | `Risk` = expected risk $P^{0.6} \\cdot \\text{Impact}^{0.4}$ (0-100)")
@@ -1251,6 +1291,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output JSON file path to persist auto-verified Shannon EIG external library summaries",
     )
+    p.add_argument(
+        "--no-print-chains",
+        action="store_true",
+        help="Suppress terminal printing of top vulnerability chains and per-step scores",
+    )
+    p.add_argument(
+        "--print-chains-top",
+        type=int,
+        default=8,
+        help="Max top vulnerability chains with per-step scores printed to stdout (default: 8, 0 = none)",
+    )
     p.add_argument("--out-dir", type=Path, default=Path("./preprocess_out"), help="Output directory")
     return p
 
@@ -1401,6 +1452,14 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "export_sarif", False):
         written_files.append("report.sarif.json")
     print(f"[OK] Wrote {', '.join(written_files)} to {args.out_dir.resolve()}")
+    if not getattr(args, "no_print_chains", False) and getattr(args, "print_chains_top", 8) > 0:
+        chain_txt = format_scored_chains_terminal(
+            res.get("scored_chains") or [],
+            max_display=args.print_chains_top,
+            k4_distribution=th.get("logic_k4_distribution"),
+        )
+        if chain_txt:
+            print(chain_txt)
     return 0
 
 
