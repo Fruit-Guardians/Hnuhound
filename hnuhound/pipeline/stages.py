@@ -773,6 +773,8 @@ def stage_bayesian_calibration(ctx: PipelineContext) -> None:
             base_rate_intercept=base_rate_intercept,
             final_score=score_100,
             dropped_keys=dedup_info.get("dropped_keys") or [],
+            raw_llrs=raw_llrs,
+            dedup_info=dedup_info,
         )
 
     # 3b. Vendored Multi-Plugin Duplicate Collapse + Structural Shingle Root-Cause Clustering
@@ -781,18 +783,32 @@ def stage_bayesian_calibration(ctx: PipelineContext) -> None:
     root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
     # 3b-0. Internal Static Closed-Loop Fixed-Point Refinement (Pass 0 -> Pass T)
+    pre_fp_scores = score_ledger.snapshot_scores(all_nodes_for_chains)
     internal_fp_meta = run_internal_fixed_point_refinement(
         all_nodes_for_chains,
         directed_edges,
         mined_guards=mined_guards,
+    )
+    score_ledger.record_stage_delta(
+        all_nodes_for_chains,
+        stage="internal_fixed_point",
+        scorer="cybernetics.run_internal_fixed_point_refinement",
+        before_scores=pre_fp_scores,
     )
     if internal_fp_meta.get("nodes_refined", 0) > 0:
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
     feedback_meta: dict[str, Any] = {"enabled": False}
     if feedback:
+        pre_fb_scores = score_ledger.snapshot_scores(nodes)
         nodes, feedback_meta = apply_feedback_rerank(
             nodes, feedback, base_rate_intercept=base_rate_intercept
+        )
+        score_ledger.record_stage_delta(
+            nodes,
+            stage="feedback_rerank",
+            scorer="data_pipeline.apply_feedback_rerank",
+            before_scores=pre_fb_scores,
         )
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
@@ -990,6 +1006,7 @@ def stage_cybernetic_cegar_and_smt(ctx: PipelineContext) -> None:
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
     # v2.16.0: Early Reachability + Config Conflicts, 3-Axis Quorum Gate, Variant Expansion & Editable Threat Model
+    pre_quorum_scores = score_ledger.snapshot_scores(all_nodes_for_chains)
     attack_surface_meta = analyze_attack_surface_exposure(
         all_nodes_for_chains, source_root, rel_files, entry_node_ids
     )
@@ -999,6 +1016,12 @@ def stage_cybernetic_cegar_and_smt(ctx: PipelineContext) -> None:
     # v2.17.0: POIV Gadget Pairing + Universal Cross-Language / Cross-Process BoundaryContract Linker
     poiv_meta = pair_poiv_gadgets(all_nodes_for_chains)
     boundary_linker_meta = link_polyglot_boundaries(source_root, all_nodes_for_chains, rel_files)
+    score_ledger.record_stage_delta(
+        all_nodes_for_chains,
+        stage="attack_surface_and_quorum",
+        scorer="security_audit_v216.quorum_and_boundary_linker",
+        before_scores=pre_quorum_scores,
+    )
     pre_smt_scores = score_ledger.snapshot_scores(all_nodes_for_chains)
     # Z3 SMT refinement (first-class in v3)
     smt_z3_meta = refine_nodes_with_z3(

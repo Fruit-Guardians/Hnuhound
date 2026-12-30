@@ -32,7 +32,13 @@ def render_exploitability_markdown(theory_meta: dict[str, Any], *, max_rows: int
     return lines
 
 
-def render_score_attribution_markdown(theory_meta: dict[str, Any], *, max_rows: int = 8) -> list[str]:
+def render_score_attribution_markdown(
+    theory_meta: dict[str, Any],
+    *,
+    nodes: list[SurfaceNode] | None = None,
+    max_rows: int = 8,
+    max_explain_nodes: int = 12,
+) -> list[str]:
     """Render a compact repo-wide Score Attribution & Stage Profile table for TP/FP diagnostics."""
     attr = theory_meta.get("score_attribution") or {}
     pos_mass = attr.get("total_positive_score_mass") or {}
@@ -61,6 +67,28 @@ def render_score_attribution_markdown(theory_meta: dict[str, Any], *, max_rows: 
         stage_str = ", ".join(f"`{k}`={v:.1f}ms" for k, v in prof.items())
         lines.append(f"- **Stage Latency Profile**: {stage_str}")
         lines.append("")
+
+    if nodes:
+        explained_rows: list[str] = []
+        for n in nodes[:max_explain_nodes]:
+            st_trace = (n.context or {}).get("score_trace") or {}
+            summary = str(st_trace.get("explanation_summary") or "").strip()
+            if not summary:
+                continue
+            sym = str(n.symbol).replace("|", "/")
+            summary_esc = summary.replace("|", "\\|")
+            explained_rows.append(f"| `{sym}` | {n.priority_score:.2f} | {summary_esc} |")
+        if explained_rows:
+            lines.extend(
+                [
+                    "### Per-Finding Score Explanations (What Influenced Each Score)",
+                    "",
+                    "| Symbol | Score | Score Breakdown & Influencing Evidence |",
+                    "| :--- | ---: | :--- |",
+                    *explained_rows,
+                    "",
+                ]
+            )
     return lines
 
 
@@ -470,6 +498,7 @@ def render_markdown_report(
     if md_chains:
         lines.append(md_chains)
 
+    lines.extend(render_score_attribution_markdown(th, nodes=display_nodes))
     collapse_note = ", 1 row per root-cause cluster" if collapse_clusters else ", all cluster members expanded"
     lines.append(f"## Top Ranked Nodes (sorted by `{th.get('sort_by', 'score')}`{collapse_note}, showing up to {max_preview_nodes})")
     lines.append("> `Score(P)` = posterior vulnerability likelihood (0-100) | `Impact` = potential CWE/CVSS severity (0-100) | `Risk` = expected risk $P^{0.6} \\cdot \\text{Impact}^{0.4}$ (0-100)")
@@ -503,7 +532,6 @@ def render_markdown_report(
         )
     lines.append("")
     lines.extend(render_exploitability_markdown(th))
-    lines.extend(render_score_attribution_markdown(th))
     return "\n".join(lines)
 
 

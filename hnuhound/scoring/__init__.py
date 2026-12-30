@@ -7,6 +7,10 @@ from ..score_trace import (
     ScoreLedger,
     ScoringHook,
     build_score_trace_jsonl_records,
+    extract_channel_evidence,
+    extract_prior_evidence,
+    extract_stage_evidence,
+    format_score_explanation,
 )
 from ..v3_scoring import (
     LEGACY_V2_GUARD_CHANNELS,
@@ -39,6 +43,10 @@ __all__ = [
     "TIER_RANK",
     "apply_merlin_closed_loop_refinement",
     "build_score_trace_jsonl_records",
+    "extract_channel_evidence",
+    "extract_prior_evidence",
+    "extract_stage_evidence",
+    "format_score_explanation",
     "deduplicate_correlated_llrs",
     "stratify_evidence_tiers",
     "synthesize_exploitability_profiles",

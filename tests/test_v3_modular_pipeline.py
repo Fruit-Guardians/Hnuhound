@@ -407,5 +407,64 @@ class TestV3ModularPipeline(unittest.TestCase):
         self.assertTrue(callable(analyzer.analyze_cross_process_rpc_ipc))
         self.assertEqual(helpers._split_top_args("a, fn(b, c), d"), ["a", "fn(b, c)", "d"])
 
+    def test_score_explanation_and_evidence_attribution(self) -> None:
+        from hnuhound.cli import run_preprocess
+        from hnuhound.reporting import render_markdown_report
+        from hnuhound.scoring import (
+            build_score_trace_jsonl_records,
+            extract_channel_evidence,
+            extract_prior_evidence,
+            extract_stage_evidence,
+            format_score_explanation,
+        )
+
+        self.assertTrue(callable(extract_prior_evidence))
+        self.assertTrue(callable(extract_channel_evidence))
+        self.assertTrue(callable(extract_stage_evidence))
+        self.assertTrue(callable(format_score_explanation))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "vuln_api.py").write_text(
+                "import pickle\n"
+                "from flask import Flask, request\n"
+                "app = Flask(__name__)\n"
+                "@app.route('/load', methods=['POST'])\n"
+                "def load_payload():\n"
+                "    raw = request.data\n"
+                "    return pickle.loads(raw)\n",
+                encoding="utf-8",
+            )
+            res = run_preprocess([root], use_git_churn=False)
+            nodes = res["nodes"]
+            self.assertGreaterEqual(len(nodes), 1)
+            top = nodes[0]
+            st = top.context.get("score_trace") or {}
+            self.assertTrue(st.get("explanation_summary"))
+            self.assertIn("Base", st["explanation_summary"])
+            self.assertIsInstance(st.get("score_factors"), list)
+            self.assertGreaterEqual(len(st["score_factors"]), 1)
+
+            # Prior event must include concrete signal inputs
+            events = st.get("events") or []
+            prior_ev = next((e for e in events if e.get("stage") == "prior"), None)
+            self.assertIsNotNone(prior_ev)
+            self.assertIn("signals", prior_ev.get("evidence", {}))
+            self.assertIn("signal_probs", prior_ev.get("evidence", {}))
+
+            # At least one non-prior scorer event must carry concrete evidence + reason
+            non_prior_with_ev = [
+                e for e in events if e.get("stage") != "prior" and e.get("evidence") and e.get("reason")
+            ]
+            self.assertGreaterEqual(len(non_prior_with_ev), 1)
+
+            # JSONL records and Markdown report both include score explanations
+            recs = build_score_trace_jsonl_records(nodes)
+            self.assertTrue(recs[0].get("explanation_summary"))
+            self.assertIsInstance(recs[0].get("score_factors"), list)
+
+            md = render_markdown_report(res)
+            self.assertIn("Per-Finding Score Explanations", md)
+
 if __name__ == "__main__":
     unittest.main()
