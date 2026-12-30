@@ -3,6 +3,18 @@
 from __future__ import annotations
 
 import ast
+from ..ir_ssa.py_js.ir_models import (
+    _CWE88_DANGEROUS_INLINE_FLAG_RE,
+    _CWE88_DANGEROUS_SINK_FLAGS,
+    _CWE88_SENSITIVE_BINS as _CWE88_SENSITIVE_BINS_SET,
+    _infer_nameless_cwe88_option_validator_guards,
+    _is_cwe88_safe_value_flag,
+    _normalize_cwe88_binary_name,
+)
+from ..ir_ssa.py_js.python_lowerer import (
+    _py_expr_has_host_colon_template,
+    _py_inline_sanitizer_guards,
+)
 import re
 import textwrap
 
