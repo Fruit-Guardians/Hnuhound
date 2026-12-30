@@ -96,21 +96,31 @@ def detect_js_prototype_pollution(
                 "reason": f"two_level_dynamic_write({base}[{k1}][{k2}]=val)",
             }
 
-    # Pattern B: Recursive merge / deep-assign (`for (k in src)` + `target[k] = ...` + recursive call)
-    loop_keys = {g for m in _JS_LOOP_KEY_RE.finditer(code) for g in m.groups() if g}
-    if loop_keys:
-        for wm in _JS_RECURSIVE_MERGE_WRITE_RE.finditer(code):
-            base, key = wm.group(1), wm.group(2)
-            if key in loop_keys:
-                has_self_recursion = bool(method_name and re.search(rf"\b{re.escape(method_name)}\s*\(", code[code.find("{") + 1 :] if "{" in code else code))
-                has_nested_read = bool(re.search(rf"\b{re.escape(base)}\s*\[\s*{re.escape(key)}\s*\]", code[: wm.start()]))
-                if has_self_recursion or has_nested_read:
-                    return {
-                        "detected": True,
-                        "guarded": False,
-                        "labels": ["L_KEY", "L_PROTO_HANDLE", "L_VAL"],
-                        "reason": f"recursive_or_nested_merge_write({base}[{key}]=val)",
-                    }
+    # Pattern B: Recursive merge / deep-assign (`for (k in src)` + `target[k] = ...` + recursive/nested merge)
+    # Scope loop_keys & nested-read checks to a local window preceding each write so unrelated
+    # functions in a `<top-level>` module node never cross-trigger on benign `kept[key] = value`.
+    for wm in _JS_RECURSIVE_MERGE_WRITE_RE.finditer(code):
+        base, key, rhs = wm.group(1), wm.group(2), wm.group(3)
+        local_prefix = code[max(0, wm.start() - 1200) : wm.start()]
+        local_loop_keys = {g for m in _JS_LOOP_KEY_RE.finditer(local_prefix) for g in m.groups() if g}
+        if key not in local_loop_keys:
+            continue
+        has_self_recursion = bool(
+            method_name
+            and method_name != "<top-level>"
+            and re.search(rf"\b{re.escape(method_name)}\s*\(", code[code.find("{") + 1 :] if "{" in code else code)
+        )
+        has_nested_read = bool(re.search(rf"\b{re.escape(base)}\s*\[\s*{re.escape(key)}\s*\]", local_prefix))
+        rhs_merges_key = bool(
+            re.search(rf"\[\s*{re.escape(key)}\s*\]|\bObject\.assign\s*\(|\|\|\s*\{{\s*\}}", rhs)
+        )
+        if has_self_recursion or (has_nested_read and rhs_merges_key):
+            return {
+                "detected": True,
+                "guarded": False,
+                "labels": ["L_KEY", "L_PROTO_HANDLE", "L_VAL"],
+                "reason": f"recursive_or_nested_merge_write({base}[{key}]=val)",
+            }
 
     # Pattern C: Dynamic path walk `cur = cur[k]` inside loop paired with `cur[last] = val`
     # (either lexically after `cur = cur[k]` OR in an earlier branch of the same loop such as

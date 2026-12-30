@@ -962,6 +962,7 @@ def _js_lower_body_statements(
     base_line: int,
     *,
     file_has_proto_keys: bool = False,
+    file_regex_vars: set[str] | None = None,
     mod_func_names: set[str] | None = None,
     falsy_init_fields: set[str] | None = None,
 ) -> tuple[list[_Stmt], dict[str, str], bool, dict[str, str]]:
@@ -1431,8 +1432,22 @@ def _js_lower_body_statements(
                 a0_vars = _js_collect_vars(a0_str, skip_inline_sanitized_subtrees=True, mod_func_names=fn_syms)
                 a0_vars |= {_resolve_alias_path(v) for v in list(a0_vars)}
 
-                if bare in {"exec", "execSync"} and raw_c not in {"RegExp.exec"} and not (call.receiver and "regex" in call.receiver.lower()):
-                    if not re.search(r"/[^/]+/[gimsuy]*\.exec\s*\(", line) and call.receiver not in {"pat", "re", "regex", "rx"}:
+                _recv_tail = (call.receiver or "").rsplit(".", 1)[-1]
+                _is_regex_exec = bool(
+                    raw_c == "RegExp.exec"
+                    or re.search(r"(?:/[^/]+/[gimsuy]*|new\s+RegExp\s*\([^)]*\))\.exec\s*\(", line)
+                    or (_recv_tail and file_regex_vars and _recv_tail in file_regex_vars)
+                    or (
+                        _recv_tail
+                        and (
+                            _recv_tail.lower() in {"pat", "re", "regex", "regexp", "rx", "pattern", "matcher"}
+                            or "regex" in _recv_tail.lower()
+                            or bool(re.search(r"(?:_RE|_RX|_REGEX|_REGEXP|_PATTERN|Regex|RegExp|Pattern|Matcher)$", _recv_tail))
+                        )
+                    )
+                )
+                if bare in {"exec", "execSync"} and not _is_regex_exec:
+                    if True:
                         ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
                         out_s.append(
                             _SinkStmt(
@@ -1736,6 +1751,12 @@ def _lower_js_ts_file(
     file_has_proto_keys = bool(
         re.search(r"getOwnPropertyNames\s*\(\s*Object\.prototype\s*\)|Object\.prototype\b", cleaned)
     )
+    file_regex_vars: set[str] = set(
+        re.findall(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+RegExp\s*\(|/(?![/*]))",
+            cleaned,
+        )
+    )
     file_has_explicit_exports = bool(
         re.search(
             r"\b(?:export\s+(?:default|function|async|class|const|let|var|\{)|module\.exports\b|exports\.[A-Za-z_$])",
@@ -1904,6 +1925,7 @@ def _lower_js_ts_file(
                 m_body_slice,
                 m_base_ln,
                 file_has_proto_keys=file_has_proto_keys,
+                file_regex_vars=file_regex_vars,
                 mod_func_names=mod_func_names,
                 falsy_init_fields=falsy_init_by_cls.get(cname),
             )
@@ -1974,6 +1996,7 @@ def _lower_js_ts_file(
                 m_body_slice,
                 m_base_ln,
                 file_has_proto_keys=file_has_proto_keys,
+                file_regex_vars=file_regex_vars,
                 mod_func_names=mod_func_names,
                 falsy_init_fields=falsy_init_by_cls.get(p_cls),
             )
@@ -2028,6 +2051,7 @@ def _lower_js_ts_file(
             m_body_slice,
             m_base_ln,
             file_has_proto_keys=file_has_proto_keys,
+                file_regex_vars=file_regex_vars,
             mod_func_names=mod_func_names,
             falsy_init_fields=falsy_init_by_cls.get(p_cls),
         )
@@ -2093,6 +2117,7 @@ def _lower_js_ts_file(
             body_slice,
             fn_base_ln,
             file_has_proto_keys=file_has_proto_keys,
+                file_regex_vars=file_regex_vars,
             mod_func_names=mod_func_names,
             falsy_init_fields=falsy_init_by_cls.get(top_cls),
         )
@@ -2170,6 +2195,7 @@ def _lower_js_ts_file(
             f"return {expr};",
             s_ln,
             file_has_proto_keys=file_has_proto_keys,
+                file_regex_vars=file_regex_vars,
             mod_func_names=mod_func_names,
         )
         funcs.append(
@@ -2220,6 +2246,7 @@ def _lower_js_ts_file(
             cleaned[open_b + 1 : close_b],
             offset_to_line(cleaned, open_b),
             file_has_proto_keys=file_has_proto_keys,
+                file_regex_vars=file_regex_vars,
             mod_func_names=mod_func_names,
         )
         funcs.append(

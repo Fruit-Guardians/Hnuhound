@@ -81,6 +81,7 @@ TEST_SKIP_DIRS: frozenset[str] = frozenset(
         "third_party",
         "thirdparty",
         "3rdparty",
+        "deps",
     }
 )
 
@@ -89,6 +90,9 @@ NON_PROD_REL_PREFIXES: tuple[str, ...] = (
     "public/libs",
     "static/libs",
     "extra/release",
+    "src/main/resources/static",
+    "console-ui/js",
+    "scripts",
 )
 
 # Common third-party Android/Java SDK package prefixes (matched at root OR nested module paths)
@@ -343,6 +347,23 @@ def _is_minified_js(filename: str) -> bool:
     )
 
 
+def _is_minified_js_content(fpath: Path) -> bool:
+    """Detect compiled/minified JS bundles lacking a `.min.js` suffix via line-length heuristics."""
+    try:
+        with fpath.open("rb") as fh:
+            chunk = fh.read(8192)
+    except OSError:
+        return False
+    if len(chunk) < 1024:
+        return False
+    lines = [ln for ln in chunk.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    max_len = max(len(ln) for ln in lines)
+    avg_len = len(chunk) / len(lines)
+    return max_len >= 1500 or avg_len >= 300
+
+
 def _is_rn_bundle_js_name(filename: str) -> bool:
     low = filename.lower()
     return low.endswith((".bundle", ".jsbundle", ".bundle.js"))
@@ -555,8 +576,15 @@ def index_sources(
     inc_prefixes = tuple(
         p for p in (normalize_package_prefix(x) for x in (include_packages or ())) if p
     )
+    _is_android_or_jadx_tree = bool(
+        mf_path is not None
+        or mod_manifests
+        or resolved_root.name.lower() in {"sources", "smali"}
+        or (resolved_root / "sources").is_dir()
+        or (resolved_root / "smali").is_dir()
+    )
     exc_set: list[str] = []
-    if use_default_excludes and not _skip_default_java_pkg_excludes:
+    if use_default_excludes and not _skip_default_java_pkg_excludes and _is_android_or_jadx_tree:
         exc_set.extend(DEFAULT_EXCLUDE_PACKAGE_PREFIXES)
     if exclude_packages:
         exc_set.extend(normalize_package_prefix(x) for x in exclude_packages if x.strip())
@@ -628,7 +656,10 @@ def index_sources(
                 # Always keep `.bundle` / `.jsbundle` (React Native bundles); recover `*.bundle.js` if explicitly requested or directory is bundle-only
                 if ext in JS_BUNDLE_EXTS:
                     idx.js_ts_files.append(fpath)
-                elif not include_minified and _is_minified_js(fname):
+                elif not include_minified and (
+                    _is_minified_js(fname)
+                    or (ext in {".js", ".mjs", ".cjs"} and _is_minified_js_content(fpath))
+                ):
                     if _is_rn_bundle_js_name(fname):
                         if include_bundles:
                             idx.js_ts_files.append(fpath)

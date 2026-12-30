@@ -107,12 +107,16 @@ def verify_bv_alloc_overflow_z3(
                 if c_add <= 64 and is_sizet and is_from_strlen:
                     continue
 
-        # Skip pure in-memory NUL-terminated string-duplication loops:
+        # Skip pure in-memory NUL-terminated string-duplication loops and encoding-length queries:
         # e.g. `while (s[count++] != 0) {} malloc(count * sizeof(T))`
+        # or `length = MultiByteToWideChar(...); malloc((size_t)length * sizeof(wchar_t))`
         if len(runtime_ids) == 1:
             _v_dup = runtime_ids[0]
             if re.search(
                 rf"\bwhile\s*\([^;\n]*\[\s*{re.escape(_v_dup)}(?:\s*\+\+)?\s*\]\s*!=\s*(?:0|'\\0'|NULL|XML_T\s*\(\s*'\\0'\s*\))",
+                prefix,
+            ) or re.search(
+                rf"\b{re.escape(_v_dup)}\s*=\s*(?:\([^;)=]*\)\s*)*(?:MultiByteToWideChar|WideCharToMultiByte|mbstowcs|wcstombs)\s*\(",
                 prefix,
             ):
                 continue

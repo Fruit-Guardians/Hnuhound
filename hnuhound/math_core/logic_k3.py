@@ -514,29 +514,57 @@ def _is_c_param_null_checked(param: str, text: str) -> bool:
 _C_ANY_PTR_PARAM_RE = re.compile(r"\b(?:struct\s+)?[A-Za-z_]\w*\s*\*+\s*([A-Za-z_]\w*)\b")
 
 
+def _is_c_param_precondition_null_guard(param: str, text: str) -> bool:
+    """Return True if `param` itself (not `*param` out-deref) has an early-exit NULL precondition guard."""
+    ep = re.escape(param)
+    return bool(
+        re.search(
+            rf"\bif\s*\([^;\n]{{0,120}}(?:(?<![>.*])\b{ep}\s*==\s*(?:NULL|nullptr|0)\b|"
+            rf"(?:NULL|nullptr|0)\s*==\s*(?<![>.*])\b{ep}\b|"
+            rf"!\s*(?<![>.*])\b{ep}\b)[^;\n]{{0,120}}\)\s*(?:\{{[^\}}]{{0,160}}|[^;\n]{{0,80}})\b(?:return|goto)\b",
+            text,
+            re.DOTALL,
+        )
+    )
+
+
 def _has_c_partial_null_guard_deref(code: str) -> bool:
-    """Detect C functions that NULL-check some pointer param precondition yet dereference an unchecked pointer param."""
+    """Detect non-static C APIs that NULL-check some pointer param precondition yet dereference an unchecked string param."""
     brace = code.find("{")
     if brace == -1:
         return False
     header, body = code[:brace], code[brace + 1 :]
-    ptr_params = _C_PTR_PARAM_RE.findall(header)
+    paren_start = header.rfind("(")
+    # Static internal helpers rely on internal caller invariants (and often use assert/realloc patterns).
+    if re.search(r"\bstatic\b", header[:paren_start] if paren_start != -1 else header):
+        return False
+    param_list = header[paren_start + 1 :] if paren_start != -1 else header
+    ptr_params = _C_PTR_PARAM_RE.findall(param_list)
     if not ptr_params:
         return False
     if not re.search(r"\b(?:NULL|nullptr)\b", body):
         return False
-    # True partial-guard asymmetry requires at least one pointer param (struct or char*) to be explicitly NULL-checked.
-    paren_start = header.rfind("(")
-    param_list = header[paren_start + 1 :] if paren_start != -1 else header
+    # True partial-guard asymmetry requires at least one pointer param to have a real early-exit NULL precondition guard.
     all_ptr_params = _C_ANY_PTR_PARAM_RE.findall(param_list)
-    checked_params = {p for p in all_ptr_params if _is_c_param_null_checked(p, body)}
+    checked_params = {p for p in all_ptr_params if _is_c_param_precondition_null_guard(p, body)}
     if not checked_params:
         return False
+    has_len_param = bool(
+        re.search(r"\b(?:size_t|ssize_t|uint(?:32|64)_t|unsigned\s+int|int|long)\s+[A-Za-z_]*?(?:len|length|size|count)\b", param_list, re.IGNORECASE)
+    )
     for p in ptr_params:
-        sink_m = re.search(rf"\b(?:strlen|strcpy|strncpy|strcat|strdup|cJSON_strdup|memcpy|strcmp)\s*\([^;\n]*(?<![>.])\b{re.escape(p)}\b", body)
+        sink_m = re.search(
+            rf"\b(strlen|strcpy|strncpy|strcat|strdup|cJSON_strdup|memcpy|strcmp)\s*\([^;\n]*(?<![>.])\b{re.escape(p)}\b",
+            body,
+        )
         if sink_m is None:
             continue
+        if sink_m.group(1) == "memcpy" and has_len_param:
+            continue
         prefix = body[: sink_m.start()]
+        # Skip if `p` was reassigned before the sink (e.g. `p = realloc(p, ...)` / `n = newn`).
+        if re.search(rf"(?<![=!<>])\b{re.escape(p)}\s*=(?!=)", prefix):
+            continue
         if not _is_c_param_null_checked(p, prefix):
             return True
     return False
@@ -738,8 +766,15 @@ def evaluate_hoare_k3_logic(
         and "ir_ssa_cross_component_ipc_taint_to_sink" not in (ctx.get("ir_ssa_explicit_violations") or ())
     )
     if "command_exec" in signals and not _unexp_unpierced_top and "escape" not in ssa_verified_guards and "StringBuilder" in code and ".append(" in code:
-        if re.search(r"\b(?:exec\s*\([^;\n]{0,80}toString\s*\(|ProcessBuilder\s*\()", code):
-            if re.search(r"\b(?:getQueryParameter|getStringExtra|getData|getIntent|readLine)\b", code):
+        _cmd_exec_m = re.search(r"\b(?:exec\s*\([^;\n]{0,80}toString\s*\(|ProcessBuilder\s*\()", code)
+        if _cmd_exec_m:
+            _sb_pos = code.find("StringBuilder")
+            _sb_before_cmd = _sb_pos != -1 and _sb_pos < _cmd_exec_m.start()
+            _has_ipc_src = bool(re.search(r"\b(?:getQueryParameter|getStringExtra|getData|getIntent)\b", code))
+            _has_readline_src = bool(re.search(r"\breadLine\b", code)) and not bool(
+                re.search(r"\.get(?:Input|Error)Stream\s*\(", code)
+            )
+            if _sb_before_cmd and (_has_ipc_src or _has_readline_src):
                 if not re.search(r"\b(?:sanitize|escape|allowlist|whitelist|Pattern\.matches)\b", code, re.IGNORECASE):
                     explicit_violations.append("jadx_stringbuilder_command_exec")
 

@@ -15,7 +15,7 @@ from .ast_backend import parse_ast_tree
 from .models import SurfaceNode
 
 _GO_HTTP_HANDLER_PARAMS_RE = re.compile(
-    r"(?:http\.ResponseWriter|\*gin\.Context|echo\.Context|\*fiber\.Ctx|\*http\.Request)"
+    r"(?:http\.ResponseWriter|\*gin\.Context|echo\.Context|\*fiber\.Ctx|\*fasthttp\.RequestCtx)"
 )
 _GO_ROUTE_REG_RE = re.compile(
     r"\b(?:http\.HandleFunc|http\.Handle|\w+\.(?:HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH|Any))\s*\(\s*[\"`]([^\"`]+)[\"`]\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)"
@@ -60,6 +60,19 @@ _GO_PATH_SINK_RE = re.compile(
 _GO_SSRF_SINK_RE = re.compile(
     r"\b(?:http\.Get|http\.Post|http\.Head|http\.NewRequest|http\.NewRequestWithContext|\.Do)\s*\("
 )
+_GO_RELATIVE_NEW_REQ_RE = re.compile(
+    r'\bhttp\.NewRequest(?:WithContext)?\s*\([^;\n]{0,120},\s*["`]/[^"`\s]*["`]\s*(?:,|\))'
+)
+
+
+def _has_dynamic_go_ssrf(body_text: str) -> bool:
+    """Return True if Go function performs an outbound HTTP call (excluding hardcoded relative-path requests)."""
+    for m in _GO_SSRF_SINK_RE.finditer(body_text):
+        snippet = body_text[m.start() : m.start() + 220]
+        if snippet.startswith("http.NewRequest") and _GO_RELATIVE_NEW_REQ_RE.match(snippet):
+            continue
+        return True
+    return False
 _GO_XSS_SINK_RE = re.compile(
     r"\b(?:template\.HTML|template\.JS|template\.URL)\s*\(|text/template"
 )
@@ -182,7 +195,7 @@ def parse_go_file(
             if _GO_PATH_SINK_RE.search(body_text) and has_user_input:
                 signals.append("go_path_traversal")
 
-            if _GO_SSRF_SINK_RE.search(body_text) and has_user_input:
+            if _has_dynamic_go_ssrf(body_text) and has_user_input:
                 signals.append("go_ssrf")
 
             if _GO_XSS_SINK_RE.search(body_text) and has_user_input:
@@ -197,9 +210,13 @@ def parse_go_file(
                 continue
 
             has_guard = bool(_GO_GUARD_RE.search(body_text))
-            # Check path traversal specific guard: filepath.Clean + strings.HasPrefix
+            # Check path traversal specific guards:
+            # 1) filepath.Clean + strings.HasPrefix
+            # 2) filepath.Base(x) != x or strings.ContainsAny(x, "/\")
             if "go_path_traversal" in sink_signals and (
-                "filepath.Clean" in body_text and "strings.HasPrefix" in body_text
+                ("filepath.Clean" in body_text and "strings.HasPrefix" in body_text)
+                or bool(re.search(r"\bfilepath\.Base\s*\([^)]+\)\s*!=", body_text))
+                or bool(re.search(r'\bstrings\.ContainsAny\s*\([^,\n]+,\s*["`][^"`]*/[^"`]*["`]\)', body_text))
             ):
                 has_guard = True
 
