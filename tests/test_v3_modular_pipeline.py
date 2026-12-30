@@ -217,5 +217,57 @@ class TestV3ModularPipeline(unittest.TestCase):
             self.assertIn("ssa_const_disproofs", out)
             self.assertEqual(out["stats"]["functions_lowered"], 2)
 
+    def test_smt_subpackage_and_smt_z3_facade(self) -> None:
+        from hnuhound import smt_z3 as smt_facade
+        from hnuhound.smt import (
+            AllocWrapperSummary,
+            CallerSiteBound,
+            InterprocZ3Context,
+            ValidatorSummary,
+            build_interproc_z3_context,
+            get_z3_version,
+            is_z3_available,
+            promote_custom_alloc_wrapper_callers,
+            refine_nodes_with_z3,
+            verify_buffer_bounds_z3,
+            verify_bv_alloc_overflow_z3,
+            verify_path_feasibility_z3,
+            verify_signed_int_accum_overflow_z3,
+        )
+        from hnuhound.smt import constraints, interproc, refiner, syntax, verifiers
+
+        self.assertIs(smt_facade.is_z3_available, is_z3_available)
+        self.assertIs(smt_facade.get_z3_version, get_z3_version)
+        self.assertIs(smt_facade.build_interproc_z3_context, build_interproc_z3_context)
+        self.assertIs(smt_facade.promote_custom_alloc_wrapper_callers, promote_custom_alloc_wrapper_callers)
+        self.assertIs(smt_facade.verify_bv_alloc_overflow_z3, verify_bv_alloc_overflow_z3)
+        self.assertIs(smt_facade.verify_buffer_bounds_z3, verify_buffer_bounds_z3)
+        self.assertIs(smt_facade.verify_path_feasibility_z3, verify_path_feasibility_z3)
+        self.assertIs(smt_facade.verify_signed_int_accum_overflow_z3, verify_signed_int_accum_overflow_z3)
+        self.assertIs(smt_facade.refine_nodes_with_z3, refine_nodes_with_z3)
+        self.assertIs(smt_facade.AllocWrapperSummary, AllocWrapperSummary)
+        self.assertIs(smt_facade.ValidatorSummary, ValidatorSummary)
+        self.assertIs(smt_facade.CallerSiteBound, CallerSiteBound)
+        self.assertIs(smt_facade.InterprocZ3Context, InterprocZ3Context)
+
+        self.assertTrue(callable(syntax._clean_code_for_smt))
+        self.assertTrue(callable(interproc._discover_alloc_wrappers))
+        self.assertTrue(callable(constraints._extract_dominating_guard_constraints))
+        self.assertTrue(callable(verifiers.verify_bv_alloc_overflow_z3))
+        self.assertTrue(callable(refiner.refine_nodes_with_z3))
+
+        if is_z3_available():
+            self.assertIsNotNone(get_z3_version())
+            res = verify_bv_alloc_overflow_z3(
+                "void* f(uint32_t n) { return malloc(n * 16); }"
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res["result"], "SAT")
+            dead = verify_path_feasibility_z3(
+                "void g(int x) { if (x < 5) { if (x > 10) { sink(x); } } }"
+            )
+            self.assertIsNotNone(dead)
+            self.assertEqual(dead["result"], "UNSAT")
+
 if __name__ == "__main__":
     unittest.main()
