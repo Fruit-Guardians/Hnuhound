@@ -1204,7 +1204,10 @@ def rank_and_enrich_nodes(
     llr_dedup_dropped = 0
     for n in nodes:
         raw_llrs = llr_by_node[n.node_id]
-        eff_llrs, dedup_info = deduplicate_correlated_llrs(raw_llrs, legacy_v2_math=legacy_v2_math)
+        is_unproven_node = (n.logic_verdict or {}).get("status", "UNPROVEN") == "UNPROVEN" and not (n.logic_verdict or {}).get("latent_violations")
+        eff_llrs, dedup_info = deduplicate_correlated_llrs(
+            raw_llrs, legacy_v2_math=legacy_v2_math, is_unproven=is_unproven_node
+        )
         if dedup_info.get("dedup_applied"):
             llr_dedup_dropped += len(dedup_info.get("dropped_keys") or [])
             n.context["llr_dedup"] = dedup_info
@@ -1325,6 +1328,13 @@ def rank_and_enrich_nodes(
                 n.risk_score = rsk
                 n.context["severity_tier"] = tier
 
+    if not legacy_v2_math:
+        # Prevent soft Kalman diffusion from penalizing formally proven MANIFEST_VIOLATED nodes
+        for n in all_nodes_for_chains:
+            lv_st = (n.logic_verdict or {}).get("status")
+            b_sc = pre_kalman_scores.get(n.node_id)
+            if lv_st == "VIOLATED" and b_sc is not None and n.priority_score < b_sc:
+                n.priority_score = b_sc
     score_ledger.record_stage_delta(
         all_nodes_for_chains,
         stage="cybernetics_and_cegar",

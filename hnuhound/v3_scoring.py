@@ -92,6 +92,7 @@ def deduplicate_correlated_llrs(
     llrs: dict[str, float],
     *,
     legacy_v2_math: bool = False,
+    is_unproven: bool = False,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Deduplicate correlated LLR channels before Bayesian log-odds fusion.
 
@@ -114,7 +115,15 @@ def deduplicate_correlated_llrs(
             else:
                 effective[k] = float(v)
             continue
-        effective[k] = float(v)
+        fv = float(v)
+        # v3 calibration: cyclomatic complexity is a mild tie-breaker, never a primary driver
+        if k == "complexity" and fv > 0.12:
+            fv = 0.12
+        # v3 calibration: cap heuristic intra-procedural causal_ace on UNPROVEN nodes so
+        # unverified wrappers (e.g. frontend fetch helpers) cannot inflate into top ranks
+        if is_unproven and k == "causal_ace" and fv > 0.45:
+            fv = 0.45
+        effective[k] = fv
 
     pooled_family: dict[str, Any] = {}
     if guard_candidates:
@@ -142,7 +151,7 @@ def apply_merlin_closed_loop_refinement(
     nodes: list[SurfaceNode],
     merlin_chucky_meta: dict[str, Any] | None,
     *,
-    min_posterior: float = 0.85,
+    min_posterior: float = 0.65,
 ) -> dict[str, Any]:
     """Single-pass Merlin -> K4/IR closed-loop refinement.
 
@@ -155,22 +164,23 @@ def apply_merlin_closed_loop_refinement(
         return {"enabled": True, "promoted_to_satisfied": 0, "sanitizers_applied": []}
 
     merlin_info = merlin_chucky_meta.get("merlin") or {}
-    raw_sanitizers = merlin_info.get("discovered_sanitizers") or []
+    raw_sanitizers = (
+        merlin_info.get("discovered_sanitizers")
+        or merlin_info.get("inferred_sanitizers")
+        or merlin_info.get("top_sanitizers")
+        or []
+    )
     trusted_sanitizers: dict[str, float] = {}
     for s in raw_sanitizers:
         if not isinstance(s, dict):
             continue
-        post = float(s.get("posterior", 0.0) or 0.0)
-        name = str(s.get("symbol") or s.get("name") or "").strip()
+        post = float(s.get("posterior", s.get("posterior_prob", 0.0)) or 0.0)
+        name = str(s.get("symbol") or s.get("helper_symbol") or s.get("name") or "").strip()
         if name and post >= min_posterior:
             trusted_sanitizers[name] = post
-            # Also allow matching by short method name suffix (after '::' or '.')
             short = name.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
             if short:
                 trusted_sanitizers.setdefault(short, post)
-
-    if not trusted_sanitizers:
-        return {"enabled": True, "promoted_to_satisfied": 0, "sanitizers_applied": []}
 
     promoted = 0
     applied_names: set[str] = set()
@@ -182,38 +192,48 @@ def apply_merlin_closed_loop_refinement(
         if st in {"VIOLATED", "SATISFIED"} or k4 in {"MANIFEST_VIOLATED", "LATENT_VIOLATED", "SATISFIED"}:
             continue
         ctx = n.context or {}
-        # Never override an SMT SAT violation or a confirmed sibling auth-missing anomaly
         if "SAT_VIOLATION" in _extract_smt_verdicts(ctx):
             continue
         if ctx.get("sibling_guard_anomaly"):
             continue
 
-        merlin_att = ctx.get("merlin_sanitizer_attenuated")
+        # Support both live Merlin key ("merlin_inferred_sanitizer") and legacy alias
+        merlin_att = ctx.get("merlin_inferred_sanitizer") or ctx.get("merlin_sanitizer_attenuated")
         if not merlin_att:
             continue
 
         matched_san: str | None = None
+        matched_post: float = 0.0
         if isinstance(merlin_att, dict):
-            cand = str(merlin_att.get("sanitizer") or merlin_att.get("symbol") or "")
-            if cand in trusted_sanitizers:
+            cand = str(merlin_att.get("helper_symbol") or merlin_att.get("sanitizer") or merlin_att.get("symbol") or "").strip()
+            inline_post = float(merlin_att.get("posterior_prob", merlin_att.get("posterior", 0.0)) or 0.0)
+            if cand and inline_post >= min_posterior:
                 matched_san = cand
+                matched_post = inline_post
+            elif cand and cand in trusted_sanitizers:
+                matched_san = cand
+                matched_post = trusted_sanitizers[cand]
             else:
                 for sc in (merlin_att.get("sanitizers") or []):
                     sc_s = str(sc)
                     if sc_s in trusted_sanitizers:
                         matched_san = sc_s
+                        matched_post = trusted_sanitizers[sc_s]
                         break
         elif isinstance(merlin_att, list):
             for sc in merlin_att:
                 sc_s = str(sc.get("symbol") if isinstance(sc, dict) else sc)
                 if sc_s in trusted_sanitizers:
                     matched_san = sc_s
+                    matched_post = trusted_sanitizers[sc_s]
                     break
         elif isinstance(merlin_att, str) and merlin_att in trusted_sanitizers:
             matched_san = merlin_att
+            matched_post = trusted_sanitizers[merlin_att]
 
         if not matched_san:
             continue
+        trusted_sanitizers.setdefault(matched_san, matched_post)
 
         if n.logic_verdict is None:
             n.logic_verdict = {}
