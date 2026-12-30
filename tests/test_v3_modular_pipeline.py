@@ -303,5 +303,61 @@ class TestV3ModularPipeline(unittest.TestCase):
         self.assertEqual(specs[1].c_ptr_var, "count")
         self.assertEqual(decode_jni_overload_param_types("Java_com_acme_Foo_bar__Ljava_lang_String_2I"), ["String", "int"])
 
+    def test_math_core_subpackage_and_math_theory_facade(self) -> None:
+        from hnuhound import math_theory as math_facade
+        from hnuhound.math_core import (
+            CausalReport,
+            FileRiskSummary,
+            LogicVerdict,
+            SIGNAL_PROBS,
+            ShardCoupling,
+            StackelbergAllocation,
+            analyze_intra_procedural_causality,
+            analyze_rolecast_consistency,
+            bayesian_log_odds_update,
+            celf_submodular_select,
+            code_structural_entropy,
+            compute_file_risk_rankings,
+            compute_impact_and_risk_scores,
+            compute_radon_nikodym_density,
+            compute_structural_entropy_couplings,
+            delta_2d_structural_entropy,
+            empirical_bayes_guard_inconsistency,
+            estimate_empirical_bayes_guard_prior,
+            evaluate_hoare_k3_logic,
+            exact_noisy_or_shapley,
+            extract_backward_dependency_lines,
+            is_xxe_dom_create_only,
+            log_odds_to_prob,
+            noisy_or_probability,
+            prob_to_log_odds,
+            shannon_entropy,
+            solve_stackelberg_allocation,
+        )
+        from hnuhound.math_core import causality, game_measure, information, logic_k3, probability
+
+        self.assertIs(math_facade.shannon_entropy, shannon_entropy)
+        self.assertIs(math_facade.noisy_or_probability, noisy_or_probability)
+        self.assertIs(math_facade.analyze_intra_procedural_causality, analyze_intra_procedural_causality)
+        self.assertIs(math_facade.evaluate_hoare_k3_logic, evaluate_hoare_k3_logic)
+        self.assertIs(math_facade.exact_noisy_or_shapley, exact_noisy_or_shapley)
+        self.assertIs(math_facade.solve_stackelberg_allocation, solve_stackelberg_allocation)
+        self.assertIs(math_facade.CausalReport, CausalReport)
+        self.assertIs(math_facade.LogicVerdict, LogicVerdict)
+        self.assertIs(math_facade.ShardCoupling, ShardCoupling)
+        self.assertIs(math_facade.StackelbergAllocation, StackelbergAllocation)
+        self.assertIs(math_facade.FileRiskSummary, FileRiskSummary)
+        self.assertIs(math_facade.SIGNAL_PROBS, SIGNAL_PROBS)
+
+        self.assertTrue(callable(information.code_structural_entropy))
+        self.assertTrue(callable(probability.bayesian_log_odds_update))
+        self.assertTrue(callable(causality.analyze_intra_procedural_causality))
+        self.assertTrue(callable(logic_k3.evaluate_hoare_k3_logic))
+        self.assertTrue(callable(game_measure.celf_submodular_select))
+
+        self.assertAlmostEqual(shannon_entropy([1, 1]), 1.0, places=6)
+        self.assertAlmostEqual(noisy_or_probability({"a": 0.5, "b": 0.5}), 0.75, places=6)
+        self.assertAlmostEqual(log_odds_to_prob(prob_to_log_odds(0.25)), 0.25, places=6)
+
 if __name__ == "__main__":
     unittest.main()
