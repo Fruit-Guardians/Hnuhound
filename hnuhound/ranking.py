@@ -15,6 +15,7 @@ from typing import Any
 
 from .ir_ssa_flow import run_ir_ssa_multihop_analysis
 from .sibling_guard_anomaly import detect_sibling_guard_anomalies
+from .merlin_chucky_inference import run_merlin_chucky_inference
 from .android_flows import (
     analyze_cross_component_intent_and_webview_flows,
     analyze_indirect_js_bridges,
@@ -1105,6 +1106,8 @@ def rank_and_enrich_nodes(
         nodes.append(_sn)
         llr_by_node.setdefault(_sn.node_id, {})
 
+    merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node)
+
     # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
     forman_rep = compute_forman_ricci_curvature(directed_edges)
     h1_cycles = find_h1_call_cycles(directed_edges)
@@ -1556,6 +1559,7 @@ def rank_and_enrich_nodes(
             "nodes_in_h1_cycles": len(h1_cycles),
             "sheaf_h1_obstruction": sheaf_h1_meta,
             "sibling_guard_anomaly": sibling_anomaly_meta,
+            "classical_ai_inference": merlin_chucky_meta,
         },
         "tensor_cp_als": tensor_meta,
         "joint_restriction_rank": restriction_rank_meta,

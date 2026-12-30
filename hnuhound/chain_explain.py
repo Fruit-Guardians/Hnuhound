@@ -552,6 +552,9 @@ def _extract_raw_chains_for_node(
     sib_anom = ctx.get("sibling_guard_anomaly")
     if isinstance(sib_anom, dict) and sib_anom.get("detail"):
         sink_detail_parts.append(str(sib_anom["detail"]))
+    chucky_anom = ctx.get("chucky_missing_check")
+    if isinstance(chucky_anom, dict) and chucky_anom.get("detail"):
+        sink_detail_parts.append(str(chucky_anom["detail"]))
     opt_gate = ctx.get("opt_in_config_gated")
     if isinstance(opt_gate, dict) and opt_gate.get("guard"):
         sink_detail_parts.append(f"opt-in gated ({opt_gate['guard']})")
