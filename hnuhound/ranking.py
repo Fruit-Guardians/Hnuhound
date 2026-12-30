@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .ir_ssa_flow import run_ir_ssa_multihop_analysis
+from .sibling_guard_anomaly import detect_sibling_guard_anomalies
 from .android_flows import (
     analyze_cross_component_intent_and_webview_flows,
     analyze_indirect_js_bridges,
@@ -1096,6 +1097,14 @@ def rank_and_enrich_nodes(
         source_root, rel_files, nodes, directed_edges, symbol_table.file_texts, llr_by_node
     )
 
+    sibling_new_nodes, sibling_anomaly_meta = detect_sibling_guard_anomalies(
+        source_root, rel_files, nodes, symbol_table.file_texts, llr_by_node
+    )
+    for _sn in sibling_new_nodes:
+        _sn.shard_id = assign_shard_id(_sn.file_path, shards)
+        nodes.append(_sn)
+        llr_by_node.setdefault(_sn.node_id, {})
+
     # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
     forman_rep = compute_forman_ricci_curvature(directed_edges)
     h1_cycles = find_h1_call_cycles(directed_edges)
@@ -1546,6 +1555,7 @@ def rank_and_enrich_nodes(
             "h1_call_cycles_count": len(unique_cycles),
             "nodes_in_h1_cycles": len(h1_cycles),
             "sheaf_h1_obstruction": sheaf_h1_meta,
+            "sibling_guard_anomaly": sibling_anomaly_meta,
         },
         "tensor_cp_als": tensor_meta,
         "joint_restriction_rank": restriction_rank_meta,

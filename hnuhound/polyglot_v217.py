@@ -1423,6 +1423,8 @@ _SARIF_RULE_CWE_MAP: dict[str, tuple[str, str]] = {
     "ir_ssa_multihop_taint_to_sink": ("CWE-20", "Multi-Hop Interprocedural Taint Flow to Security Sink"),
     "java_arbitrary_file_write": ("CWE-22", "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"),
     "zip_slip_unvalidated_entry": ("CWE-22", "Improper Limitation of a Pathname to a Restricted Directory ('Path Traversal')"),
+    "sibling_missing_auth_guard": ("CWE-862", "Missing Authorization (Sibling Endpoint Guard Asymmetry)"),
+    "sibling_missing_path_guard": ("CWE-22", "Improper Limitation of a Pathname to a Restricted Directory (Sibling Path Guard Asymmetry)"),
 }
 
 _COUNTERFACTUAL_GUARD_SCHEMAS: dict[str, str] = {
@@ -1441,6 +1443,8 @@ _COUNTERFACTUAL_GUARD_SCHEMAS: dict[str, str] = {
     "ir_ssa_jni_native_taint_to_sink": "Require(offset >= 0 && length >= 0 && (long)offset + length <= array.length)",
     "ir_ssa_ffi_taint_to_sink": "Require(DominatorSanitizerOrAllowlist(arg) before FFI call)",
     "ir_ssa_multihop_taint_to_sink": "Require(DominatorGuard(required_domain) along all entry-to-sink paths)",
+    "sibling_missing_auth_guard": "Require(AuthGuard matching majority sibling endpoints/methods in the same router/service/class)",
+    "sibling_missing_path_guard": "Require(CanonicalPathConfinement matching majority file-touching sibling endpoints/methods)",
 }
 
 

@@ -418,6 +418,8 @@ VIOLATION_IMPACT: dict[str, float] = {
     "tls_verification_disabled": 78.0,
     "unbounded_archive_inflate_loop": 72.0,
     "js_template_cmd_injection": 96.0,
+    "sibling_missing_auth_guard": 93.0,
+    "sibling_missing_path_guard": 92.0,
     "unsanitized_wrapper_sink_flow": 94.0,
     "mvc_idor_param_source_mismatch": 92.0,
     "content_provider_sql_where_concat": 91.0,

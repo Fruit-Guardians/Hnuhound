@@ -549,6 +549,12 @@ def _extract_raw_chains_for_node(
     if smt_recs:
         r0 = smt_recs[0]
         sink_detail_parts.append(f"SMT {r0.get('check')}: {r0.get('result')} ({r0.get('expr', '')})")
+    sib_anom = ctx.get("sibling_guard_anomaly")
+    if isinstance(sib_anom, dict) and sib_anom.get("detail"):
+        sink_detail_parts.append(str(sib_anom["detail"]))
+    opt_gate = ctx.get("opt_in_config_gated")
+    if isinstance(opt_gate, dict) and opt_gate.get("guard"):
+        sink_detail_parts.append(f"opt-in gated ({opt_gate['guard']})")
 
     target_sink_ln = _find_violation_sink_line(node, default_rule, reader)
     down_nodes = sorted(
