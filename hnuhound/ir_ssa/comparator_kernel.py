@@ -24,6 +24,7 @@ VALID_GUARDS = frozenset({
     "path", "host", "escape", "auth", "proto",
     "opt_safe", "opt_nodash", "opt_path_anchored", "opt_flags", "opt_proto", "slot_safe", "latent_boundary", "infeasible_path", "eval_violated",
     "ffi_bounds_safe", "caller_guarded_jni_bounds",
+    "rpc_serde_safe", "ipc_protocol_safe", "ipc_path_safe", "ipc_exec_safe", "zmq_rpc_safe",
     "opt_flags:git", "opt_flags:tar", "opt_flags:rsync", "opt_flags:curl",
     "opt_flags:ssh", "opt_flags:scp", "opt_flags:find",
 })

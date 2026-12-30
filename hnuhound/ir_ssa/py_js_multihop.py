@@ -3518,7 +3518,7 @@ def _js_lower_body_statements(
                 if k_opt is None:
                     sp_src = _js_normalize_access_chain(v_s)
                     sp_res = _resolve_alias_path(sp_src)
-                    for sk in sorted(container_slots.get(sp_src, ()) | container_slots.get(sp_res, ())):
+                    for sk in sorted(container_slots.get(sp_src, set()) | container_slots.get(sp_res, set())):
                         src_slot = f"{sp_res}.{sk}" if sk in container_slots.get(sp_res, ()) else f"{sp_src}.{sk}"
                         out_s.append(_AssignStmt(target=f"{tgt}.{sk}", line=ln, expr_vars={src_slot}))
                         new_slots.add(sk)
@@ -4222,6 +4222,15 @@ def _lower_js_ts_file(
             if "opt_nodash" in inf_g and re.search(r"\b(?:for\s*\(|\.every\s*\(|\.some\s*\(|\.forEach\s*\()", body_slice):
                 inf_g = set(inf_g) | {"opt_flags"}
             stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards=inf_g))
+        # 5. Throwing / boolean canonical & blessed-set path validators (excluding raw file I/O sink functions)
+        if not re.search(r"\b(?:readFile|readFileSync|writeFile|writeFileSync|unlink|unlinkSync)\s*\(", body_slice):
+            has_canon_p = bool(re.search(r"\b(?:realpath|realpathSync|path\.resolve|canonicali[sz]ePath)\s*\(", body_slice))
+            has_pos_allow = bool(
+                re.search(r"\.\s*(?:has|includes)\s*\(\s*(?:realpath|resolved|ext|path\.extname)", body_slice)
+                or re.search(r"\bif\s*\(\s*!\s*[A-Za-z_$][\w$.]*\.startsWith\s*\([^)]+\)\s*\)\s*(?:\{[^}]{0,160})?\b(?:throw\b|return\s+(?:null|false)\b)", body_slice)
+            )
+            if has_canon_p and has_pos_allow:
+                stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards={"path", "opt_nodash", "opt_path_anchored"}))
 
     # Collect module-level declared function names (`function rethrow(...)`) & ES5 prototype classes (`Template.prototype = { ... }`)
     mod_func_names: set[str] = {
@@ -4899,6 +4908,12 @@ def _solve_single_func_summary(
                     for av in avs:
                         _seed(av)
                         var_guards.setdefault(av, set()).update(eg)
+                        if "." in av:
+                            base_av = av.split(".", 1)[0]
+                            _seed(base_av)
+                            var_guards.setdefault(base_av, set()).update(eg)
+                            for pidx in param_origins.get(base_av, ()):
+                                dom_param_guards.setdefault(pidx, set()).update(eg)
                         for pidx in param_origins.get(av, ()):
                             dom_param_guards.setdefault(pidx, set()).update(eg)
                 return
@@ -4925,6 +4940,12 @@ def _solve_single_func_summary(
                     for av in union_avs:
                         _seed(av)
                         var_guards.setdefault(av, set()).update(inter_g)
+                        if "." in av:
+                            base_av = av.split(".", 1)[0]
+                            _seed(base_av)
+                            var_guards.setdefault(base_av, set()).update(inter_g)
+                            for pidx in param_origins.get(base_av, ()):
+                                dom_param_guards.setdefault(pidx, set()).update(inter_g)
                         for pidx in param_origins.get(av, ()):
                             dom_param_guards.setdefault(pidx, set()).update(inter_g)
 
@@ -5127,8 +5148,9 @@ def _solve_single_func_summary(
                 new_orig: set[int] = set()
                 carried_guards: set[str] | None = None
                 has_non_const_ev = False
+                call_recvs_s = {c.receiver for c in st.calls if c.receiver and c.receiver not in fn.params}
                 for ev in st.expr_vars:
-                    if ev in pre_consts:
+                    if ev in pre_consts or ev in call_recvs_s or re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", ev):
                         continue
                     has_non_const_ev = True
                     if ev in param_origins and param_origins[ev]:
@@ -5960,8 +5982,9 @@ def _evaluate_entry_and_disproofs(
                     # Sound guard intersection over ALL non-constant value operands!
                     carried_non_const: set[str] | None = None
                     has_non_const_ev = False
+                    call_recvs_e = {c.receiver for c in st.calls if c.receiver and c.receiver not in fn.params}
                     for ev in st.expr_vars:
-                        if ev in pre_consts_ev:
+                        if ev in pre_consts_ev or ev in call_recvs_e or re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", ev):
                             continue
                         has_non_const_ev = True
                         eg_ev = cur_guards.get(ev, set())
@@ -6355,6 +6378,8 @@ def analyze_py_js_ir_ssa(
     external_summaries: dict[str, dict[str, Any]] | None = None,
     auto_eig_second_pass: bool = True,
     ffi_native_targets: dict[str, dict[str, Any]] | None = None,
+    rpc_registered_entries: set[tuple[str, str]] | None = None,
+    gated_serde_classes: set[str] | None = None,
 ) -> dict[str, Any]:
     """Run multi-hop Tarjan SCC IR/SSA taint, guard & constant-disproof analysis across Python and JS/TS."""
     funcs: list[_IrFunc] = []
@@ -6392,6 +6417,28 @@ def analyze_py_js_ir_ssa(
                 pass
             funcs.extend(_lower_js_ts_file(fp, rel, class_bases))
     js_spawn_args_guarded = _has_verified_js_spawn_args_guard(raw_js_by_rel)
+    if rpc_registered_entries:
+        for fn_r in funcs:
+            if (fn_r.rel_path, fn_r.method_name) in rpc_registered_entries:
+                fn_r.is_entry = True
+                fn_r.is_exported = True
+                fn_r.tainted_entry_params = set(range(len(fn_r.params)))
+    if gated_serde_classes:
+        # Collect ancestor bases of gated serializer strategy classes (e.g. `Serde` base of `PickleSerde`)
+        gated_with_bases = set(gated_serde_classes)
+        for gc in list(gated_serde_classes):
+            for b_cls in class_bases.get(gc, ()):
+                if "Serde" in b_cls or "Serializer" in b_cls:
+                    gated_with_bases.add(b_cls)
+        for fn_s in funcs:
+            if fn_s.class_name in gated_serde_classes:
+                fn_s.is_entry = False
+                fn_s.is_exported = False
+                fn_s.tainted_entry_params = set()
+            elif fn_s.class_name in gated_with_bases and fn_s.method_name == "parse_request":
+                # Dispatch-table serializer `parse_request` is contract-routed, not a standalone mounted HTTP route
+                fn_s.is_entry = False
+                fn_s.tainted_entry_params = set()
 
     if not funcs:
         return {

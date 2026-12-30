@@ -1037,6 +1037,7 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "argument_injection": ("END_OF_OPTIONS_DELIMITER_AND_FLAG_GUARD", re.compile(r"""(?:['\"]--['\"]|check_unsafe_options|preventProtocolOverride)""")),
     "ffi_native_bridge": ("FFI_MARSHALLING_AND_BOUNDS_CHECK", re.compile(r"\b(?:PyErr_SetString|napi_throw_\w*|ThrowAsJavaScriptException|checkArrayRange|checkElementAlignment)\b")),
     "jni_bridge": ("JNI_BOUNDARY_RANGE_AND_NULL_CHECK", re.compile(r"(?:nullptr|NULL|throw_exception|ThrowNew|checkArrayRange|checkOutputSpace)")),
+    "electron_ipc": ("IPC_CHANNEL_SCHEME_AND_PATH_CONFINEMENT", re.compile(r"(?:assertWritablePath|assertReadablePath|validateMediaPath|trustedBinaryPaths|allowedUrls|protocol\s*===\s*['\"]https?:)")),
 }
 
 
@@ -1700,7 +1701,9 @@ def evaluate_hoare_k3_logic(
             or (sig == "argument_injection" and "opt_safe" in ssa_verified_guards)
             or (sig == "dynamic_attr_pollution" and ("slot_safe" in ssa_verified_guards or any(g.startswith("param_const:") for g in ssa_verified_guards)))
             or (sig == "sql_query" and any(g.startswith("field_const:") for g in ssa_verified_guards))
-            or (sig in {"ssrf_xxe_network", "postmessage_webview", "electron_ipc"} and "host" in ssa_verified_guards)
+            or (sig in {"ssrf_xxe_network", "postmessage_webview", "electron_ipc"} and ("host" in ssa_verified_guards or "ipc_protocol_safe" in ssa_verified_guards or "ipc_path_safe" in ssa_verified_guards or "ipc_exec_safe" in ssa_verified_guards))
+            or (sig in {"deserialization_reflect", "deserialization"} and ("rpc_serde_safe" in ssa_verified_guards or "zmq_rpc_safe" in ssa_verified_guards))
+            or (sig in {"command_exec", "command_process"} and "ipc_exec_safe" in ssa_verified_guards)
             or (sig == "access_control_gate" and "auth" in ssa_verified_guards)
         ):
             val = "SATISFIED"

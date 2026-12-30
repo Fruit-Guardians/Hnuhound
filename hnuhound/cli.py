@@ -1359,7 +1359,13 @@ def main(argv: list[str] | None = None) -> int:
         (args.out_dir / 'patch_verification.json').write_text(json.dumps(res['patch_verification'], indent=2, ensure_ascii=False), encoding='utf-8')
     if getattr(args, 'export_sarif', False):
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        sarif_doc = export_sarif_v210(res['nodes'], next_probes=(res.get('theory') or {}).get('next_probes'))
+        sarif_doc = export_sarif_v210(
+            res['nodes'],
+            next_probes=res.get('next_probes') or (res.get('theory') or {}).get('next_probes'),
+            baseline_nodes=json.loads(args.verify_patch_against.read_text(encoding='utf-8')) if args.verify_patch_against and args.verify_patch_against.is_file() else None,
+            patch_verification=res.get('patch_verification'),
+            boundary_linker=(res.get('theory') or {}).get('boundary_linker'),
+        )
         (args.out_dir / 'report.sarif.json').write_text(json.dumps(sarif_doc, indent=2, ensure_ascii=False), encoding='utf-8')
     write_outputs(
         res,

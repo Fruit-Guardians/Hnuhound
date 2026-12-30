@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..ffi_bridge import analyze_cross_language_ffi
+from ..rpc_ipc_bridge import analyze_cross_process_rpc_ipc
 from ..models import SurfaceNode
 from ..rust_bridge import rust_analyze_ir_ssa
 from .comparator_kernel import verify_solver_result
@@ -113,7 +114,9 @@ def run_ir_ssa_multihop_analysis(
     unexp_list = sorted(unexported_classes or ())
 
     ffi_res = analyze_cross_language_ffi(root, rel_files, nodes)
+    rpc_res = analyze_cross_process_rpc_ipc(root, rel_files, nodes)
     eff_ext_summaries: dict[str, dict[str, Any]] = dict(ffi_res.get("py_js_ext_summaries") or {})
+    eff_ext_summaries.update(rpc_res.get("py_js_ext_summaries") or {})
     if external_summaries:
         eff_ext_summaries.update(external_summaries)
 
@@ -181,6 +184,8 @@ def run_ir_ssa_multihop_analysis(
             external_summaries=eff_ext_summaries,
             auto_eig_second_pass=auto_eig_second_pass,
             ffi_native_targets=ffi_res.get("ffi_native_targets"),
+            rpc_registered_entries=rpc_res.get("rpc_registered_entries"),
+            gated_serde_classes=rpc_res.get("strictly_internal_serde_classes"),
         )
         res["findings"] = list(res.get("findings") or []) + list(pj_res.get("findings") or [])
         res["verified_guards"] = list(res.get("verified_guards") or []) + list(pj_res.get("verified_guards") or [])
@@ -197,6 +202,40 @@ def run_ir_ssa_multihop_analysis(
 
     if ffi_res.get("findings"):
         res["findings"] = list(res.get("findings") or []) + list(ffi_res["findings"])
+    if rpc_res.get("findings"):
+        res["findings"] = list(res.get("findings") or []) + list(rpc_res["findings"])
+    if rpc_res.get("verified_guards"):
+        res["verified_guards"] = list(res.get("verified_guards") or []) + list(rpc_res["verified_guards"])
+    if rpc_res.get("contracts"):
+        res["boundary_contracts"] = list(res.get("boundary_contracts") or []) + [
+            {
+                "contract_kind": f"rpc_ipc_{c['protocol']}",
+                "source_symbol": c["caller_symbol"],
+                "target_symbol": c["callee_symbol"],
+                "channel_keys": [c["uri"]],
+                "taint_profile": c["marshalling"],
+                "guards_applied": [],
+                "status": "linked",
+            }
+            for c in rpc_res["contracts"]
+        ]
+    if rpc_res.get("stats"):
+        st_r = dict(res.get("stats") or {})
+        st_r.update(rpc_res["stats"])
+        res["stats"] = st_r
+    internal_serdes: set[str] = set(rpc_res.get("strictly_internal_serde_classes") or ())
+    if internal_serdes:
+        res["findings"] = [
+            f_s for f_s in (res.get("findings") or ())
+            if f_s.get("sink_class") not in internal_serdes and f_s.get("entry_class") not in internal_serdes
+        ]
+        for n_s in nodes:
+            if n_s.class_name in internal_serdes:
+                vg_s = n_s.context.setdefault("ir_ssa_verified_guards", [])
+                if "latent_boundary" not in vg_s:
+                    vg_s.append("latent_boundary")
+                n_s.context["exported"] = False
+                n_s.context["entry_scope"] = "INTERNAL_LATENT"
     if ffi_res.get("contracts"):
         res["boundary_contracts"] = list(res.get("boundary_contracts") or []) + [
             {
@@ -260,7 +299,7 @@ def run_ir_ssa_multihop_analysis(
                 target.context["ir_ssa_const_overwritten"] = list(disp.get("overwritten_vars") or [])
 
     # 2. Materialize & enrich multi-hop findings, directed call-graph edges, and witness chain bundles
-    extra_edges: list[tuple[str, str]] = list(ffi_res.get("extra_edges") or [])
+    extra_edges: list[tuple[str, str]] = list(ffi_res.get("extra_edges") or []) + list(rpc_res.get("extra_edges") or [])
     seen_edges: set[tuple[str, str]] = set(extra_edges)
     chain_bundles: list[dict[str, Any]] = []
     pierced_unexported_classes: set[str] = set()
