@@ -160,7 +160,15 @@ def verify_bv_alloc_overflow_z3(
         if caller_disj is not None:
             solver.add(caller_disj)
 
-        solver.add(_z3.ZeroExt(32, alloc_bv32) != alloc_bv64_exact)
+        if raw_alloc_expr.strip() in signed_vars:
+            solver.add(
+                _z3.Or(
+                    _z3.ZeroExt(32, alloc_bv32) != alloc_bv64_exact,
+                    _z3.UGT(alloc_bv64_exact, _z3.BitVecVal(0x7FFFFFFF, 64)),
+                )
+            )
+        else:
+            solver.add(_z3.ZeroExt(32, alloc_bv32) != alloc_bv64_exact)
 
         res = solver.check()
         extra_meta: dict[str, Any] = {}

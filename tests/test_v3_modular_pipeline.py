@@ -594,5 +594,93 @@ class TestV3ModularPipeline(unittest.TestCase):
         v3 = evaluate_hoare_k3_logic(entry_deser, ["deserialization_reflect"], c3, method_name="readObj")
         self.assertIn("java_unfiltered_object_deserialization", v3.explicit_violations)
 
+    def test_p0_p3_cve_hardening_rules(self) -> None:
+        from hnuhound.smt.verifiers import verify_bv_alloc_overflow_z3
+        from hnuhound.math_core.causality import analyze_intra_procedural_causality
+        from hnuhound.math_core.logic_k3 import evaluate_hoare_k3_logic
+
+        # P0: Java ScriptEngine.eval with `== null` check must be VIOLATED without false mediator_blocked penalty
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src" / "main" / "java" / "org" / "demo" / "ScriptLookup.java"
+            src.parent.mkdir(parents=True)
+            src.write_text(
+                "package org.demo;\n"
+                "import javax.script.*;\n"
+                "public class ScriptLookup {\n"
+                "    public String lookup(String engineName, String script) throws Exception {\n"
+                "        ScriptEngine engine = new ScriptEngineManager().getEngineByName(engineName);\n"
+                "        if (engine == null) { throw new IllegalArgumentException(); }\n"
+                "        return String.valueOf(engine.eval(script));\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = run_preprocess(root)
+            nodes = [n.to_dict() for n in res["nodes"] if n.method_name == "lookup"]
+            self.assertEqual(len(nodes), 1)
+            self.assertIn("java_script_engine_eval", (nodes[0].get("logic_verdict") or {}).get("explicit_violations", []))
+            self.assertFalse((nodes[0].get("causal_analysis") or {}).get("mediator_blocked", True))
+            self.assertGreaterEqual(nodes[0]["priority_score"], 80.0)
+
+        # P1: Go CWE-88 exec.CommandContext("git", args...) without `--` vs patched with `--`
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "git_ops.go").write_text(
+                'package ops\n'
+                'import ("context"; "os/exec")\n'
+                'func CloneVuln(ctx context.Context, url, dst string) error {\n'
+                '    args := []string{"clone", url, dst}\n'
+                '    return exec.CommandContext(ctx, "git", args...).Run()\n'
+                '}\n'
+                'func CloneSafe(ctx context.Context, url, dst string) error {\n'
+                '    args := []string{"clone", "--", url, dst}\n'
+                '    return exec.CommandContext(ctx, "git", args...).Run()\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            res = run_preprocess(root)
+            by_name = {n.method_name: n.to_dict() for n in res["nodes"]}
+            self.assertIn("go_command_arg_injection", (by_name["CloneVuln"].get("logic_verdict") or {}).get("explicit_violations", []))
+            self.assertNotIn("go_command_arg_injection", (by_name["CloneSafe"].get("logic_verdict") or {}).get("explicit_violations", []))
+            self.assertGreater(by_name["CloneVuln"]["priority_score"], by_name["CloneSafe"]["priority_score"] + 40.0)
+
+        # P2: C 3-arg REALLOC(parser, ptr, bufSize) + ROUND_UP + signed int overflow
+        c_code = (
+            "static int storeRaw(Parser *parser, Tag *tag) {\n"
+            "    while (tag) {\n"
+            "        int bufSize;\n"
+            "        int nameLen = sizeof(XML_Char) * (tag->name.strLen + 1);\n"
+            "        bufSize = nameLen + ROUND_UP(tag->rawNameLength, sizeof(XML_Char));\n"
+            "        char *tmp = (char *)REALLOC(parser, tag->buf, bufSize);\n"
+            "        if (tmp == NULL) return 0;\n"
+            "        tag = tag->parent;\n"
+            "    }\n"
+            "    return 1;\n"
+            "}\n"
+        )
+        z3_res = verify_bv_alloc_overflow_z3(c_code)
+        self.assertIsNotNone(z3_res)
+        self.assertEqual(z3_res["result"], "SAT")
+        self.assertEqual(z3_res["verdict"], "VIOLATED")
+
+        # P3: PHP 5-arg mail(..., $params) and escapeshellcmd non-sanitizer
+        php_mail = (
+            "function sendRaw($to, $subj, $body, $hdr, $params) {\n"
+            "    $safe = escapeshellcmd($params);\n"
+            "    return @mail($to, $subj, $body, $hdr, $safe);\n"
+            "}\n"
+        )
+        c_php = analyze_intra_procedural_causality(php_mail, has_external_entry=False)
+        v_php = evaluate_hoare_k3_logic(php_mail, ["command_exec"], c_php, method_name="sendRaw")
+        self.assertIn("php_mail_arg_injection", v_php.explicit_violations)
+        self.assertEqual(v_php.status, "VIOLATED")
+
+        php_cmd = "function runCmd($arg) { return popen(escapeshellcmd($arg), 'r'); }"
+        c_cmd = analyze_intra_procedural_causality(php_cmd, has_external_entry=False)
+        v_cmd = evaluate_hoare_k3_logic(php_cmd, ["command_exec"], c_cmd, method_name="runCmd")
+        self.assertNotEqual(v_cmd.status, "SATISFIED")
+
+
 if __name__ == "__main__":
     unittest.main()

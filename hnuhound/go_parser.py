@@ -36,6 +36,24 @@ _GO_SQL_PARAMETERIZED_RE = re.compile(
 _GO_CMD_SINK_RE = re.compile(
     r"\b(?:exec\.Command|exec\.CommandContext|syscall\.Exec|os\.StartProcess)\s*\("
 )
+_GO_ARG_INJECT_CMD_RE = re.compile(
+    r'\bexec\.Command(?:Context)?\s*\([^;\n]{0,120}"(git|hg|ssh|scp|tar|curl|rsync|find)"\s*,([^)\n]{1,220})\)'
+)
+_GO_ARG_INJECT_GUARD_RE = re.compile(
+    r"""(?:"--"|'--'|\bstrings\.HasPrefix\s*\([^;\n]{0,80}"-"|\bcheckFlag|\bpreventProtocolOverride|\bvalidateArgs|\bsanitizeArgs)"""
+)
+
+
+def _has_go_command_arg_injection(body_text: str) -> bool:
+    """Detect CWE-88 argument injection in Go exec.Command/CommandContext calling sensitive CLIs without `--`."""
+    if _GO_ARG_INJECT_GUARD_RE.search(body_text):
+        return False
+    for m in _GO_ARG_INJECT_CMD_RE.finditer(body_text):
+        rest_args = m.group(2)
+        non_lit = re.sub(r'"[^"]*"|`[^`]*`', "", rest_args)
+        if re.search(r"\b[A-Za-z_]\w*", non_lit):
+            return True
+    return False
 _GO_PATH_SINK_RE = re.compile(
     r"\b(?:os\.Open|os\.OpenFile|os\.ReadFile|os\.WriteFile|os\.Create|os\.Remove|os\.RemoveAll|ioutil\.ReadFile|ioutil\.WriteFile|http\.ServeFile)\s*\("
 )
@@ -154,8 +172,12 @@ def parse_go_file(
                 if not _GO_SQL_PARAMETERIZED_RE.search(body_text):
                     signals.append("go_sql_injection")
 
+            is_go_arg_inj = False
             if _GO_CMD_SINK_RE.search(body_text):
                 signals.append("go_command_injection")
+                if _has_go_command_arg_injection(body_text):
+                    is_go_arg_inj = True
+                    signals.append("argument_injection")
 
             if _GO_PATH_SINK_RE.search(body_text) and has_user_input:
                 signals.append("go_path_traversal")
@@ -192,13 +214,30 @@ def parse_go_file(
             route = route_map.get(f"{recv_type}.{fn_name}") or route_map.get(fn_name)
 
             # Clear K3/K4 verdict when exposed HTTP handler flows user input straight into unguarded sink
+            # or when exec.Command invokes sensitive CLIs (git/hg/ssh/tar/curl/rsync/find) with dynamic args and no `--`
             logic_verdict: dict[str, Any] = {"status": "UNPROVEN", "k4_status": "UNPROVEN"}
-            if is_http_handler and has_user_input and not has_guard and any(
+            if is_go_arg_inj:
+                logic_verdict = {
+                    "status": "VIOLATED",
+                    "k4_status": "MANIFEST_VIOLATED",
+                    "explicit_violations": ["go_command_arg_injection"],
+                    "obligations": [
+                        {
+                            "signal": "argument_injection",
+                            "obligation": "END_OF_OPTIONS_DELIMITER_AND_FLAG_GUARD",
+                            "k3": "VIOLATED",
+                        }
+                    ],
+                    "horn_rules_fired": ["ExplicitSafetyViolation(m) |- ManifestSafetyViolated(m)"],
+                    "reason": "go_exec_sensitive_binary_missing_end_of_options",
+                }
+            elif is_http_handler and has_user_input and not has_guard and any(
                 s in sink_signals for s in ("go_sql_injection", "go_command_injection", "go_path_traversal", "go_ssrf")
             ):
                 logic_verdict = {
                     "status": "VIOLATED",
                     "k4_status": "MANIFEST_VIOLATED",
+                    "explicit_violations": [f"go_ast_direct_http_to_{sink_signals[0]}"],
                     "reason": f"go_ast_direct_http_to_{sink_signals[0]}",
                 }
             elif has_guard and not any(s in sink_signals for s in ("go_sql_injection", "go_command_injection")):

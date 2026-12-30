@@ -212,7 +212,7 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "stream_archive_decode": ("STREAM_OUTPUT_AND_HEADER_BOUNDS", re.compile(r"\b(?:max[A-Z]\w*|MAX_[A-Z0-9_]+|outputLimit|CheckSize|VerifySize)\b")),
     "kernel_driver_io": ("IOCTL_AND_MMAP_BOUNDS_CHECK", re.compile(r"(?:MAP_FAILED|ioctl.*<\s*0|len\s*<=?\s*MAX_|size\s*==\s*0|size\s*<=\s*0)")),
     "command_process": ("ALLOWLIST_OR_STATIC_EXEC_TARGET", re.compile(r"\b(?:allowlist|whitelist|VerifySignature|CheckPath|dlopen\s*\(\s*\")")),
-    "command_exec": ("ALLOWLIST_OR_ESCAPED_CMD", re.compile(r"\b(?:escapeshellarg|escapeshellcmd|allowlist|whitelist|execFile)\b", re.I)),
+    "command_exec": ("ALLOWLIST_OR_ESCAPED_CMD", re.compile(r"\b(?:escapeshellarg|allowlist|whitelist|execFile)\b", re.I)),
     "ipc_deserialization": ("CALLER_AUTH_PRECONDITION", re.compile(r"\b(?:VerifyPermission|VerifyCallingPermission\w*|CheckPermission|CheckCallingPermission|GetCallingUid|GetCallingTokenId|IsSystemApp)\b")),
     "exported_entry_lifecycle": ("CALLER_PERMISSION_OR_INTENT_CHECK", re.compile(r"\b(?:checkCallingPermission|getCallingPackage|verifySignature|isValid|equalsIgnoreCase)\b", re.I)),
     "access_control_gate": ("STRICT_AUTH_DENY_ON_FAILURE", re.compile(r"\breturn\s+(?:false|ERR_[A-Z0-9_]+|-1|403|401)\b")),
@@ -686,6 +686,21 @@ def evaluate_hoare_k3_logic(
             )
             if not _is_benign_serializable_hook:
                 explicit_violations.append("java_unfiltered_object_deserialization")
+
+    # P0: Java ScriptEngine.eval(...) dynamic script execution (CWE-94, e.g. Text4Shell / Nashorn / Rhino)
+    if re.search(r"\bScriptEngine(?:Manager)?\b", code) and re.search(
+        r"\.eval\s*\(\s*(?![\"'][^\"']*[\"']\s*[,)])", code
+    ):
+        if not re.search(r"\b(?:ClassFilter|ScriptEngineFilter|ScriptSandbox|ALLOWED_SCRIPTS)\b", code):
+            explicit_violations.append("java_script_engine_eval")
+
+    # P3: PHP 5-arg mail($to, $subject, $msg, $headers, $additional_params) dynamic 5th param (CWE-88)
+    # Note: escapeshellcmd() does NOT neutralize sendmail option injection (-OQueueDirectory / -X).
+    if "command_exec" in signals and re.search(
+        r"@?\bmail\s*\((?:[^;\n,]+,){4}[^;\n)]*\$", code
+    ):
+        if not re.search(r"\b(?:escapeshellarg|isShellSafe|allowlist|whitelist)\b", code, re.IGNORECASE):
+            explicit_violations.append("php_mail_arg_injection")
 
     # Archive/Path validator checking ONLY prefix `startsWith("../")` / `startsWith("..\\")` (bypassed by `dir/../../etc`)
     if (_pm is None or (_pm & (1 << 10))) and re.search(r'startsWith\s*\(\s*"\.\.[\\/]"', code):

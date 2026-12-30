@@ -29,7 +29,8 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "command_exec",
         25.0,
         re.compile(
-            r"\b(?:system|exec|shell_exec|passthru|proc_open|popen|pcntl_exec)\s*\("
+            r"\b(?:system|exec|shell_exec|passthru|proc_open|popen|pcntl_exec)\s*\(|"
+            r"@?\bmail\s*\((?:[^;\n,]+,){4}[^;\n)]*\$"
         ),
     ),
     (
@@ -119,7 +120,7 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
 PHP_GUARD_CHECK_RE = re.compile(
     r"\b(?:htmlspecialchars|htmlentities|intval|floatval|basename|realpath|"
     r"filter_var|filter_input|prepare\s*\(|bindParam|bindValue|bind_param|"
-    r"in_array\s*\(|hash_equals\s*\(|escapeshellarg|escapeshellcmd|"
+    r"in_array\s*\(|hash_equals\s*\(|escapeshellarg|"
     r"allowed_classes|csrf|checkCSRFForm|checkCSRFParam|checkPermission|isAdmin|isAuthenticated|authorize)\b",
     re.IGNORECASE,
 )

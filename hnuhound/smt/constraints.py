@@ -320,7 +320,7 @@ def _extract_dominating_guard_constraints(
 
     # 1. Early-exit guards: `if (A || B) return;` => NOT(A) AND NOT(B)
     for m in _C_EARLY_EXIT_IF_RE.finditer(prefix_code):
-        cond_str = _expand_with_aliases(m.group(1).strip(), aliases)
+        cond_str = _substitute_params(m.group(1).strip(), aliases) if aliases else m.group(1).strip()
         if "||" in cond_str and "&&" not in cond_str:
             parts = [p.strip() for p in cond_str.split("||") if p.strip()]
             for p in parts:
@@ -349,7 +349,7 @@ def _extract_dominating_guard_constraints(
     # 2. Enclosing open positive `if (COND) { ... <sink>` blocks
     open_if_conds = _find_open_enclosing_ifs(prefix_code)
     for raw_oc in open_if_conds:
-        oc = _expand_with_aliases(raw_oc, aliases)
+        oc = _substitute_params(raw_oc, aliases) if aliases else raw_oc
         if "||" not in oc:
             for part in [p.strip() for p in oc.split("&&") if p.strip()]:
                 c = _parse_cmp_atom(
@@ -360,7 +360,7 @@ def _extract_dominating_guard_constraints(
 
     # 3. Positive assertions: `assert(cond)` => cond
     for m in _C_ASSERT_RE.finditer(prefix_code):
-        cond_str = _expand_with_aliases(m.group(1).strip(), aliases)
+        cond_str = _substitute_params(m.group(1).strip(), aliases) if aliases else m.group(1).strip()
         is_neg = m.group(0).startswith(("BUG_ON", "WARN_ON"))
         for p in [x.strip() for x in cond_str.split("&&") if x.strip()]:
             c = _parse_cmp_atom(

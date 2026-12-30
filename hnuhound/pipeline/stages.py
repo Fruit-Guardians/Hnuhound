@@ -83,6 +83,7 @@ from ..math_theory import (
     compute_structural_entropy_couplings,
     empirical_bayes_guard_inconsistency,
     estimate_empirical_bayes_guard_prior,
+    LogicVerdict,
     evaluate_hoare_k3_logic,
     exact_noisy_or_shapley,
     noisy_or_probability,
@@ -309,7 +310,20 @@ def stage_local_metrics(ctx: PipelineContext) -> None:
             prescreen_mask=(rust_k3_masks.get(n.node_id) if rust_k3_masks is not None else None),
         )
         if n.language == "go" and isinstance(n.logic_verdict, dict) and n.logic_verdict.get("status") in {"VIOLATED", "SATISFIED"}:
-            pass
+            go_lv = n.logic_verdict
+            go_viols = list(go_lv.get("explicit_violations") or ())
+            if go_lv.get("status") == "VIOLATED" and not go_viols and go_lv.get("reason"):
+                go_viols = [str(go_lv["reason"])]
+                go_lv["explicit_violations"] = go_viols
+            logic = LogicVerdict(
+                status=str(go_lv.get("status", "UNPROVEN")),
+                obligations=list(go_lv.get("obligations") or ()),
+                horn_rules_fired=list(go_lv.get("horn_rules_fired") or ()),
+                explicit_violations=go_viols,
+                k4_status=str(go_lv.get("k4_status") or ""),
+                latent_violations=list(go_lv.get("latent_violations") or ()),
+            )
+            n.logic_verdict = logic.to_dict()
         else:
             n.logic_verdict = logic.to_dict()
 
@@ -345,6 +359,29 @@ def stage_local_metrics(ctx: PipelineContext) -> None:
             k3_llr = -1.35
         else:
             k3_llr = 0.0
+        # P0: A bare `== null` / `!= null` check is NOT a security mediator for explicit injection/eval/deser violations.
+        if (
+            logic.status == "VIOLATED"
+            and causal.mediator_blocked
+            and logic.explicit_violations
+            and not any("null" in v for v in logic.explicit_violations)
+            and re.search(r"(?:==|!=)\s*(?:null|nullptr|NULL)\b", raw_code)
+            and not re.search(
+                r"\b(?:getCanonicalPath|realpath|startsWith|equalsIgnoreCase|getHost|getScheme|"
+                r"disallow-doctype-decl|FEATURE_SECURE_PROCESSING|ObjectInputFilter|SimpleEvaluationContext|"
+                r"DOMPurify|sanitize|escapeHtml|htmlspecialchars|intval|basename|filter_var|prepare|bindParam|"
+                r"escapeshellarg|allowed_classes|checkCallingPermission|VerifyPermission|jwt\.verify|"
+                r"SafeMul|CheckOverflow|__builtin_mul_overflow|ClassFilter|isShellSafe)\b",
+                raw_code,
+                re.IGNORECASE,
+            )
+        ):
+            causal.mediator_blocked = False
+            n.causal_analysis["mediator_blocked"] = False
+            if float(causal.ace) < 0.0:
+                causal.ace = 0.0
+                n.causal_analysis["ace"] = 0.0
+
         causal_llr = round(causal.ace * 2.2, 4)
         if causal.mediator_blocked and causal_llr > 0.0:
             # Blocked mediator (guard/sanitizer on path) must never contribute positive causal LLR

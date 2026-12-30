@@ -251,8 +251,10 @@ def _extract_base_alloc_sites(
             sites.append((m1.start(), pc[0][0].strip(), None, ""))
     for m2 in _BASE_TWO_ARG_REALLOC_RE.finditer(code):
         pc = _extract_call_at(code, m2.end() - 1)
-        if pc and len(pc[0]) >= 2 and pc[0][1]:
-            sites.append((m2.start(), pc[0][1].strip(), None, ""))
+        if pc and len(pc[0]) >= 2:
+            sz_arg = pc[0][-1].strip() if len(pc[0]) == 3 else pc[0][1].strip()
+            if sz_arg:
+                sites.append((m2.start(), sz_arg, None, ""))
     for mc in _BASE_CALLOC_HEAD_RE.finditer(code):
         pc = _extract_call_at(code, mc.end() - 1)
         if pc and len(pc[0]) >= 2 and pc[0][0] and pc[0][1]:

@@ -219,6 +219,14 @@ def _parse_int_lit(tok: str) -> int | None:
         return None
 
 
+_ROUND_UP_MACRO_RE = re.compile(
+    r"\b(?:ROUND_UP|ALIGN_UP)\s*\(\s*([^,()]+(?:\([^()]*\)[^,()]*)*)\s*,\s*([^()]+)\s*\)"
+)
+_STRUCT_FIELD_CHAIN_RE = re.compile(
+    r"\b([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)+)\b(?!\s*\()"
+)
+
+
 def _normalize_sizeof(expr: str) -> str:
     def _rep(m: re.Match[str]) -> str:
         inner = re.sub(r"\s+", " ", m.group(1).strip())
@@ -228,7 +236,12 @@ def _normalize_sizeof(expr: str) -> str:
             return "8"
         return "4"
 
-    return _SIZEOF_RE.sub(_rep, expr)
+    out = _SIZEOF_RE.sub(_rep, expr)
+    # Normalize alignment macros like ROUND_UP(x, align) -> ((x) + (align)) for linear BV analysis
+    out = _ROUND_UP_MACRO_RE.sub(lambda m: f"(({m.group(1).strip()}) + ({m.group(2).strip()}))", out)
+    # Canonicalize pure struct field accesses (e.g. tag->rawNameLength -> tag__rawNameLength)
+    out = _STRUCT_FIELD_CHAIN_RE.sub(lambda m: m.group(1).replace("->", "__").replace(".", "__"), out)
+    return out
 
 
 _C_NON_VAR_KEYWORDS: frozenset[str] = frozenset(
@@ -372,7 +385,8 @@ _ASSIGN_STMT_RE = re.compile(
     r"(?:^|[;{])\s*(?:(?:const|register|volatile)\s+)*"
     r"(?:(?:unsigned|signed)\s+(?:int|long(?:\s+long)?|short|char)?\s+|"
     r"(?:size_t|ssize_t|int|long|short|uint(?:8|16|32|64)_t|int(?:8|16|32|64)_t|uInt|uLong|DWORD|ULONG|UINT|gsize)\s+)?"
-    r"([A-Za-z_]\w*)\s*=\s*([^;=!\n]+?)\s*;"
+    r"([A-Za-z_]\w*)\s*=\s*([^;=!\n]+?)\s*;",
+    re.MULTILINE,
 )
 _MUTATION_RE_FMT = r"\b{var}\s*(?:\+\+|--|[+\-*/%&|^]=)|(?:\+\+|--)\s*{var}\b"
 
@@ -410,7 +424,9 @@ def _extract_top_level_aliases(prefix_code: str) -> dict[str, str]:
     for m in _ASSIGN_STMT_RE.finditer(body_prefix):
         var = m.group(1)
         rhs = m.group(2).strip()
-        if var in CPP_KEYWORDS or depths[m.start(1)] != 0:
+        # Allow assignments in enclosing blocks that remain open (strictly dominate the end of prefix)
+        assign_depth = depths[m.start(1)]
+        if var in CPP_KEYWORDS or min(depths[m.start(1) :]) < assign_depth:
             continue
         if all_assign_counts.get(var, 0) != 1:
             continue
