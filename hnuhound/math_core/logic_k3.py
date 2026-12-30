@@ -659,7 +659,7 @@ def evaluate_hoare_k3_logic(
     if ctx.get("unsanitized_derived_sink_flow"):
         has_whitelist_deser_or_sql_guard = bool(
             re.search(
-                r"\b(?:[A-Z]\w*ObjectInputStream|ObjectInputFilter|SQLiteTokenizer|verifyWhere)\b",
+                r"\b(?:[A-Z]\w*ObjectInputStream|ObjectInputFilter|SQLiteTokenizer|verifyWhere|escapeshellarg|isShellSafe)\b",
                 code,
             )
             and "new ObjectInputStream" not in code

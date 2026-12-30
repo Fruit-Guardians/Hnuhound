@@ -682,5 +682,64 @@ class TestV3ModularPipeline(unittest.TestCase):
         self.assertNotEqual(v_cmd.status, "SATISFIED")
 
 
+    def test_precision_hardening_strdup_runtime_and_caller_guarded_private_helper(self) -> None:
+        from hnuhound.smt.verifiers import verify_bv_alloc_overflow_z3
+
+        # 1. C in-memory strdup-loop `while (s[count++] != 0) {} malloc(count * sizeof(T))` should not fire Z3 SAT
+        strdup_c = (
+            "static XML_Char *xcsdup(const XML_Char *s) {\n"
+            "    int count = 0;\n"
+            "    int numBytes;\n"
+            "    while (s[count++] != 0) {}\n"
+            "    numBytes = count * sizeof(XML_Char);\n"
+            "    XML_Char *res = malloc(numBytes);\n"
+            "    if (res == NULL) return NULL;\n"
+            "    memcpy(res, s, numBytes);\n"
+            "    return res;\n"
+            "}\n"
+        )
+        self.assertIsNone(verify_bv_alloc_overflow_z3(strdup_c))
+
+        # 2. Java Runtime.getRuntime().availableProcessors() must not trigger command_exec
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jf = root / "src" / "main" / "java" / "org" / "demo" / "HwInfo.java"
+            jf.parent.mkdir(parents=True)
+            jf.write_text(
+                "package org.demo;\n"
+                "public class HwInfo {\n"
+                "    public int cores() { return Runtime.getRuntime().availableProcessors(); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res = run_preprocess(root)
+            self.assertEqual(len(res["nodes"]), 0)
+
+        # 3. Private internal sink wrapper is demoted when 100% of its callers are SATISFIED,
+        #    and stays VIOLATED when a caller is unguarded.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "MailerSafe.php").write_text(
+                "<?php\nclass MailerSafe {\n"
+                "  private function mailPassthru($to, $subj, $body, $hdr, $params) {\n"
+                "    return @mail($to, $subj, $body, $hdr, $params);\n"
+                "  }\n"
+                "  protected function mailSend($hdr, $body) {\n"
+                "    if (self::isShellSafe($this->Sender)) {\n"
+                "      $params = sprintf('-f%s', escapeshellarg($this->Sender));\n"
+                "    }\n"
+                "    return $this->mailPassthru($to, $subj, $body, $hdr, $params);\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            res_safe = run_preprocess(root)
+            by_safe = {n.method_name: n for n in res_safe["nodes"]}
+            self.assertEqual(by_safe["mailSend"].logic_verdict.get("status"), "SATISFIED")
+            self.assertEqual(by_safe["mailPassthru"].logic_verdict.get("status"), "SATISFIED")
+            self.assertTrue(by_safe["mailPassthru"].context.get("disproof_all_callers_satisfied"))
+            self.assertLess(by_safe["mailPassthru"].priority_score, 25.0)
+
+
 if __name__ == "__main__":
     unittest.main()

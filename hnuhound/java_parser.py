@@ -143,7 +143,7 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "command_exec",
         24.0,
         re.compile(
-            r"\b(?:Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|Runtime\.getRuntime\s*\(|(?:runtime|rt)\.exec\s*\(|(?:new\s+)?ProcessBuilder\s*\(|"
+            r"\b(?:Runtime\.getRuntime\s*\(\s*\)\s*\.\s*(?:exec|load|loadLibrary)\s*\(|(?:runtime|rt)\.exec\s*\(|(?:new\s+)?ProcessBuilder\s*\(|"
             r"ChannelExec\b|executeShellCommand\s*\(|execShellCommand\w*\s*\(|"
             r"String\.format\s*\(\s*\"shell[,:])"
         ),

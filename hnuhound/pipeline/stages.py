@@ -657,6 +657,47 @@ def stage_global_graph_and_disproof(ctx: PipelineContext) -> None:
         if nid in llr_by_node:
             llr_by_node[nid]["caller_guarded"] = cg_pen
 
+    # 3a-bis. Reverse Caller-Guard Demotion for private/protected internal sink wrappers:
+    # If an internal (private/protected, non-exported) sink helper has >=1 callers in the call graph
+    # and 100% of its callers are SATISFIED (guarded), demote the internal wrapper from MANIFEST_VIOLATED.
+    _node_by_id_cg = {x.node_id: x for x in nodes}
+    _in_callers: dict[str, list[SurfaceNode]] = {}
+    for _src_id, _dst_id in directed_edges:
+        if _src_id != _dst_id and _src_id in _node_by_id_cg and _dst_id in _node_by_id_cg:
+            _in_callers.setdefault(_dst_id, []).append(_node_by_id_cg[_src_id])
+    for n in nodes:
+        if (
+            n.logic_verdict.get("status") != "VIOLATED"
+            or n.context.get("exported")
+            or n.context.get("route")
+            or n.context.get("deeplinks")
+        ):
+            continue
+        _first_line = (n.snippet or "").lstrip().splitlines()[0] if (n.snippet or "").strip() else ""
+        if not re.search(r"\b(?:private|protected)\b", _first_line):
+            continue
+        _viols = list(n.logic_verdict.get("explicit_violations") or ())
+        if not _viols or any(v.startswith("smt_") for v in _viols):
+            continue
+        _callers = _in_callers.get(n.node_id) or []
+        if _callers and all((c.logic_verdict or {}).get("status") == "SATISFIED" for c in _callers):
+            n.logic_verdict["status"] = "SATISFIED"
+            n.logic_verdict["k4_status"] = "SATISFIED"
+            n.logic_verdict["latent_violations"] = list(_viols)
+            n.logic_verdict["explicit_violations"] = []
+            for ob in n.logic_verdict.get("obligations") or ():
+                if ob.get("k3") == "VIOLATED":
+                    ob["k3"] = "SATISFIED"
+            n.logic_verdict["horn_rules_fired"] = [
+                hr for hr in (n.logic_verdict.get("horn_rules_fired") or ()) if "ExplicitSafetyViolation" not in hr
+            ]
+            n.logic_verdict["horn_rules_fired"].append("AllCallersSatisfied(m) ^ PrivateHelper(m) |- CallerGuarded(m)")
+            n.context["disproof_all_callers_satisfied"] = True
+            llr_by_node[n.node_id]["hoare_k3"] = -1.15
+            llr_by_node[n.node_id]["caller_guarded"] = min(float(llr_by_node[n.node_id].get("caller_guarded", 0.0)), -0.65)
+            re_feats = {sig: SIGNAL_PROBS.get(sig, 0.30) for sig in n.signals}
+            n.prior_probability = round(min(noisy_or_probability(re_feats), 0.72), 6)
+
     infeas_llrs, infeas_meta = compute_infeasibility_disproofs(
         source_root,
         rel_files,
