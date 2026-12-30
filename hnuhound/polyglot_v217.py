@@ -249,6 +249,22 @@ def detect_js_cwe88_argument_injection(
     return False
 
 
+def detect_js_code_eval(
+    code: str,
+    *,
+    verified_guards: set[str] | None = None,
+) -> bool:
+    """Detect JS/TS dynamic code compilation/execution (`eval` / `new Function` / `ctor = Function; new ctor(...)`)."""
+    vg = verified_guards or set()
+    if "infeasible_path" in vg or "escape" in vg:
+        return False
+    if "eval_violated" in vg:
+        return True
+    if re.search(r"\b(?:eval|new\s+Function)\s*\(\s*(?!['\"`][^'\"`$]*['\"`]\s*\))[A-Za-z_$]", code):
+        return True
+    return False
+
+
 def detect_electron_weak_postmessage(code: str) -> bool:
     """Detect Electron / DOM `message` listener/handler using weak `e.origin.indexOf/includes` instead of strict equality."""
     has_msg_ctx = bool(
@@ -335,11 +351,20 @@ def _py_ast_dotted(node: ast.AST | None) -> str:
     return ""
 
 
+_PY_STDLIB_CONST_ATTRS: frozenset[str] = frozenset(
+    {"os.devnull", "os.path.devnull", "posixpath.devnull", "ntpath.devnull", "os.sep", "os.altsep", "os.extsep"}
+)
+
+
 def _py_ast_is_literal_const(node: ast.AST | None) -> bool:
     if node is None:
         return True
     if isinstance(node, ast.Constant):
         return True
+    if isinstance(node, ast.Attribute) and _py_ast_dotted(node) in _PY_STDLIB_CONST_ATTRS:
+        return True
+    if isinstance(node, ast.IfExp):
+        return _py_ast_is_literal_const(node.body) and _py_ast_is_literal_const(node.orelse)
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         return all(_py_ast_is_literal_const(e) for e in node.elts)
     if isinstance(node, ast.Dict):
@@ -360,8 +385,31 @@ def _py_ast_is_const_in_env(
         return True
     if isinstance(node, ast.Name):
         return node.id in const_vars
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}:
-        return f"self.{node.attr}" in const_self_fields
+    if isinstance(node, ast.IfExp):
+        return _py_ast_is_const_in_env(node.body, const_vars, const_self_fields) and _py_ast_is_const_in_env(
+            node.orelse, const_vars, const_self_fields
+        )
+    if isinstance(node, ast.Attribute):
+        dn = _py_ast_dotted(node)
+        if dn in _PY_STDLIB_CONST_ATTRS or dn in const_vars or dn in const_self_fields:
+            return True
+        if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}:
+            return f"self.{node.attr}" in const_self_fields
+    if isinstance(node, ast.Subscript):
+        base_dn = _py_ast_dotted(node.value)
+        if base_dn and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, (str, int)):
+            norm_base = f"self.{base_dn.split('.', 1)[1]}" if base_dn.startswith(("self.", "cls.")) else base_dn
+            slot_k = f"{norm_base}.{node.slice.value}"
+            if slot_k in const_vars or slot_k in const_self_fields or norm_base in const_vars:
+                return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "pop"}:
+        base_dn = _py_ast_dotted(node.func.value)
+        if base_dn and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (str, int)):
+            norm_base = f"self.{base_dn.split('.', 1)[1]}" if base_dn.startswith(("self.", "cls.")) else base_dn
+            slot_k = f"{norm_base}.{node.args[0].value}"
+            default_ok = len(node.args) < 2 or _py_ast_is_const_in_env(node.args[1], const_vars, const_self_fields)
+            if default_ok and (slot_k in const_vars or slot_k in const_self_fields or norm_base in const_vars):
+                return True
     if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         return all(_py_ast_is_const_in_env(e, const_vars, const_self_fields) for e in node.elts)
     if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
@@ -423,52 +471,218 @@ def _collect_py_ast_const_and_sandbox_env(
         else:
             roots.append(st)
 
-    for node in ast.walk(ast.Module(body=roots, type_ignores=[])):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            val = node.value
-            targets = node.targets if isinstance(node, ast.Assign) else ([node.target] if node.target else [])
-            for tgt in targets:
+    def _blk_exits(stmts_b: list[ast.AST]) -> bool:
+        return bool(stmts_b) and isinstance(stmts_b[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
+
+    def _eval_const_block(stmts_b: list[ast.AST], cur_consts: set[str], cur_defined: set[str]) -> tuple[set[str], set[str]]:
+        c_env = set(cur_consts)
+        d_env = set(cur_defined)
+
+        def _assign_dict_slots(base_name: str, dict_val: ast.AST | None) -> None:
+            for existing in [x for x in c_env if x.startswith(base_name + ".")]:
+                c_env.discard(existing)
+            if isinstance(dict_val, ast.Dict):
+                for dk, dv in zip(dict_val.keys, dict_val.values):
+                    if dk is None and isinstance(dv, ast.Name):
+                        src_d = dv.id
+                        for sk in [x for x in list(c_env) if x.startswith(src_d + ".")]:
+                            sub_k = sk[len(src_d) + 1 :]
+                            c_env.add(f"{base_name}.{sub_k}")
+                            d_env.add(f"{base_name}.{sub_k}")
+                    elif isinstance(dk, ast.Constant) and isinstance(dk.value, (str, int)):
+                        slot = f"{base_name}.{dk.value}"
+                        d_env.add(slot)
+                        if _py_ast_is_const_in_env(dv, c_env, const_self_fields):
+                            c_env.add(slot)
+                        else:
+                            c_env.discard(slot)
+            elif isinstance(dict_val, ast.Call) and _py_ast_dotted(dict_val.func) == "dict" and not dict_val.args:
+                for kw in dict_val.keywords:
+                    if kw.arg:
+                        slot = f"{base_name}.{kw.arg}"
+                        d_env.add(slot)
+                        if _py_ast_is_const_in_env(kw.value, c_env, const_self_fields):
+                            c_env.add(slot)
+                        else:
+                            c_env.discard(slot)
+
+        for node in stmts_b:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                val = node.value
+                targets = node.targets if isinstance(node, ast.Assign) else ([node.target] if node.target else [])
+                for tgt in targets:
+                    if isinstance(tgt, ast.Name):
+                        vname = tgt.id
+                        d_env.add(vname)
+                        if val is not None and _is_sandboxed_jinja_env_call(val):
+                            sandboxed_env_vars.add(vname)
+                        elif isinstance(val, ast.Call) and _py_ast_dotted(val.func).rsplit(".", 1)[-1] == "Environment":
+                            unsandboxed_env_vars.add(vname)
+                        _assign_dict_slots(vname, val)
+                        if isinstance(val, ast.Name):
+                            for sk in [x for x in list(c_env) if x.startswith(val.id + ".")]:
+                                sub_k = sk[len(val.id) + 1 :]
+                                c_env.add(f"{vname}.{sub_k}")
+                                d_env.add(f"{vname}.{sub_k}")
+                        if val is not None and _py_ast_is_const_in_env(val, c_env, const_self_fields):
+                            c_env.add(vname)
+                        else:
+                            c_env.discard(vname)
+                    elif isinstance(tgt, ast.Subscript):
+                        b_dn = _py_ast_dotted(tgt.value)
+                        if b_dn:
+                            nb = f"self.{b_dn.split('.', 1)[1]}" if b_dn.startswith(("self.", "cls.")) else b_dn
+                            if isinstance(tgt.slice, ast.Constant) and isinstance(tgt.slice.value, (str, int)):
+                                slot = f"{nb}.{tgt.slice.value}"
+                                d_env.add(slot)
+                                if val is not None and _py_ast_is_const_in_env(val, c_env, const_self_fields):
+                                    c_env.add(slot)
+                                    if not (val is not None and _py_ast_is_const_in_env(val, c_env, const_self_fields)):
+                                        c_env.discard(nb)
+                                else:
+                                    c_env.discard(slot)
+                                    c_env.discard(nb)
+                            else:
+                                c_env.discard(nb)
+                                for sk in [x for x in list(c_env) if x.startswith(nb + ".")]:
+                                    c_env.discard(sk)
+                    elif isinstance(tgt, ast.Attribute):
+                        dn_t = _py_ast_dotted(tgt)
+                        if isinstance(tgt.value, ast.Name) and tgt.value.id in {"self", "cls"}:
+                            fkey = f"self.{tgt.attr}"
+                            if val is not None and _is_sandboxed_jinja_env_call(val):
+                                sandboxed_env_vars.add(fkey)
+                            elif isinstance(val, ast.Call) and _py_ast_dotted(val.func).rsplit(".", 1)[-1] == "Environment":
+                                unsandboxed_env_vars.add(fkey)
+                            if val is not None and not _py_ast_is_const_in_env(val, c_env, const_self_fields):
+                                const_self_fields.discard(fkey)
+                        elif dn_t:
+                            d_env.add(dn_t)
+                            if val is not None and _py_ast_is_const_in_env(val, c_env, const_self_fields):
+                                c_env.add(dn_t)
+                            else:
+                                c_env.discard(dn_t)
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name):
+                    vname = node.target.id
+                    d_env.add(vname)
+                    if not (vname in c_env and _py_ast_is_const_in_env(node.value, c_env, const_self_fields)):
+                        c_env.discard(vname)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
+                b_dn = _py_ast_dotted(node.value.func.value)
+                m_attr = node.value.func.attr
+                if b_dn and m_attr == "update":
+                    if node.value.args and isinstance(node.value.args[0], ast.Dict):
+                        for dk, dv in zip(node.value.args[0].keys, node.value.args[0].values):
+                            if isinstance(dk, ast.Constant) and isinstance(dk.value, (str, int)):
+                                slot = f"{b_dn}.{dk.value}"
+                                d_env.add(slot)
+                                if _py_ast_is_const_in_env(dv, c_env, const_self_fields):
+                                    c_env.add(slot)
+                                else:
+                                    c_env.discard(slot)
+                                    c_env.discard(b_dn)
+                            else:
+                                c_env.discard(b_dn)
+                                for sk in [x for x in list(c_env) if x.startswith(b_dn + ".")]:
+                                    c_env.discard(sk)
+                    elif node.value.args:
+                        c_env.discard(b_dn)
+                        for sk in [x for x in list(c_env) if x.startswith(b_dn + ".")]:
+                            c_env.discard(sk)
+                    for kw in node.value.keywords:
+                        if kw.arg:
+                            slot = f"{b_dn}.{kw.arg}"
+                            d_env.add(slot)
+                            if _py_ast_is_const_in_env(kw.value, c_env, const_self_fields):
+                                c_env.add(slot)
+                            else:
+                                c_env.discard(slot)
+                                c_env.discard(b_dn)
+            elif isinstance(node, ast.If):
+                t_ex = _blk_exits(node.body)
+                e_ex = bool(node.orelse) and _blk_exits(node.orelse)
+                c_then, d_then = _eval_const_block(node.body, c_env, d_env)
+                c_else, d_else = _eval_const_block(node.orelse, c_env, d_env) if node.orelse else (set(c_env), set(d_env))
+                live_pairs: list[tuple[set[str], set[str]]] = []
+                if not t_ex:
+                    live_pairs.append((c_then, d_then))
+                if not e_ex:
+                    live_pairs.append((c_else, d_else))
+                if len(live_pairs) == 1:
+                    c_env, d_env = live_pairs[0]
+                elif len(live_pairs) == 2:
+                    (c1, d1), (c2, d2) = live_pairs
+                    d_union = d1 | d2
+                    joined_c: set[str] = set()
+                    for v in d_union:
+                        v_ok_1 = (v in c1) or (v not in d1)
+                        v_ok_2 = (v in c2) or (v not in d2)
+                        if v_ok_1 and v_ok_2 and ((v in c1) or (v in c2)):
+                            joined_c.add(v)
+                    c_env, d_env = joined_c, d_union
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                it = node.iter
+                tgt = node.target
                 if isinstance(tgt, ast.Name):
-                    vname = tgt.id
-                    if val is not None and _is_sandboxed_jinja_env_call(val):
-                        sandboxed_env_vars.add(vname)
-                    elif isinstance(val, ast.Call) and _py_ast_dotted(val.func).rsplit(".", 1)[-1] == "Environment":
-                        unsandboxed_env_vars.add(vname)
-                    if val is not None and _py_ast_is_literal_const(val) and vname not in tainted_reassigned:
-                        const_vars.add(vname)
+                    d_env.add(tgt.id)
+                    if _py_ast_is_const_in_env(it, c_env, const_self_fields):
+                        c_env.add(tgt.id)
                     else:
-                        const_vars.discard(vname)
-                        tainted_reassigned.add(vname)
-                elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in {"self", "cls"}:
-                    fkey = f"self.{tgt.attr}"
-                    if val is not None and _is_sandboxed_jinja_env_call(val):
-                        sandboxed_env_vars.add(fkey)
-                    elif isinstance(val, ast.Call) and _py_ast_dotted(val.func).rsplit(".", 1)[-1] == "Environment":
-                        unsandboxed_env_vars.add(fkey)
-                    if val is not None and not _py_ast_is_literal_const(val) and fkey not in const_self_fields:
-                        const_self_fields.discard(fkey)
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            const_vars.discard(node.target.id)
-            tainted_reassigned.add(node.target.id)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            it = node.iter
-            tgt = node.target
-            if isinstance(tgt, ast.Name) and _py_ast_is_literal_const(it):
-                if tgt.id not in tainted_reassigned:
-                    const_vars.add(tgt.id)
-            elif (
-                isinstance(tgt, (ast.Tuple, ast.List))
-                and isinstance(it, (ast.Tuple, ast.List, ast.Set))
-                and it.elts
-                and all(isinstance(row, (ast.Tuple, ast.List)) for row in it.elts)
-            ):
-                for slot_idx, slot_tgt in enumerate(tgt.elts):
-                    if isinstance(slot_tgt, ast.Name) and slot_tgt.id not in tainted_reassigned:
-                        if all(
-                            slot_idx < len(row.elts) and _py_ast_is_literal_const(row.elts[slot_idx])
-                            for row in it.elts
-                        ):
-                            const_vars.add(slot_tgt.id)
+                        c_env.discard(tgt.id)
+                elif (
+                    isinstance(tgt, (ast.Tuple, ast.List))
+                    and isinstance(it, (ast.Tuple, ast.List, ast.Set))
+                    and it.elts
+                    and all(isinstance(row, (ast.Tuple, ast.List)) for row in it.elts)
+                ):
+                    for slot_idx, slot_tgt in enumerate(tgt.elts):
+                        if isinstance(slot_tgt, ast.Name):
+                            d_env.add(slot_tgt.id)
+                            if all(
+                                slot_idx < len(row.elts) and _py_ast_is_const_in_env(row.elts[slot_idx], c_env, const_self_fields)
+                                for row in it.elts
+                            ):
+                                c_env.add(slot_tgt.id)
+                            else:
+                                c_env.discard(slot_tgt.id)
+                c_body, d_body = _eval_const_block(node.body, c_env, d_env)
+                # Loop body runs >=0 times: keep only constants invariant across entry & loop body
+                c_env = {v for v in (c_env | c_body) if ((v in c_env or v not in d_env) and (v in c_body or v not in d_body))}
+                d_env |= d_body
+            elif isinstance(node, (ast.While, ast.With, ast.AsyncWith)):
+                c_body, d_body = _eval_const_block(node.body, c_env, d_env)
+                if isinstance(node, ast.While):
+                    c_env = {v for v in (c_env | c_body) if ((v in c_env or v not in d_env) and (v in c_body or v not in d_body))}
+                    d_env |= d_body
+                else:
+                    c_env, d_env = c_body, d_body
+            elif isinstance(node, ast.Try):
+                c_try, d_try = _eval_const_block(node.body, c_env, d_env)
+                live_t: list[tuple[set[str], set[str]]] = []
+                if not _blk_exits(node.body):
+                    live_t.append((c_try, d_try))
+                for h in node.handlers:
+                    c_h, d_h = _eval_const_block(h.body, c_env, d_env)
+                    if not _blk_exits(h.body):
+                        live_t.append((c_h, d_h))
+                if live_t:
+                    d_u = set().union(*(d for _, d in live_t))
+                    c_u = {
+                        v for v in d_u
+                        if any(v in c for c, _ in live_t) and all((v in c or v not in d) for c, d in live_t)
+                    }
+                    c_env, d_env = c_u, d_u
+                if node.finalbody:
+                    c_env, d_env = _eval_const_block(node.finalbody, c_env, d_env)
+        return c_env, d_env
+
+    init_defined: set[str] = set(const_vars)
+    for st in tree.body:
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for a_obj in [*st.args.posonlyargs, *st.args.args, *st.args.kwonlyargs]:
+                init_defined.add(a_obj.arg)
+    const_vars, _ = _eval_const_block(roots, const_vars, init_defined)
 
     return const_vars, const_self_fields, sandboxed_env_vars, unsandboxed_env_vars
 
@@ -837,7 +1051,7 @@ def detect_python_k3_violations(
                 viols.append("python_ssti_template_injection")
 
     # 3. CWE-78 Command Injection (`shell=True` or `os.system`/`os.popen` with non-literal)
-    if "command_exec" in signals and not has_escape_guard and not re.search(r"\bshlex\.quote\s*\(", code):
+    if "command_exec" in signals and not has_escape_guard and (verified_guards is not None or not re.search(r"\bshlex\.quote\s*\(", code)):
         if re.search(r"\bos\.(?:system|popen)\s*\(\s*(?!['\"][^'\"]*['\"]\s*\))", code):
             viols.append("python_shell_command_exec")
         elif re.search(r"\bsubprocess\.\w+\s*\([^)]*\bshell\s*=\s*True\b", code, re.DOTALL):

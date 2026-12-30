@@ -1186,6 +1186,308 @@ module.exports = { jsCorrelatedDeadBranch, jsReassignedLiveBranch };
                 self.assertEqual(by_name[vuln_fn].logic_verdict["status"], "VIOLATED", msg=vuln_fn)
                 self.assertEqual(by_name[vuln_fn].logic_verdict["k4_status"], "MANIFEST_VIOLATED", msg=vuln_fn)
 
+    def test_python_intraprocedural_phi_join_weak_update_and_ternary_guard_intersection(self) -> None:
+        """Verify structured _BranchStmt phi-join prevents partial-branch const/guard leaks while proving exhaustive branches."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "py_phi"
+            root.mkdir(parents=True)
+
+            (root / "phi_cases.py").write_text(
+                """
+import os
+import shlex
+
+def assert_safe_relpath(p: str) -> None:
+    if not p.startswith("/srv/allowed/"):
+        raise ValueError("outside allowed root")
+
+def partial_const_overwrite_vuln(user_cmd: str, use_safe: bool):
+    cmd = user_cmd
+    if use_safe:
+        cmd = "echo safe"
+    return os.system(cmd)
+
+def partial_branch_guard_leak_vuln(user_path: str, strict_mode: bool):
+    if strict_mode:
+        assert_safe_relpath(user_path)
+    return open(user_path, "rb")
+
+@app.get('/read')
+def api_read_file(user_path: str, strict_mode: bool):
+    return partial_branch_guard_leak_vuln(user_path, strict_mode)
+
+def exhaustive_branches_satisfied(user_cmd: str, mode: str):
+    if mode == "ping":
+        cmd = "echo pong"
+    elif mode == "quoted":
+        cmd = f"echo {shlex.quote(user_cmd)}"
+    else:
+        raise ValueError("unsupported mode")
+    return os.system(cmd)
+
+def ternary_partial_quote_vuln(user_cmd: str, quote_it: bool):
+    cmd = shlex.quote(user_cmd) if quote_it else user_cmd
+    return os.system(f"echo {cmd}")
+
+def ternary_safe_fallback_and_devnull_satisfied(user_cmd: str, quote_it: bool):
+    cmd = shlex.quote(user_cmd) if quote_it else "noop"
+    with open(os.devnull, "wb") as sink_null:
+        sink_null.write(b"ok")
+    return os.system(f"echo {cmd}")
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            for vuln_fn in (
+                "partial_const_overwrite_vuln",
+                "partial_branch_guard_leak_vuln",
+                "ternary_partial_quote_vuln",
+            ):
+                self.assertEqual(by_name[vuln_fn].logic_verdict["k4_status"], "MANIFEST_VIOLATED", msg=vuln_fn)
+
+            for safe_fn in (
+                "exhaustive_branches_satisfied",
+                "ternary_safe_fallback_and_devnull_satisfied",
+            ):
+                self.assertEqual(by_name[safe_fn].logic_verdict["k4_status"], "SATISFIED", msg=safe_fn)
+
+    def test_python_key_sensitive_dict_literals_spread_update_and_dynamic_weak_update(self) -> None:
+        """Verify per-key dictionary tracking (`d['k']`, `d.get('k')`, `{**d, 'k': 'lit'}`, and dynamic `d[dyn_k]` weak updates)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "py_dict_slots"
+            root.mkdir(parents=True)
+
+            (root / "dict_flows.py").write_text(
+                """
+import os
+import shlex
+
+def dict_safe_and_escaped_keys_satisfied(raw_input: str):
+    cfg = {
+        "static_cmd": "uname -s",
+        "escaped_cmd": shlex.quote(raw_input),
+        "raw_cmd": raw_input,
+    }
+    os.system(cfg["static_cmd"])
+    return os.system(f"echo {cfg.get('escaped_cmd', 'default')}")
+
+def dict_tainted_sibling_key_violated(raw_input: str):
+    cfg = {
+        "static_cmd": "uname -s",
+        "raw_cmd": raw_input,
+    }
+    return os.system(cfg["raw_cmd"])
+
+def dict_spread_override_disproves_tainted_key(raw_input: str):
+    base = {"cmd": raw_input, "label": "job"}
+    overridden = {**base, "cmd": "echo fixed"}
+    return os.system(overridden["cmd"])
+
+def dict_dynamic_key_weak_update_taints_tracked_slot(dyn_k: str, raw_input: str):
+    cfg = {"cmd": "echo clean"}
+    cfg[dyn_k] = raw_input
+    return os.system(cfg["cmd"])
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = run_preprocess(root, use_git_churn=False)
+            by_name = {n.method_name: n for n in res["nodes"]}
+
+            self.assertEqual(by_name["dict_safe_and_escaped_keys_satisfied"].logic_verdict["k4_status"], "SATISFIED")
+            self.assertEqual(by_name["dict_spread_override_disproves_tainted_key"].logic_verdict["k4_status"], "SATISFIED")
+            self.assertEqual(by_name["dict_tainted_sibling_key_violated"].logic_verdict["k4_status"], "MANIFEST_VIOLATED")
+            self.assertEqual(by_name["dict_dynamic_key_weak_update_taints_tracked_slot"].logic_verdict["k4_status"], "MANIFEST_VIOLATED")
+
+    def test_js_phi_join_multiline_object_destructuring_es5_proto_eval_and_provenance_latent(self) -> None:
+        """Verify JS phi-joins, multi-line object literals/destructuring, ES5 prototype options eval (CVE-2022-29078), and provenance-guided latent stratification."""
+        with tempfile.TemporaryDirectory() as td:
+            vuln_dir = Path(td) / "js_step2_vuln"
+            safe_dir = Path(td) / "js_step2_safe"
+            vuln_dir.mkdir(parents=True)
+            safe_dir.mkdir(parents=True)
+
+            (vuln_dir / "flows.js").write_text(
+                """
+const { execSync } = require('child_process');
+
+function partialIfConstOverwriteVuln(userCmd, flag) {
+  let cmd = `sh -c ${userCmd}`;
+  if (flag) {
+    cmd = 'ls -la';
+  }
+  return execSync(cmd);
+}
+
+function exhaustiveIfElseSatisfied(userCmd, flag) {
+  let cmd;
+  if (flag) {
+    cmd = 'ls -la';
+  } else {
+    cmd = shellEscape(userCmd);
+  }
+  return execSync(cmd);
+}
+
+function destructuredSafeAndSpreadSatisfied(raw) {
+  const cfg = {
+    safeCmd: 'whoami',
+    cleanCmd: shellEscape(raw),
+    badCmd: raw
+  };
+  const { safeCmd, cleanCmd } = cfg;
+  const fixed = { ...cfg, badCmd: 'id' };
+  execSync(safeCmd);
+  execSync(fixed.badCmd);
+  return execSync(cleanCmd);
+}
+
+function destructuredTaintedAliasVuln(raw) {
+  const cfg = {
+    safeCmd: 'whoami',
+    badCmd: `sh -c ${raw}`
+  };
+  const { badCmd: aliasedDanger } = cfg;
+  return execSync(aliasedDanger);
+}
+
+function internalIwHelper(iface) {
+  return execSync(`iw dev ${iface} scan`);
+}
+
+function listWifiNetworks(callback) {
+  const probedIface = getLocalAdapterName();
+  const out = internalIwHelper(probedIface);
+  return callback ? callback(out) : out;
+}
+
+app.post('/exec', (req, res) => {
+  partialIfConstOverwriteVuln(req.body.cmd, req.body.flag);
+  exhaustiveIfElseSatisfied(req.body.cmd, req.body.flag);
+  destructuredSafeAndSpreadSatisfied(req.body.raw);
+  destructuredTaintedAliasVuln(req.body.raw);
+});
+
+module.exports = {
+  partialIfConstOverwriteVuln,
+  exhaustiveIfElseSatisfied,
+  destructuredSafeAndSpreadSatisfied,
+  destructuredTaintedAliasVuln,
+  listWifiNetworks
+};
+""".strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # CVE-2022-29078 style ES5 prototype compiler: unpatched (guards outputFunctionName only, forgets localsName) vs patched
+            es5_common_head = """
+var _JS_IDENTIFIER = /^[a-zA-Z_$][0-9a-zA-Z_$]*$/;
+
+function MiniTemplate(text, opts) {
+  this.templateText = text;
+  this.source = '';
+  var options = {};
+  options.outputFunctionName = opts.outputFunctionName;
+  options.localsName = opts.localsName || 'locals';
+  options.filename = opts.filename;
+  options.async = opts.async;
+  this.opts = options;
+}
+"""
+            (vuln_dir / "compiler.js").write_text(
+                (
+                    es5_common_head
+                    + """
+MiniTemplate.prototype = {
+  compile: function () {
+    var opts = this.opts;
+    var prepended = '';
+    var ctor;
+    var sanitizedFilename = opts.filename ? JSON.stringify(opts.filename) : 'undefined';
+    if (!this.source) {
+      if (opts.outputFunctionName) {
+        prepended += '  var ' + opts.outputFunctionName + ' = __append;\\n';
+      }
+      this.source = prepended + this.source;
+    }
+    var src = 'var __f = ' + sanitizedFilename + ';\\n' + this.source;
+    if (opts.async) {
+      ctor = (new Function('return (async function(){}).constructor;'))();
+    } else {
+      ctor = Function;
+    }
+    return new ctor(opts.localsName + ', escapeFn', src);
+  }
+};
+exports.MiniTemplate = MiniTemplate;
+"""
+                ).strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            (safe_dir / "compiler.js").write_text(
+                (
+                    es5_common_head
+                    + """
+MiniTemplate.prototype = {
+  compile: function () {
+    var opts = this.opts;
+    var prepended = '';
+    var ctor;
+    var sanitizedFilename = opts.filename ? JSON.stringify(opts.filename) : 'undefined';
+    if (!this.source) {
+      if (opts.outputFunctionName) {
+        if (!_JS_IDENTIFIER.test(opts.outputFunctionName)) {
+          throw new Error('outputFunctionName is not a valid JS identifier.');
+        }
+        prepended += '  var ' + opts.outputFunctionName + ' = __append;\\n';
+      }
+      if (opts.localsName && !_JS_IDENTIFIER.test(opts.localsName)) {
+        throw new Error('localsName is not a valid JS identifier.');
+      }
+      this.source = prepended + this.source;
+    }
+    var src = 'var __f = ' + sanitizedFilename + ';\\n' + this.source;
+    if (opts.async) {
+      ctor = (new Function('return (async function(){}).constructor;'))();
+    } else {
+      ctor = Function;
+    }
+    return new ctor(opts.localsName + ', escapeFn', src);
+  }
+};
+exports.MiniTemplate = MiniTemplate;
+"""
+                ).strip()
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res_v = run_preprocess(vuln_dir, use_git_churn=False)
+            by_v = {f"{n.class_name}::{n.method_name}": n for n in res_v["nodes"]}
+
+            self.assertEqual(by_v["flows::partialIfConstOverwriteVuln"].logic_verdict["k4_status"], "MANIFEST_VIOLATED")
+            self.assertEqual(by_v["flows::exhaustiveIfElseSatisfied"].logic_verdict["k4_status"], "SATISFIED")
+            self.assertEqual(by_v["flows::destructuredSafeAndSpreadSatisfied"].logic_verdict["k4_status"], "SATISFIED")
+            self.assertEqual(by_v["flows::destructuredTaintedAliasVuln"].logic_verdict["k4_status"], "MANIFEST_VIOLATED")
+            # Unexported helper called only with zero-provenance local adapter variable stays LATENT_VIOLATED
+            self.assertEqual(by_v["flows::internalIwHelper"].logic_verdict["k4_status"], "LATENT_VIOLATED")
+            # Unpatched ES5 prototype compile -> MANIFEST_VIOLATED (js_code_eval)
+            self.assertEqual(by_v["MiniTemplate::compile"].logic_verdict["k4_status"], "MANIFEST_VIOLATED")
+            self.assertIn("js_code_eval", by_v["MiniTemplate::compile"].logic_verdict["explicit_violations"])
+
+            res_s = run_preprocess(safe_dir, use_git_churn=False)
+            by_s = {f"{n.class_name}::{n.method_name}": n for n in res_s["nodes"]}
+            self.assertEqual(by_s["MiniTemplate::compile"].logic_verdict["k4_status"], "SATISFIED")
+            self.assertEqual(by_s["MiniTemplate::compile"].logic_verdict["explicit_violations"], [])
+
 
 if __name__ == "__main__":
 

@@ -159,7 +159,40 @@ class _RaiseStmt:
     line: int
 
 
-_Stmt = _AssignStmt | _GuardStmt | _CallStmt | _SinkStmt | _ReturnStmt | _RaiseStmt
+@dataclass(slots=True)
+class _BranchStmt:
+    line: int
+    then_stmts: list["_Stmt"] = field(default_factory=list)
+    else_stmts: list["_Stmt"] = field(default_factory=list)
+    then_exits: bool = False
+    else_exits: bool = False
+    idempotent_lazy_init: bool = False
+
+
+_Stmt = _AssignStmt | _GuardStmt | _CallStmt | _SinkStmt | _ReturnStmt | _RaiseStmt | _BranchStmt
+
+
+def _iter_all_stmts(stmts: list[_Stmt]):
+    for st in stmts:
+        yield st
+        if isinstance(st, _BranchStmt):
+            yield from _iter_all_stmts(st.then_stmts)
+            yield from _iter_all_stmts(st.else_stmts)
+
+
+def _iter_all_calls_in_stmts(stmts: list[_Stmt]):
+    for st in _iter_all_stmts(stmts):
+        if isinstance(st, _AssignStmt):
+            yield from st.calls
+        elif isinstance(st, _GuardStmt):
+            for c, _ in st.guard_calls:
+                yield c
+        elif isinstance(st, _CallStmt):
+            yield st.call
+        elif isinstance(st, _SinkStmt):
+            yield from st.inline_calls
+        elif isinstance(st, _ReturnStmt):
+            yield from st.ret_calls
 
 
 _CWE88_SENSITIVE_BINS: frozenset[str] = frozenset(
@@ -373,7 +406,7 @@ _PY_TAINT_ATTR_CHAINS: frozenset[str] = frozenset(
         "request.args", "request.form", "request.json", "request.data", "request.values",
         "request.cookies", "request.headers", "request.files", "request.GET", "request.POST",
         "request.query_params", "request.path_params", "req.query", "req.body", "req.params",
-        "sys.argv", "os.environ",
+        "sys.argv",
     }
 )
 
@@ -407,31 +440,165 @@ def _py_dotted_name(node: ast.AST) -> str:
     return ""
 
 
+_PY_STDLIB_CONST_ATTRS: frozenset[str] = frozenset(
+    {
+        "os.devnull", "os.sep", "os.altsep", "os.extsep", "os.pathsep", "os.linesep", "os.curdir", "os.pardir",
+        "osp.devnull", "osp.sep", "posixpath.sep", "ntpath.sep", "sys.platform", "sys.executable",
+        "string.ascii_letters", "string.ascii_lowercase", "string.ascii_uppercase", "string.digits", "string.hexdigits",
+    }
+)
+
+_PY_BUILTIN_TYPE_OR_MOD_NAMES: frozenset[str] = frozenset(
+    {
+        "str", "int", "float", "bool", "bytes", "list", "tuple", "set", "dict", "frozenset",
+        "len", "repr", "ord", "chr", "hex", "oct", "bin", "min", "max", "sum", "sorted", "reversed",
+        "enumerate", "zip", "map", "filter", "any", "all", "isinstance", "issubclass", "getattr", "hasattr",
+        "os", "osp", "sys", "re", "json", "math", "shlex", "pipes", "html", "markupsafe", "cgi",
+        "posixpath", "ntpath", "pathlib", "Path", "urllib", "uuid", "UUID", "werkzeug",
+    }
+)
+
+
+def _py_static_key_str(node: ast.AST | None, local_str_consts: dict[str, str] | None = None) -> str | None:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str) and node.value and "." not in node.value:
+            return node.value
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return str(node.value)
+    if isinstance(node, ast.Name) and local_str_consts and node.id in local_str_consts:
+        kv = local_str_consts[node.id]
+        if kv and "." not in kv:
+            return kv
+    return None
+
+
+def _py_access_path(node: ast.AST | None, local_str_consts: dict[str, str] | None = None) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, ast.Name):
+        if node.id in {"self", "cls"}:
+            return "self"
+        return node.id
+    if isinstance(node, ast.Attribute):
+        dn = _py_dotted_name(node)
+        if dn in _PY_STDLIB_CONST_ATTRS:
+            return ""
+        base = _py_access_path(node.value, local_str_consts)
+        if base:
+            return f"{base}.{node.attr}"
+    if isinstance(node, ast.Subscript):
+        base = _py_access_path(node.value, local_str_consts)
+        k = _py_static_key_str(node.slice, local_str_consts)
+        if base and k is not None:
+            return f"{base}.{k}"
+    return ""
+
+
 def _py_is_const_node(node: ast.AST | None) -> bool:
     if node is None:
         return True
     if isinstance(node, ast.Constant):
         return True
+    if isinstance(node, ast.Attribute) and _py_dotted_name(node) in _PY_STDLIB_CONST_ATTRS:
+        return True
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         return all(_py_is_const_node(e) for e in node.elts)
     if isinstance(node, ast.Dict):
-        return all(_py_is_const_node(k) and _py_is_const_node(v) for k, v in zip(node.keys, node.values))
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return all((k is not None and _py_is_const_node(k)) and _py_is_const_node(v) for k, v in zip(node.keys, node.values))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd, ast.Not)):
         return _py_is_const_node(node.operand)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
         return _py_is_const_node(node.left) and _py_is_const_node(node.right)
+    if isinstance(node, ast.IfExp):
+        return _py_is_const_node(node.body) and _py_is_const_node(node.orelse)
+    if isinstance(node, ast.JoinedStr):
+        return all(
+            isinstance(v, ast.Constant) or (isinstance(v, ast.FormattedValue) and _py_is_const_node(v.value))
+            for v in node.values
+        )
     return False
 
 
-def _py_collect_names(node: ast.AST | None) -> set[str]:
+def _py_is_direct_inline_sanitizer_call(call_node: ast.Call) -> set[str]:
+    fn = _py_dotted_name(call_node.func)
+    bare = fn.rsplit(".", 1)[-1]
+    if fn in {"int", "float", "bool", "uuid.UUID", "UUID"}:
+        return {"escape", "path", "host", "opt_nodash"}
+    if bare in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
+        return {"escape", "ssti_sandbox"}
+    if fn in {"shlex.quote", "pipes.quote", "html.escape", "markupsafe.escape", "cgi.escape", "json.dumps"}:
+        return {"escape"}
+    if fn in {"os.path.basename", "posixpath.basename", "ntpath.basename", "werkzeug.utils.secure_filename", "secure_filename"}:
+        return {"path"}
+    if fn in {"os.path.realpath", "os.path.abspath"} or bare in {"resolve", "realpath"}:
+        return {"opt_nodash", "opt_path_anchored"}
+    if fn in {"os.path.join", "posixpath.join"} and call_node.args:
+        a0 = call_node.args[0]
+        if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and a0.value.startswith(("/", "./")):
+            return {"opt_nodash", "opt_path_anchored"}
+    return set()
+
+
+def _py_collect_names(
+    node: ast.AST | None,
+    local_str_consts: dict[str, str] | None = None,
+    *,
+    skip_inline_sanitized_subtrees: bool = False,
+) -> set[str]:
     if node is None:
         return set()
     out: set[str] = set()
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id in {"self", "cls"}:
-            out.add(f"self.{sub.attr}")
-        elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in {"self", "cls"}:
-            out.add(sub.id)
+
+    def _visit(n: ast.AST | None) -> None:
+        if n is None or _py_is_const_node(n):
+            return
+        if isinstance(n, ast.Call):
+            if skip_inline_sanitized_subtrees and _py_is_direct_inline_sanitizer_call(n):
+                return
+            # Key-sensitive `d.get("k"[, default])` / `d.pop("k"[, default])`
+            if isinstance(n.func, ast.Attribute) and n.func.attr in {"get", "pop"} and n.args:
+                base_ap = _py_access_path(n.func.value, local_str_consts)
+                k_lit = _py_static_key_str(n.args[0], local_str_consts)
+                if base_ap and base_ap not in _PY_BUILTIN_TYPE_OR_MOD_NAMES and k_lit is not None:
+                    out.add(f"{base_ap}.{k_lit}")
+                    if len(n.args) >= 2:
+                        _visit(n.args[1])
+                    return
+            # Do NOT add callee function identifier itself (`shlex.quote(x)` -> only `x`, or `s.strip()` -> receiver `s`)
+            if isinstance(n.func, ast.Attribute):
+                recv_dn = _py_dotted_name(n.func.value)
+                if recv_dn and recv_dn not in _PY_BUILTIN_TYPE_OR_MOD_NAMES and not recv_dn.startswith(("os.", "urllib.", "werkzeug.")):
+                    _visit(n.func.value)
+            for a in n.args:
+                _visit(a)
+            for kw in n.keywords:
+                _visit(kw.value)
+            return
+        if isinstance(n, ast.Subscript):
+            ap = _py_access_path(n, local_str_consts)
+            if ap:
+                out.add(ap)
+                return
+            _visit(n.value)
+            _visit(n.slice)
+            return
+        if isinstance(n, ast.Attribute):
+            if _py_dotted_name(n) in _PY_STDLIB_CONST_ATTRS:
+                return
+            ap = _py_access_path(n, local_str_consts)
+            if ap and ap.split(".", 1)[0] not in _PY_BUILTIN_TYPE_OR_MOD_NAMES:
+                out.add(ap)
+                return
+            _visit(n.value)
+            return
+        if isinstance(n, ast.Name):
+            if isinstance(n.ctx, ast.Load) and n.id not in {"self", "cls"} and n.id not in _PY_BUILTIN_TYPE_OR_MOD_NAMES:
+                out.add(n.id)
+            return
+        for child in ast.iter_child_nodes(n):
+            _visit(child)
+
+    _visit(node)
     return out
 
 
@@ -445,7 +612,7 @@ def _py_expr_has_taint_source(node: ast.AST | None) -> bool:
                 return True
         elif isinstance(sub, ast.Call):
             fn = _py_dotted_name(sub.func)
-            if fn in {"input", "os.getenv", "os.environ.get", "flask.request.get_json", "request.get_json"}:
+            if fn in {"input", "flask.request.get_json", "request.get_json"}:
                 return True
             if any(fn.startswith(tc + ".") for tc in _PY_TAINT_ATTR_CHAINS):
                 return True
@@ -482,41 +649,62 @@ def _py_expr_is_anchored_path_prefix(node: ast.AST | None) -> bool:
     return False
 
 
+def _py_expr_effective_inline_guards(node: ast.AST | None) -> set[str] | None:
+    """Sound recursive guard evaluation on an AST expression (`None` represents constant TOP_G)."""
+    if node is None or _py_is_const_node(node):
+        return None
+    if isinstance(node, ast.Call):
+        direct = _py_is_direct_inline_sanitizer_call(node)
+        if direct:
+            return set(direct)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"strip", "lstrip", "rstrip", "lower", "upper", "encode", "decode"}:
+            return _py_expr_effective_inline_guards(node.func.value)
+        return set()
+    if isinstance(node, ast.IfExp):
+        g1 = _py_expr_effective_inline_guards(node.body)
+        g2 = _py_expr_effective_inline_guards(node.orelse)
+        if g1 is None:
+            return g2
+        if g2 is None:
+            return g1
+        return g1 & g2
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        g1 = _py_expr_effective_inline_guards(node.left)
+        g2 = _py_expr_effective_inline_guards(node.right)
+        res = g2 if g1 is None else (g1 if g2 is None else (g1 & g2))
+        if _py_expr_is_anchored_path_prefix(node):
+            res = set(res or set()) | {"opt_nodash", "opt_path_anchored"}
+        return res
+    if isinstance(node, ast.JoinedStr):
+        inter: set[str] | None = None
+        for v in node.values:
+            if isinstance(v, ast.FormattedValue):
+                gv = _py_expr_effective_inline_guards(v.value)
+                if gv is not None:
+                    inter = set(gv) if inter is None else (inter & gv)
+        if _py_expr_is_anchored_path_prefix(node):
+            inter = set(inter or set()) | {"opt_nodash", "opt_path_anchored"}
+        return inter
+    return set()
+
+
 def _py_inline_sanitizer_guards(node: ast.AST | None) -> tuple[set[str], set[str]]:
-    """Return `(sanitized_guard_domains, alias_origin_vars)` for built-in Python sanitizers/transforms."""
+    """Return `(sanitized_guard_domains, alias_origin_vars)` without leaking partial-concat guards."""
     if node is None:
         return set(), set()
-    guards: set[str] = set()
-    origins: set[str] = set()
+    eff = _py_expr_effective_inline_guards(node)
+    guards: set[str] = set(eff) if eff else set()
     if _py_expr_is_anchored_path_prefix(node):
         guards |= {"opt_nodash", "opt_path_anchored"}
+    origins: set[str] = set()
     for sub in ast.walk(node):
         if not isinstance(sub, ast.Call):
             continue
         fn = _py_dotted_name(sub.func)
         bare = fn.rsplit(".", 1)[-1]
-        arg_names = set()
-        for a in sub.args:
-            arg_names |= _py_collect_names(a)
-        if fn in {"int", "float", "bool", "uuid.UUID", "UUID"}:
-            guards |= {"escape", "path", "host", "opt_nodash"}
-        elif bare in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
-            guards |= {"escape", "ssti_sandbox"}
-        elif fn in {"shlex.quote", "pipes.quote", "html.escape", "markupsafe.escape", "cgi.escape"}:
-            guards.add("escape")
-        elif fn in {"os.path.basename", "posixpath.basename", "ntpath.basename", "werkzeug.utils.secure_filename", "secure_filename"}:
-            guards.add("path")
-        elif fn in {"os.path.realpath", "os.path.abspath"} or bare in {"resolve", "realpath"}:
-            guards |= {"opt_nodash", "opt_path_anchored"}
-            origins |= arg_names
-            if isinstance(sub.func, ast.Attribute):
-                origins |= _py_collect_names(sub.func.value)
-        elif fn in {"os.path.join", "posixpath.join"} and sub.args:
-            a0 = sub.args[0]
-            if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and a0.value.startswith(("/", "./")):
-                guards |= {"opt_nodash", "opt_path_anchored"}
-        elif fn in {"os.path.normpath", "urlparse", "urllib.parse.urlparse"}:
-            origins |= arg_names
+        if fn in {"os.path.realpath", "os.path.abspath", "os.path.normpath", "urlparse", "urllib.parse.urlparse"} or bare in {"resolve", "realpath"}:
+            for a in sub.args:
+                origins |= _py_collect_names(a)
             if isinstance(sub.func, ast.Attribute):
                 origins |= _py_collect_names(sub.func.value)
     return guards, origins
@@ -674,6 +862,10 @@ def _py_extract_path_atoms(
         if test.id in bmap:
             return set(bmap[test.id][0]), set(bmap[test.id][1])
         return {f"truthy:{test.id}"}, set()
+    if isinstance(test, (ast.Attribute, ast.Subscript)):
+        ap_t = _py_access_path(test)
+        if ap_t:
+            return {f"truthy:{ap_t}"}, set()
     if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
         op = test.ops[0]
         lhs, rhs = test.left, test.comparators[0]
@@ -1290,7 +1482,14 @@ def _py_extract_cwe88_sink(
 
 
 def _py_body_Always_Exits(stmts: list[ast.stmt]) -> bool:
-    return bool(stmts) and isinstance(stmts[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
+    if not stmts:
+        return False
+    last = stmts[-1]
+    if isinstance(last, (ast.Return, ast.Raise, ast.Continue, ast.Break)):
+        return True
+    if isinstance(last, ast.If):
+        return bool(last.orelse) and _py_body_Always_Exits(last.body) and _py_body_Always_Exits(last.orelse)
+    return False
 
 
 def _py_extract_cond_guards(
@@ -1518,9 +1717,16 @@ def _lower_python_file(
         param_defaults_const: set[int] = set()
         defaults = fn_node.args.defaults or []
         aligned_args = all_pos_args[-len(defaults) :] if defaults else []
+        default_false_opt_in_neg_atoms: set[str] = set()
         for arg_obj, def_val in zip(aligned_args, defaults):
             if _py_is_const_node(def_val) and arg_obj.arg in params:
                 param_defaults_const.add(params.index(arg_obj.arg))
+                if (
+                    isinstance(def_val, ast.Constant)
+                    and def_val.value is False
+                    and arg_obj.arg.startswith("allow_unsafe")
+                ):
+                    default_false_opt_in_neg_atoms.add(f"truthy:{arg_obj.arg}")
             if isinstance(def_val, ast.Call) and _py_dotted_name(def_val.func).endswith("Depends") and def_val.args:
                 dep_target = _py_dotted_name(def_val.args[0])
                 if re.search(r"(?:auth|token|perm|admin|user|verify)", dep_target, re.IGNORECASE):
@@ -1548,6 +1754,7 @@ def _lower_python_file(
         local_const_names: set[str] = set()
         local_built_flag_lists: set[str] = set()
         bool_aliases: dict[str, tuple[set[str], set[str]]] = {}
+        container_slots: dict[str, set[str]] = {}
         dyn_setattr_p0 = False
         pruned_dead_sink = False
         first_raw_arg = raw_args[0] if raw_args else ""
@@ -1565,16 +1772,115 @@ def _lower_python_file(
                 if any(_atom_mentions_var(a, vname) for a in (bp | bn)):
                     bool_aliases.pop(bk, None)
 
-        def _promote_eq_in_atoms_to_const(new_pos: set[str], ln_here: int) -> None:
+        def _promote_eq_in_atoms_to_const(new_pos: set[str], ln_here: int, out_stmts: list[_Stmt]) -> None:
             for a in new_pos:
                 parts = a.split(":", 2)
                 if len(parts) == 3 and parts[0] in {"eq", "in"}:
                     v_c = parts[1]
                     if v_c and parts[2] != "None":
                         local_const_names.add(v_c)
-                        ir_stmts.append(_AssignStmt(target=v_c, line=ln_here, is_const=True))
+                        out_stmts.append(_AssignStmt(target=v_c, line=ln_here, is_const=True))
 
-        def _walk_block(block: list[ast.stmt], pos_atoms: set[str], neg_atoms: set[str]) -> None:
+        def _make_py_assign_stmt(tn: str, val_expr: ast.AST, ln_here: int) -> _Stmt:
+            if isinstance(val_expr, ast.IfExp):
+                t_ap = _py_access_path(val_expr.test, local_str_consts)
+                if t_ap and _py_is_const_node(val_expr.orelse):
+                    alias_origins[tn] = {t_ap}
+                return _BranchStmt(
+                    line=ln_here,
+                    then_stmts=[_make_py_assign_stmt(tn, val_expr.body, ln_here)],
+                    else_stmts=[_make_py_assign_stmt(tn, val_expr.orelse, ln_here)],
+                )
+            is_c = _py_is_const_node(val_expr)
+            src_t = _py_expr_has_taint_source(val_expr)
+            dyn_cat = _py_expr_is_dynamic_concat(val_expr)
+            evars = _py_collect_names(val_expr, local_str_consts, skip_inline_sanitized_subtrees=True)
+            calls = _py_extract_calls(val_expr)
+            s_guards, origs = _py_inline_sanitizer_guards(val_expr)
+            if origs:
+                alias_origins[tn] = set(origs)
+            elif len(evars) == 1 and not is_c:
+                alias_origins[tn] = set(evars)
+            return _AssignStmt(
+                target=tn,
+                line=ln_here,
+                is_const=is_c,
+                source_taint=src_t,
+                is_dynamic_concat=dyn_cat,
+                expr_vars=evars,
+                calls=calls,
+                sanitized_guards=set(s_guards),
+                alias_origin_vars=set(origs),
+            )
+
+        def _emit_py_container_slots(tn: str, val_expr: ast.AST, ln_here: int, out_stmts: list[_Stmt]) -> None:
+            # 1. Dict literal `d = {"k": v, **src}`
+            if isinstance(val_expr, ast.Dict):
+                new_slots: set[str] = set()
+                for k_node, v_node in zip(val_expr.keys, val_expr.values):
+                    if k_node is None:
+                        src_ap = _py_access_path(v_node, local_str_consts)
+                        for sk in sorted(container_slots.get(src_ap, ())):
+                            out_stmts.append(
+                                _AssignStmt(
+                                    target=f"{tn}.{sk}",
+                                    line=ln_here,
+                                    expr_vars={f"{src_ap}.{sk}"},
+                                )
+                            )
+                            new_slots.add(sk)
+                    else:
+                        k_lit = _py_static_key_str(k_node, local_str_consts)
+                        if k_lit is not None and v_node is not None:
+                            out_stmts.append(_make_py_assign_stmt(f"{tn}.{k_lit}", v_node, ln_here))
+                            new_slots.add(k_lit)
+                if new_slots:
+                    container_slots[tn] = new_slots
+                return
+
+            # 2. `d = dict(k1=v1, ...)` or `d2 = d1.copy()` / `d2 = dict(d1)`
+            if isinstance(val_expr, ast.Call):
+                fn_dn = _py_dotted_name(val_expr.func)
+                if fn_dn == "dict":
+                    new_slots_d: set[str] = set()
+                    if val_expr.args and len(val_expr.args) == 1:
+                        a0 = val_expr.args[0]
+                        if isinstance(a0, ast.Dict):
+                            _emit_py_container_slots(tn, a0, ln_here, out_stmts)
+                            new_slots_d |= container_slots.get(tn, set())
+                        else:
+                            src_ap = _py_access_path(a0, local_str_consts)
+                            for sk in sorted(container_slots.get(src_ap, ())):
+                                out_stmts.append(_AssignStmt(target=f"{tn}.{sk}", line=ln_here, expr_vars={f"{src_ap}.{sk}"}))
+                                new_slots_d.add(sk)
+                    for kw in val_expr.keywords:
+                        if kw.arg and kw.value is not None:
+                            out_stmts.append(_make_py_assign_stmt(f"{tn}.{kw.arg}", kw.value, ln_here))
+                            new_slots_d.add(kw.arg)
+                        elif kw.arg is None and kw.value is not None:
+                            src_ap = _py_access_path(kw.value, local_str_consts)
+                            for sk in sorted(container_slots.get(src_ap, ())):
+                                out_stmts.append(_AssignStmt(target=f"{tn}.{sk}", line=ln_here, expr_vars={f"{src_ap}.{sk}"}))
+                                new_slots_d.add(sk)
+                    if new_slots_d:
+                        container_slots[tn] = new_slots_d
+                    return
+                if isinstance(val_expr.func, ast.Attribute) and val_expr.func.attr == "copy" and not val_expr.args:
+                    src_ap = _py_access_path(val_expr.func.value, local_str_consts)
+                    if src_ap in container_slots:
+                        for sk in sorted(container_slots[src_ap]):
+                            out_stmts.append(_AssignStmt(target=f"{tn}.{sk}", line=ln_here, expr_vars={f"{src_ap}.{sk}"}))
+                        container_slots[tn] = set(container_slots[src_ap])
+                        return
+
+            # 3. Direct container alias `d2 = d1` / `self.cfg = cfg`
+            src_ap = _py_access_path(val_expr, local_str_consts)
+            if src_ap and src_ap in container_slots:
+                for sk in sorted(container_slots[src_ap]):
+                    out_stmts.append(_AssignStmt(target=f"{tn}.{sk}", line=ln_here, expr_vars={f"{src_ap}.{sk}"}))
+                container_slots[tn] = set(container_slots[src_ap])
+
+        def _walk_block(block: list[ast.stmt], pos_atoms: set[str], neg_atoms: set[str], out_stmts: list[_Stmt]) -> None:
             nonlocal dyn_setattr_p0, pruned_dead_sink
             for st in block:
                 ln = getattr(st, "lineno", start_ln)
@@ -1582,18 +1888,33 @@ def _lower_python_file(
                     val = st.value
                     targets = st.targets if isinstance(st, ast.Assign) else ([st.target] if st.target else [])
                     tgt_names: list[str] = []
+                    dyn_subscripts: list[str] = []
                     for t in targets:
                         if isinstance(t, ast.Name):
                             tgt_names.append(t.id)
-                        elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id in {"self", "cls"}:
-                            tgt_names.append(f"self.{t.attr}")
+                        elif isinstance(t, ast.Attribute):
+                            ap = _py_access_path(t, local_str_consts)
+                            if ap:
+                                tgt_names.append(ap)
+                                if "." in ap:
+                                    b_obj, k_slot = ap.rsplit(".", 1)
+                                    container_slots.setdefault(b_obj, set()).add(k_slot)
+                        elif isinstance(t, ast.Subscript):
+                            ap = _py_access_path(t, local_str_consts)
+                            if ap and "." in ap:
+                                tgt_names.append(ap)
+                                b_obj, k_slot = ap.rsplit(".", 1)
+                                container_slots.setdefault(b_obj, set()).add(k_slot)
+                            else:
+                                b_dyn = _py_access_path(t.value, local_str_consts)
+                                if b_dyn:
+                                    dyn_subscripts.append(b_dyn)
                         elif isinstance(t, (ast.Tuple, ast.List)):
                             for elt in t.elts:
                                 if isinstance(elt, ast.Name):
                                     tgt_names.append(elt.id)
 
                     if val is not None:
-                        # Record `env = ImmutableSandboxedEnvironment(...)` before classifying chained `.from_string(...)`
                         if isinstance(val, ast.Call):
                             val_bare = _py_dotted_name(val.func).rsplit(".", 1)[-1]
                             if val_bare in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
@@ -1622,12 +1943,11 @@ def _lower_python_file(
                                     local_built_flag_lists.discard(tn)
 
                         for sub_c in [n for n in ast.walk(val) if isinstance(n, ast.Call)]:
-                            if isinstance(sub_c, ast.Call):
-                                sb = _py_dotted_name(sub_c.func).rsplit(".", 1)[-1]
-                                if sb in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
-                                    for tn in tgt_names:
-                                        if tn.startswith("self."):
-                                            sandboxed_self_fields.add(tn)
+                            sb = _py_dotted_name(sub_c.func).rsplit(".", 1)[-1]
+                            if sb in {"ImmutableSandboxedEnvironment", "SandboxedEnvironment"}:
+                                for tn in tgt_names:
+                                    if tn.startswith("self."):
+                                        sandboxed_self_fields.add(tn)
                             c88 = _py_extract_cwe88_sink(
                                 sub_c,
                                 local_str_consts=local_str_consts,
@@ -1639,7 +1959,7 @@ def _lower_python_file(
                                 cwe88_sinks.append(c88)
                             sk = _py_classify_sink_call(sub_c, sandboxed_vars=sandboxed_vars)
                             if sk is not None:
-                                ir_stmts.append(sk)
+                                out_stmts.append(sk)
 
                         if isinstance(val, ast.Call):
                             cname = _py_dotted_name(val.func).rsplit(".", 1)[-1]
@@ -1647,53 +1967,74 @@ def _lower_python_file(
                                 for tn in tgt_names:
                                     local_types[tn] = cname
 
-                        is_c = _py_is_const_node(val)
-                        src_t = _py_expr_has_taint_source(val)
-                        dyn_cat = _py_expr_is_dynamic_concat(val)
-                        evars = _py_collect_names(val)
-                        calls = _py_extract_calls(val)
-                        s_guards, origs = _py_inline_sanitizer_guards(val)
                         p_val_atoms, n_val_atoms = _py_extract_path_atoms(val, bool_aliases)
                         for tn in tgt_names:
                             _invalidate_var_constraints(tn, pos_atoms, neg_atoms)
                             if (p_val_atoms or n_val_atoms) and not isinstance(val, ast.Name):
                                 bool_aliases[tn] = (p_val_atoms, n_val_atoms)
-                            if origs:
-                                alias_origins[tn] = set(origs)
-                            elif len(evars) == 1 and not is_c:
-                                alias_origins[tn] = set(evars)
-                            ir_stmts.append(
-                                _AssignStmt(
-                                    target=tn,
-                                    line=ln,
-                                    is_const=is_c,
-                                    source_taint=src_t,
-                                    is_dynamic_concat=dyn_cat,
-                                    expr_vars=evars,
-                                    calls=calls,
-                                    sanitized_guards=set(s_guards),
-                                    alias_origin_vars=set(origs),
-                                )
-                            )
+                            out_stmts.append(_make_py_assign_stmt(tn, val, ln))
+                            _emit_py_container_slots(tn, val, ln, out_stmts)
+
+                        # Sound weak update on dynamic subscript `d[dyn_k] = val`
+                        for b_dyn in dyn_subscripts:
+                            local_const_names.discard(b_dyn)
+                            weak_updates: list[_Stmt] = [_make_py_assign_stmt(b_dyn, val, ln)]
+                            for sk in sorted(container_slots.get(b_dyn, ())):
+                                weak_updates.append(_make_py_assign_stmt(f"{b_dyn}.{sk}", val, ln))
+                            out_stmts.append(_BranchStmt(line=ln, then_stmts=weak_updates, else_stmts=[]))
 
                 elif isinstance(st, ast.AugAssign):
-                    if isinstance(st.target, ast.Name):
-                        tn = st.target.id
-                        _invalidate_var_constraints(tn, pos_atoms, neg_atoms)
-                        ir_stmts.append(
+                    ap_aug = _py_access_path(st.target, local_str_consts)
+                    if ap_aug:
+                        _invalidate_var_constraints(ap_aug, pos_atoms, neg_atoms)
+                        rhs_const = _py_is_const_node(st.value)
+                        if not rhs_const:
+                            local_const_names.discard(ap_aug)
+                            local_str_consts.pop(ap_aug, None)
+                        rhs_evars = _py_collect_names(st.value, local_str_consts, skip_inline_sanitized_subtrees=True)
+                        s_g_aug, _ = _py_inline_sanitizer_guards(st.value)
+                        out_stmts.append(
                             _AssignStmt(
-                                target=tn,
+                                target=ap_aug,
                                 line=ln,
                                 is_const=False,
                                 source_taint=_py_expr_has_taint_source(st.value),
                                 is_dynamic_concat=True,
-                                expr_vars={tn} | _py_collect_names(st.value),
+                                expr_vars={ap_aug} | rhs_evars,
                                 calls=_py_extract_calls(st.value),
+                                sanitized_guards=(s_g_aug if not rhs_evars else set()),
                             )
                         )
 
                 elif isinstance(st, ast.Expr):
                     if isinstance(st.value, ast.Call):
+                        # Handle `d.update({...})`, `d.update(k=v)`, and `d.setdefault("k", v)`
+                        if isinstance(st.value.func, ast.Attribute) and st.value.func.attr in {"update", "setdefault"}:
+                            b_upd = _py_access_path(st.value.func.value, local_str_consts)
+                            m_attr = st.value.func.attr
+                            if b_upd:
+                                if m_attr == "update":
+                                    if st.value.args and isinstance(st.value.args[0], ast.Dict):
+                                        _emit_py_container_slots(b_upd, st.value.args[0], ln, out_stmts)
+                                    elif st.value.args:
+                                        src_u = _py_access_path(st.value.args[0], local_str_consts)
+                                        for sk in sorted(container_slots.get(src_u, ())):
+                                            out_stmts.append(_AssignStmt(target=f"{b_upd}.{sk}", line=ln, expr_vars={f"{src_u}.{sk}"}))
+                                            container_slots.setdefault(b_upd, set()).add(sk)
+                                    for kw in st.value.keywords:
+                                        if kw.arg and kw.value is not None:
+                                            out_stmts.append(_make_py_assign_stmt(f"{b_upd}.{kw.arg}", kw.value, ln))
+                                            container_slots.setdefault(b_upd, set()).add(kw.arg)
+                                elif m_attr == "setdefault" and len(st.value.args) >= 2:
+                                    k_sd = _py_static_key_str(st.value.args[0], local_str_consts)
+                                    if k_sd is not None:
+                                        asgn_sd = _make_py_assign_stmt(f"{b_upd}.{k_sd}", st.value.args[1], ln)
+                                        if k_sd in container_slots.get(b_upd, set()):
+                                            out_stmts.append(_BranchStmt(line=ln, then_stmts=[asgn_sd], else_stmts=[]))
+                                        else:
+                                            out_stmts.append(asgn_sd)
+                                            container_slots.setdefault(b_upd, set()).add(k_sd)
+
                         if (
                             not is_method
                             and first_raw_arg
@@ -1715,11 +2056,11 @@ def _lower_python_file(
                             cwe88_sinks.append(c88)
                         sk = _py_classify_sink_call(st.value, sandboxed_vars=sandboxed_vars)
                         if sk is not None:
-                            ir_stmts.append(sk)
+                            out_stmts.append(sk)
                         else:
                             calls = _py_extract_calls(st.value)
                             for c in calls:
-                                ir_stmts.append(_CallStmt(line=c.line, call=c))
+                                out_stmts.append(_CallStmt(line=c.line, call=c))
 
                 elif isinstance(st, ast.If):
                     req_p, req_n = _py_extract_path_atoms(st.test, bool_aliases)
@@ -1728,8 +2069,10 @@ def _lower_python_file(
                     else_pos, else_neg = (pos_atoms | else_p), (neg_atoms | else_n)
                     then_dead = _atoms_conflict(then_pos, then_neg)
                     else_dead = _atoms_conflict(else_pos, else_neg)
+                    t_exits = _py_body_Always_Exits(st.body)
+                    e_exits = _py_body_Always_Exits(st.orelse) if st.orelse else False
 
-                    if _py_body_Always_Exits(st.body) and not st.orelse:
+                    if t_exits and not st.orelse:
                         if then_dead:
                             if _py_block_contains_any_sink(
                                 st.body,
@@ -1739,51 +2082,125 @@ def _lower_python_file(
                             ):
                                 pruned_dead_sink = True
                         else:
-                            _walk_block(st.body, set(then_pos), set(then_neg))
+                            then_branch: list[_Stmt] = []
+                            saved_c = set(local_const_names)
+                            saved_sc = dict(local_str_consts)
+                            _walk_block(st.body, set(then_pos), set(then_neg), then_branch)
+                            local_const_names.clear()
+                            local_const_names.update(saved_c)
+                            local_str_consts.clear()
+                            local_str_consts.update(saved_sc)
+                            if then_branch:
+                                out_stmts.append(_BranchStmt(line=ln, then_stmts=then_branch, else_stmts=[], then_exits=True))
                             pos_atoms |= else_p
                             neg_atoms |= else_n
-                            _promote_eq_in_atoms_to_const(else_p, ln)
+                            _promote_eq_in_atoms_to_const(else_p, ln, out_stmts)
                             gv, dm, pc = _py_extract_cond_guards(st.test, negated=True, alias_origins=alias_origins)
                             if gv or dm or pc:
-                                ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
-                    else:
-                        if then_dead:
-                            if _py_block_contains_any_sink(
-                                st.body,
-                                local_str_consts=local_str_consts,
-                                local_const_names=local_const_names,
-                                fn_kwarg_name=kwarg_name,
-                            ):
-                                pruned_dead_sink = True
-                        else:
-                            gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
-                            if gv or dm or pc:
-                                ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
-                            saved_consts = set(local_const_names)
-                            _promote_eq_in_atoms_to_const(req_p, ln)
-                            _walk_block(st.body, set(then_pos), set(then_neg))
-                            local_const_names.clear()
-                            local_const_names.update(saved_consts)
+                                out_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+                    elif then_dead and else_dead:
+                        if _py_block_contains_any_sink(
+                            st.body + st.orelse,
+                            local_str_consts=local_str_consts,
+                            local_const_names=local_const_names,
+                            fn_kwarg_name=kwarg_name,
+                        ):
+                            pruned_dead_sink = True
+                    elif then_dead:
+                        if _py_block_contains_any_sink(
+                            st.body,
+                            local_str_consts=local_str_consts,
+                            local_const_names=local_const_names,
+                            fn_kwarg_name=kwarg_name,
+                        ):
+                            pruned_dead_sink = True
                         if st.orelse:
-                            if else_dead:
-                                if _py_block_contains_any_sink(
-                                    st.orelse,
-                                    local_str_consts=local_str_consts,
-                                    local_const_names=local_const_names,
-                                    fn_kwarg_name=kwarg_name,
-                                ):
-                                    pruned_dead_sink = True
-                            else:
-                                _walk_block(st.orelse, set(else_pos), set(else_neg))
+                            _walk_block(st.orelse, set(else_pos), set(else_neg), out_stmts)
+                    elif else_dead:
+                        if st.orelse and _py_block_contains_any_sink(
+                            st.orelse,
+                            local_str_consts=local_str_consts,
+                            local_const_names=local_const_names,
+                            fn_kwarg_name=kwarg_name,
+                        ):
+                            pruned_dead_sink = True
+                        gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
+                        if gv or dm or pc:
+                            out_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+                        _promote_eq_in_atoms_to_const(req_p, ln, out_stmts)
+                        _walk_block(st.body, set(then_pos), set(then_neg), out_stmts)
+                    else:
+                        then_branch_stmts: list[_Stmt] = []
+                        else_branch_stmts: list[_Stmt] = []
+                        gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
+                        if gv or dm or pc:
+                            then_branch_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+
+                        saved_consts = set(local_const_names)
+                        saved_str_consts = dict(local_str_consts)
+                        _promote_eq_in_atoms_to_const(req_p, ln, then_branch_stmts)
+                        _walk_block(st.body, set(then_pos), set(then_neg), then_branch_stmts)
+                        then_consts = set(local_const_names)
+                        then_strs = dict(local_str_consts)
+
+                        local_const_names.clear()
+                        local_const_names.update(saved_consts)
+                        local_str_consts.clear()
+                        local_str_consts.update(saved_str_consts)
+
+                        for a_f in req_p:
+                            if a_f.startswith("truthy:"):
+                                vf = a_f.split(":", 1)[1]
+                                else_branch_stmts.append(_AssignStmt(target=vf, line=ln, is_const=True))
+                                for dv_a, orig_s in alias_origins.items():
+                                    if orig_s == {vf}:
+                                        else_branch_stmts.append(_AssignStmt(target=dv_a, line=ln, is_const=True))
+                        if st.orelse:
+                            gv_e, dm_e, pc_e = _py_extract_cond_guards(st.test, negated=True, alias_origins=alias_origins)
+                            if gv_e or dm_e or pc_e:
+                                else_branch_stmts.append(_GuardStmt(line=ln, guarded_vars=gv_e, guards=dm_e, guard_calls=pc_e))
+                            _promote_eq_in_atoms_to_const(else_p, ln, else_branch_stmts)
+                            _walk_block(st.orelse, set(else_pos), set(else_neg), else_branch_stmts)
+                        else_consts = set(local_const_names)
+                        else_strs = dict(local_str_consts)
+
+                        local_const_names.clear()
+                        local_str_consts.clear()
+                        if t_exits and not e_exits:
+                            local_const_names.update(else_consts)
+                            local_str_consts.update(else_strs)
+                            gv_dom, dm_dom, pc_dom = _py_extract_cond_guards(st.test, negated=True, alias_origins=alias_origins)
+                        elif e_exits and not t_exits:
+                            local_const_names.update(then_consts)
+                            local_str_consts.update(then_strs)
+                            gv_dom, dm_dom, pc_dom = set(), set(), []
+                        else:
+                            local_const_names.update(then_consts & else_consts)
+                            for k_s, v_s in then_strs.items():
+                                if else_strs.get(k_s) == v_s:
+                                    local_str_consts[k_s] = v_s
+                            gv_dom, dm_dom, pc_dom = set(), set(), []
+
+                        out_stmts.append(
+                            _BranchStmt(
+                                line=ln,
+                                then_stmts=then_branch_stmts,
+                                else_stmts=else_branch_stmts,
+                                then_exits=t_exits,
+                                else_exits=e_exits,
+                            )
+                        )
+                        if gv_dom or dm_dom or pc_dom:
+                            out_stmts.append(_GuardStmt(line=ln, guarded_vars=gv_dom, guards=dm_dom, guard_calls=pc_dom))
 
                 elif isinstance(st, ast.Assert):
                     req_pa, req_na = _py_extract_path_atoms(st.test, bool_aliases)
                     pos_atoms |= req_pa
                     neg_atoms |= req_na
-                    _promote_eq_in_atoms_to_const(req_pa, ln)
+                    _promote_eq_in_atoms_to_const(req_pa, ln, out_stmts)
                     gv, dm, pc = _py_extract_cond_guards(st.test, negated=False, alias_origins=alias_origins)
                     if gv or dm or pc:
-                        ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
+                        out_stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=pc))
 
                 elif isinstance(st, ast.Return):
                     if st.value is not None:
@@ -1799,34 +2216,39 @@ def _lower_python_file(
                                 cwe88_sinks.append(c88)
                             sk = _py_classify_sink_call(sub_c, sandboxed_vars=sandboxed_vars)
                             if sk is not None:
-                                ir_stmts.append(sk)
-                    rg, _ = _py_inline_sanitizer_guards(st.value)
-                    gv_ret, dm_ret, _ = _py_extract_cond_guards(st.value, negated=False, alias_origins=alias_origins) if st.value is not None else (set(), set(), [])
-                    if gv_ret and dm_ret:
-                        ir_stmts.append(_GuardStmt(line=ln, guarded_vars=gv_ret, guards=dm_ret))
-                        rg |= dm_ret
-                    ir_stmts.append(
-                        _ReturnStmt(
-                            line=ln,
-                            ret_vars=_py_collect_names(st.value) | gv_ret,
-                            ret_calls=_py_extract_calls(st.value),
-                            ret_guards=rg,
-                            is_const=_py_is_const_node(st.value),
+                                out_stmts.append(sk)
+                    if isinstance(st.value, ast.IfExp):
+                        tmp_ret = f"__ret_ifexp_{ln}"
+                        out_stmts.append(_make_py_assign_stmt(tmp_ret, st.value, ln))
+                        out_stmts.append(_ReturnStmt(line=ln, ret_vars={tmp_ret}, is_const=_py_is_const_node(st.value)))
+                    else:
+                        rg, _ = _py_inline_sanitizer_guards(st.value)
+                        gv_ret, dm_ret, _ = _py_extract_cond_guards(st.value, negated=False, alias_origins=alias_origins) if st.value is not None else (set(), set(), [])
+                        if gv_ret and dm_ret:
+                            out_stmts.append(_GuardStmt(line=ln, guarded_vars=gv_ret, guards=dm_ret))
+                            rg |= dm_ret
+                        out_stmts.append(
+                            _ReturnStmt(
+                                line=ln,
+                                ret_vars=_py_collect_names(st.value, local_str_consts, skip_inline_sanitized_subtrees=True) | gv_ret,
+                                ret_calls=_py_extract_calls(st.value),
+                                ret_guards=rg,
+                                is_const=_py_is_const_node(st.value),
+                            )
                         )
-                    )
 
                 elif isinstance(st, ast.Raise):
-                    ir_stmts.append(_RaiseStmt(line=ln))
+                    out_stmts.append(_RaiseStmt(line=ln))
 
                 elif isinstance(st, (ast.For, ast.AsyncFor)):
-                    # Emit constant assignment for literal loop iterables, or element->collection alias for list validation loops
                     it, tgt = st.iter, st.target
-                    if isinstance(tgt, ast.Name) and isinstance(it, ast.Name):
-                        elem_to_collection[tgt.id] = it.id
-                        alias_origins[tgt.id] = {it.id}
+                    it_ap = _py_access_path(it, local_str_consts)
+                    if isinstance(tgt, ast.Name) and it_ap:
+                        elem_to_collection[tgt.id] = it_ap
+                        alias_origins[tgt.id] = {it_ap}
                     if isinstance(tgt, ast.Name) and _py_is_const_node(it):
                         local_const_names.add(tgt.id)
-                        ir_stmts.append(_AssignStmt(target=tgt.id, line=ln, is_const=True))
+                        out_stmts.append(_AssignStmt(target=tgt.id, line=ln, is_const=True))
                     elif (
                         isinstance(tgt, (ast.Tuple, ast.List))
                         and isinstance(it, (ast.Tuple, ast.List, ast.Set))
@@ -1837,21 +2259,55 @@ def _lower_python_file(
                             if isinstance(slot_t, ast.Name) and all(
                                 slot_idx < len(r.elts) and _py_is_const_node(r.elts[slot_idx]) for r in it.elts
                             ):
-                                ir_stmts.append(_AssignStmt(target=slot_t.id, line=ln, is_const=True))
-                    _walk_block(st.body, set(pos_atoms), set(neg_atoms))
+                                out_stmts.append(_AssignStmt(target=slot_t.id, line=ln, is_const=True))
+                    _walk_block(st.body, set(pos_atoms), set(neg_atoms), out_stmts)
 
-                elif isinstance(st, (ast.While, ast.With, ast.AsyncWith)):
-                    _walk_block(st.body, set(pos_atoms), set(neg_atoms))
+                elif isinstance(st, (ast.With, ast.AsyncWith)):
+                    for w_item in st.items:
+                        for sub_c in [n for n in ast.walk(w_item.context_expr) if isinstance(n, ast.Call)]:
+                            c88 = _py_extract_cwe88_sink(
+                                sub_c,
+                                local_str_consts=local_str_consts,
+                                local_const_names=local_const_names,
+                                fn_kwarg_name=kwarg_name,
+                                local_built_flag_lists=local_built_flag_lists,
+                            )
+                            if c88 is not None:
+                                cwe88_sinks.append(c88)
+                            sk = _py_classify_sink_call(sub_c, sandboxed_vars=sandboxed_vars)
+                            if sk is not None:
+                                out_stmts.append(sk)
+                        if isinstance(w_item.optional_vars, ast.Name):
+                            out_stmts.append(_make_py_assign_stmt(w_item.optional_vars.id, w_item.context_expr, ln))
+                    _walk_block(st.body, set(pos_atoms), set(neg_atoms), out_stmts)
+                elif isinstance(st, ast.While):
+                    _walk_block(st.body, set(pos_atoms), set(neg_atoms), out_stmts)
                 elif isinstance(st, ast.Try):
-                    _walk_block(st.body, set(pos_atoms), set(neg_atoms))
-                    for h in st.handlers:
-                        _walk_block(h.body, set(pos_atoms), set(neg_atoms))
-                    _walk_block(st.finalbody, set(pos_atoms), set(neg_atoms))
+                    try_stmts: list[_Stmt] = []
+                    _walk_block(st.body, set(pos_atoms), set(neg_atoms), try_stmts)
+                    if st.handlers:
+                        all_h_exit = all(_py_body_Always_Exits(h.body) for h in st.handlers)
+                        h_stmts: list[_Stmt] = []
+                        for h in st.handlers:
+                            _walk_block(h.body, set(pos_atoms), set(neg_atoms), h_stmts)
+                        out_stmts.append(
+                            _BranchStmt(
+                                line=ln,
+                                then_stmts=try_stmts,
+                                else_stmts=h_stmts,
+                                then_exits=_py_body_Always_Exits(st.body),
+                                else_exits=all_h_exit,
+                            )
+                        )
+                    else:
+                        out_stmts.extend(try_stmts)
+                    if st.finalbody:
+                        _walk_block(st.finalbody, set(pos_atoms), set(neg_atoms), out_stmts)
 
-        _walk_block(fn_node.body, set(), set())
+        _walk_block(fn_node.body, set(), set(default_false_opt_in_neg_atoms), ir_stmts)
 
         # Nameless CWE-88 throwing validator & boolean predicate discovery (`opt_proto`, `opt_nodash`, `opt_flags:<bin>`)
-        has_raise_here = any(isinstance(s, _RaiseStmt) for s in ir_stmts)
+        has_raise_here = any(isinstance(s, _RaiseStmt) for s in _iter_all_stmts(ir_stmts))
         fn_unparsed = (ast.unparse(fn_node) if hasattr(ast, "unparse") else "") if params else ""
         has_bool_reject = (not has_raise_here) and bool(re.search(r"\breturn\s+False\b", fn_unparsed))
         if (has_raise_here or has_bool_reject) and params:
@@ -1884,7 +2340,7 @@ def _lower_python_file(
         else:
             py_is_exported = (not fn_node.name.startswith("_")) and (module_dunder_all is None or fn_node.name in module_dunder_all)
 
-        has_live_sink = bool(cwe88_sinks) or any(isinstance(s, _SinkStmt) for s in ir_stmts)
+        has_live_sink = bool(cwe88_sinks) or any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(ir_stmts))
         funcs.append(
             _IrFunc(
                 func_id=fid,
@@ -1935,6 +2391,50 @@ def _lower_python_file(
 # ---------------------------------------------------------------------------
 # 2. JS / TS -> Micro-IR Lowerer (ESM + CommonJS + Express/Electron Routes)
 # ---------------------------------------------------------------------------
+
+def _js_strip_comments_quote_aware(text: str) -> str:
+    """Strip `//...` and `/*...*/` comments outside string/template literals while preserving line numbers."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    q: str | None = None
+    esc = False
+    while i < n:
+        ch = text[i]
+        if q is not None:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            i += 1
+            continue
+        if ch in {"'", '"', "`"}:
+            q = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                i += 2
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
 
 _JS_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")
 _JS_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
@@ -2084,18 +2584,210 @@ def _js_clean_param_names(param_str: str) -> list[str]:
     return params
 
 
-def _js_collect_vars(expr: str) -> set[str]:
-    interp_vars: set[str] = set()
-    for tm in re.finditer(r"`(?:\\.|[^`\\])*`", expr):
-        for im in re.finditer(r"\$\{([^}]+)\}", tm.group(0)):
-            interp_vars |= set(_JS_IDENT_RE.findall(im.group(1)))
-    stripped = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", " ", expr)
-    ids = {
-        tok
-        for tok in _JS_IDENT_RE.findall(stripped)
-        if tok not in {"true", "false", "null", "undefined", "new", "await", "return", "typeof", "const", "let", "var"}
+_JS_BUILTIN_GLOBALS: frozenset[str] = frozenset(
+    {
+        "true", "false", "null", "undefined", "new", "await", "return", "typeof", "const", "let", "var",
+        "void", "delete", "in", "instanceof", "throw", "Error", "TypeError", "RangeError", "SyntaxError",
+        "Object", "Array", "String", "Number", "Boolean", "BigInt", "RegExp", "Function", "Math", "JSON",
+        "Date", "Promise", "Map", "Set", "Buffer", "URL", "console", "path", "fs", "os", "util", "utils",
+        "DOMPurify", "sqlstring", "validator",
     }
-    return ids | interp_vars
+)
+
+_JS_PROP_CHAIN_RE = re.compile(
+    r"""\b([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*|\s*\[\s*(?:'[^'\.\]]+'|"[^"\.\]]+")\s*\])*)"""
+)
+
+_JS_DIRECT_INLINE_ESCAPE_CALL_RE = re.compile(
+    r"^\s*(?:JSON\.stringify|shellEscape|escapeshellarg|sanitizeShellString|DOMPurify\.sanitize|escapeHtml|sqlstring\.escape|parseInt|parseFloat|Number|BigInt)\s*\("
+)
+
+
+def _js_normalize_access_chain(raw_chain: str) -> str:
+    s = re.sub(r"\s+", "", raw_chain)
+    s = re.sub(r"""\[(?:'([^'\.\]]+)'|"([^"\.\]]+)")\]""", lambda m: "." + (m.group(1) or m.group(2)), s)
+    return s
+
+
+def _js_is_const_expr(expr: str) -> bool:
+    s = expr.strip()
+    if not s:
+        return True
+    if _JS_CONST_LIT_RE.match(s):
+        return True
+    # Multi-part string concatenation `'a' + '\n' + "b"`
+    if "+" in s:
+        parts = _js_split_top_binop(s, "+")
+        if len(parts) >= 2 and all(_JS_CONST_LIT_RE.match(p) for p in parts):
+            return True
+    return False
+
+
+def _js_split_top_binop(expr: str, op_ch: str) -> list[str]:
+    out: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    q: str | None = None
+    esc = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if q is not None:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            i += 1
+            continue
+        if ch in {'"', "'", "`"}:
+            q = ch
+            cur.append(ch)
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif depth == 0 and ch == op_ch and (i + 1 >= n or expr[i + 1] != "=") and (i == 0 or expr[i - 1] != op_ch):
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _js_split_top_ternary(expr: str) -> tuple[str, str, str] | None:
+    s = expr.strip()
+    if "?" not in s or ":" not in s:
+        return None
+    depth = 0
+    q: str | None = None
+    esc = False
+    q_idx = -1
+    ternary_nesting = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if q is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            i += 1
+            continue
+        if ch in {'"', "'", "`"}:
+            q = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == "?" and (i + 1 >= n or s[i + 1] not in {".", "?"}):
+                if q_idx == -1:
+                    q_idx = i
+                else:
+                    ternary_nesting += 1
+            elif ch == ":" and q_idx != -1:
+                if ternary_nesting == 0:
+                    return s[:q_idx].strip(), s[q_idx + 1 : i].strip(), s[i + 1 :].strip()
+                ternary_nesting -= 1
+        i += 1
+    return None
+
+
+def _js_is_wrapped_sanitizer_term(term: str) -> set[str]:
+    t = term.strip()
+    if not _JS_DIRECT_INLINE_ESCAPE_CALL_RE.match(t):
+        if re.match(r"^\s*path\.basename\s*\(", t):
+            open_p = t.find("(")
+            pc = _js_extract_paren(t, open_p)
+            if pc is not None and pc[1] == len(t) - 1:
+                return {"path"}
+        return set()
+    open_p = t.find("(")
+    pc = _js_extract_paren(t, open_p)
+    if pc is None or pc[1] != len(t) - 1:
+        return set()
+    if re.match(r"^\s*(?:parseInt|parseFloat|Number|BigInt)\s*\(", t):
+        return {"escape", "path", "host", "opt_nodash"}
+    return {"escape"}
+
+
+def _js_collect_vars(
+    expr: str,
+    *,
+    skip_inline_sanitized_subtrees: bool = False,
+    mod_func_names: set[str] | None = None,
+) -> set[str]:
+    s = expr.strip()
+    if not s or _js_is_const_expr(s):
+        return set()
+
+    if skip_inline_sanitized_subtrees:
+        if _js_is_wrapped_sanitizer_term(s):
+            return set()
+        plus_terms = _js_split_top_binop(s, "+")
+        if len(plus_terms) >= 2:
+            acc_v: set[str] = set()
+            for pt in plus_terms:
+                acc_v |= _js_collect_vars(pt, skip_inline_sanitized_subtrees=True, mod_func_names=mod_func_names)
+            return acc_v
+
+    fn_syms = mod_func_names or set()
+    interp_vars: set[str] = set()
+    for tm in re.finditer(r"`(?:\\.|[^`\\])*`", s):
+        for im in re.finditer(r"\$\{([^}]+)\}", tm.group(0)):
+            interp_vars |= _js_collect_vars(
+                im.group(1),
+                skip_inline_sanitized_subtrees=skip_inline_sanitized_subtrees,
+                mod_func_names=mod_func_names,
+            )
+
+    # Strip regex literals `/.../flags` and string/template literals before scanning identifiers
+    no_str = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", " '' ", s)
+    no_rx = re.sub(r"(?<=[=(!,?:&|])\s*/(?![/*])(?:\\.|[^/\\\n])+/[gimsuy]*", " ", no_str)
+
+    out: set[str] = set()
+    for m in _JS_PROP_CHAIN_RE.finditer(no_rx):
+        raw_c = m.group(1)
+        norm_c = _js_normalize_access_chain(raw_c)
+        after = no_rx[m.end() :].lstrip()
+        is_call_head = after.startswith("(")
+        parts = norm_c.split(".")
+        root = parts[0]
+        if root in _JS_BUILTIN_GLOBALS or root in fn_syms:
+            continue
+        if is_call_head:
+            # e.g. `shellEscape(x)` -> skip callee `shellEscape`; `escapeFn.toString()` on `*Fn` callback -> skip;
+            # `str.trim()` -> keep receiver `str`
+            if len(parts) >= 2:
+                recv_chain = ".".join(parts[:-1])
+                meth = parts[-1]
+                if meth == "toString" and (
+                    recv_chain in fn_syms or re.search(r"(?:Fn|Function|Callback)$", recv_chain)
+                ):
+                    continue
+                if recv_chain != "this" and root not in _JS_BUILTIN_GLOBALS:
+                    out.add(recv_chain)
+            continue
+        if norm_c == "this":
+            continue
+        if len(parts) >= 2 and parts[-1] == "length":
+            out.add(".".join(parts[:-1]))
+            continue
+        out.add(norm_c)
+    return out | interp_vars
 
 
 def _js_extract_bracket(text: str, open_idx: int) -> tuple[str, int] | None:
@@ -2136,18 +2828,48 @@ def _js_expr_is_anchored_path(expr: str) -> bool:
     return False
 
 
+def _js_effective_inline_guards(expr: str) -> set[str] | None:
+    s = expr.strip()
+    if not s or _js_is_const_expr(s):
+        return None
+    tern = _js_split_top_ternary(s)
+    if tern is not None:
+        _, t_e, f_e = tern
+        g1 = _js_effective_inline_guards(t_e)
+        g2 = _js_effective_inline_guards(f_e)
+        return g2 if g1 is None else (g1 if g2 is None else (g1 & g2))
+    direct = _js_is_wrapped_sanitizer_term(s)
+    if direct:
+        return set(direct)
+    if s.startswith("`") and s.endswith("`") and len(s) >= 2:
+        inter_t: set[str] | None = None
+        for im in re.finditer(r"\$\{([^}]+)\}", s):
+            gi = _js_effective_inline_guards(im.group(1))
+            if gi is not None:
+                inter_t = set(gi) if inter_t is None else (inter_t & gi)
+        if _js_expr_is_anchored_path(s):
+            inter_t = set(inter_t or set()) | {"path", "opt_nodash", "opt_path_anchored"}
+        return inter_t
+    plus_terms = _js_split_top_binop(s, "+")
+    if len(plus_terms) >= 2:
+        inter_p: set[str] | None = None
+        for pt in plus_terms:
+            gp = _js_effective_inline_guards(pt)
+            if gp is not None:
+                inter_p = set(gp) if inter_p is None else (inter_p & gp)
+        if _js_expr_is_anchored_path(s):
+            inter_p = set(inter_p or set()) | {"path", "opt_nodash", "opt_path_anchored"}
+        return inter_p
+    return set()
+
+
 def _js_inline_guards(expr: str, *, file_has_proto_keys: bool = False) -> tuple[set[str], set[str]]:
-    guards: set[str] = set()
+    eff = _js_effective_inline_guards(expr)
+    guards: set[str] = set(eff) if eff else set()
     origins: set[str] = set()
-    if re.search(r"\b(?:parseInt|parseFloat|Number|BigInt)\s*\(", expr):
-        guards |= {"escape", "path", "host", "opt_nodash"}
-    if re.search(r"\b(?:shellEscape|escapeshellarg|sanitizeShellString|DOMPurify\.sanitize|escapeHtml|sqlstring\.escape)\s*\(", expr):
-        guards.add("escape")
-    if re.search(r"\bpath\.basename\s*\(", expr):
-        guards.add("path")
     if _js_expr_is_anchored_path(expr):
         guards |= {"path", "opt_nodash", "opt_path_anchored"}
-    if re.search(r"\b(?:Object\.hasOwn|\.hasOwnProperty|Object\.create\s*\(\s*null\s*\))\b", expr):
+    if re.search(r"\b(?:Object\.hasOwn|\.hasOwnProperty|Object\.create\s*\(\s*null\s*\)|createNullProtoObjWherePossible)\b", expr):
         guards.add("proto")
     if file_has_proto_keys and re.search(r"\.includes\s*\(", expr):
         guards.add("proto")
@@ -2159,11 +2881,32 @@ def _js_inline_guards(expr: str, *, file_has_proto_keys: bool = False) -> tuple[
     return guards, origins
 
 
+def _js_mask_strings_same_len(expr: str) -> str:
+    chars = list(expr)
+    q: str | None = None
+    esc = False
+    for idx, ch in enumerate(chars):
+        if q is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            chars[idx] = " "
+            continue
+        if ch in {"'", '"', "`"}:
+            q = ch
+            chars[idx] = " "
+    return "".join(chars)
+
+
 def _js_extract_calls(expr: str, line_no: int) -> list[_IrCall]:
     out: list[_IrCall] = []
-    for m in _JS_CALL_RE.finditer(expr):
+    masked = _js_mask_strings_same_len(expr)
+    for m in _JS_CALL_RE.finditer(masked):
         raw = m.group(1)
-        if raw in {"if", "for", "while", "switch", "catch", "function", "return", "typeof"}:
+        if raw in {"if", "for", "while", "switch", "catch", "function", "return", "typeof", "with"}:
             continue
         pc = _js_extract_paren(expr, m.end() - 1)
         if pc is None:
@@ -2388,8 +3131,12 @@ def _js_extract_cwe88_sinks(
     return sinks
 
 
+_JS_CONT_END_OP_RE = re.compile(r"(?:\+=|=|\+|\?|:|\|\||&&|,)\s*$")
+_JS_CONT_START_OP_RE = re.compile(r"^(?:\+(?!=)|\?(?!\.)|:|\|\||&&)")
+
+
 def _js_coalesce_multiline_statements(body_text: str) -> list[tuple[int, str]]:
-    """Coalesce multi-line parenthesized call/return/assignment statements without crossing `{`/`}` blocks."""
+    """Coalesce multi-line expressions, object literals (`const o = { ... };`), and `+`/`?:` continuations."""
     raw_lines = body_text.splitlines()
     out: list[tuple[int, str]] = []
     i = 0
@@ -2399,23 +3146,44 @@ def _js_coalesce_multiline_statements(body_text: str) -> list[tuple[int, str]]:
         if not s or s in {"{", "}"}:
             i += 1
             continue
-        if s.startswith(("if ", "if(", "for ", "for(", "while ", "while(", "switch ", "try", "catch")) or s.endswith(("{", "}", ";")):
+        is_ctrl = s.startswith(("if ", "if(", "else ", "else{", "for ", "for(", "while ", "while(", "switch ", "try", "catch", "finally"))
+        is_obj_lit_assign = (not is_ctrl) and bool(
+            re.match(r"""^(?:(?:const|let|var)\s+)?[A-Za-z_$][\w$.\[\]'"\s]*=(?!=)\s*\{""", s)
+            or re.match(r"^return\s+\{", s)
+        )
+        if is_ctrl or (s.endswith((";", "}")) and not is_obj_lit_assign) or (s.endswith("{") and not is_obj_lit_assign):
             out.append((i, s))
             i += 1
             continue
-        # Count net `(` / `[` balance outside string literals
-        stripped_q = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", "", s)
-        bal = stripped_q.count("(") - stripped_q.count(")") + stripped_q.count("[") - stripped_q.count("]")
+
+        def _net_bal(line_s: str, count_braces: bool) -> int:
+            sq = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", "", line_s)
+            b = sq.count("(") - sq.count(")") + sq.count("[") - sq.count("]")
+            if count_braces:
+                b += sq.count("{") - sq.count("}")
+            return b
+
+        bal = _net_bal(s, is_obj_lit_assign)
         start_i = i
         acc = [s]
-        while bal > 0 and (i + 1) < n and (i - start_i) < 12:
+        while (i + 1) < n and (i - start_i) < 28:
             nxt = raw_lines[i + 1].strip()
-            if nxt.endswith("{") and not nxt.endswith("({"):
+            if not nxt:
+                i += 1
+                continue
+            cur_joined = " ".join(acc)
+            need_more = (
+                bal > 0
+                or bool(_JS_CONT_END_OP_RE.search(cur_joined))
+                or bool(_JS_CONT_START_OP_RE.match(nxt))
+            )
+            if not need_more:
+                break
+            if bal == 0 and nxt.startswith(("if ", "if(", "for ", "for(", "while ", "while(", "try", "return ", "throw ")):
                 break
             i += 1
             acc.append(nxt)
-            sq2 = re.sub(r"""'[^']*'|"[^"]*"|`(?:\\.|[^`\\])*`""", "", nxt)
-            bal += sq2.count("(") - sq2.count(")") + sq2.count("[") - sq2.count("]")
+            bal += _net_bal(nxt, is_obj_lit_assign)
             if bal <= 0 and nxt.endswith(";"):
                 break
         out.append((start_i, " ".join(acc)))
@@ -2446,7 +3214,7 @@ def _js_extract_path_atoms(
             pos_all |= p
             neg_all |= n
         return pos_all, neg_all
-    if re.fullmatch(r"[A-Za-z_$][\w$]*", c):
+    if re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", c):
         if c in bmap:
             return set(bmap[c][0]), set(bmap[c][1])
         return {f"truthy:{c}"}, set()
@@ -2493,346 +3261,833 @@ _JS_TWO_LEVEL_WRITE_CHECK_RE = re.compile(
 )
 
 
+def _js_parse_object_literal_entries(rhs: str) -> list[tuple[str | None, str]] | None:
+    """Parse `{ k1: v1, k2, ...spread }` into `[(key_or_None_for_spread, value_expr), ...]`."""
+    s = rhs.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None
+    close_b = find_matching_brace_c_style(s, 0)
+    if close_b != len(s) - 1:
+        return None
+    inner = s[1:-1].strip()
+    if not inner:
+        return []
+    entries: list[tuple[str | None, str]] = []
+    for item in _js_split_top_args(inner):
+        it = item.strip()
+        if not it:
+            continue
+        if it.startswith("..."):
+            entries.append((None, it[3:].strip()))
+            continue
+        # Find top-level `:` separating property key from value
+        depth = 0
+        q: str | None = None
+        esc = False
+        colon_idx = -1
+        for idx_c, ch in enumerate(it):
+            if q is not None:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == q:
+                    q = None
+                continue
+            if ch in {'"', "'", "`"}:
+                q = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0:
+                colon_idx = idx_c
+                break
+        if colon_idx != -1:
+            raw_k = it[:colon_idx].strip()
+            val_s = it[colon_idx + 1 :].strip()
+            if (raw_k.startswith(("'", '"')) and raw_k.endswith(raw_k[0])) and len(raw_k) >= 2:
+                raw_k = raw_k[1:-1]
+            if re.fullmatch(r"[A-Za-z0-9_$-]+", raw_k) and "." not in raw_k:
+                entries.append((raw_k, val_s))
+        elif re.fullmatch(r"[A-Za-z_$][\w$]*", it):
+            entries.append((it, it))
+    return entries
+
+
+def _js_stmts_always_exit(stmts: list[_Stmt]) -> bool:
+    if not stmts:
+        return False
+    last = stmts[-1]
+    if isinstance(last, (_ReturnStmt, _RaiseStmt)):
+        return True
+    if isinstance(last, _BranchStmt):
+        return last.then_exits and last.else_exits
+    return False
+
+
+def _js_raw_block_always_exits(block_text: str) -> bool:
+    if "try" in block_text and "catch" in block_text:
+        return False
+    lines = [s.strip() for s in block_text.splitlines() if s.strip() and s.strip() not in {"{", "}"}]
+    if not lines:
+        return False
+    return bool(re.match(r"^(?:return\b|throw\b|continue\b|break\b)", lines[-1]))
+
+
 def _js_lower_body_statements(
     body_text: str,
     base_line: int,
     *,
     file_has_proto_keys: bool = False,
-) -> tuple[list[_Stmt], dict[str, str], bool]:
-    stmts: list[_Stmt] = []
+    mod_func_names: set[str] | None = None,
+    falsy_init_fields: set[str] | None = None,
+) -> tuple[list[_Stmt], dict[str, str], bool, dict[str, str]]:
     local_types: dict[str, str] = {}
     alias_origins: dict[str, set[str]] = {}
-    pos_atoms: set[str] = set()
-    neg_atoms: set[str] = set()
     bool_aliases: dict[str, tuple[set[str], set[str]]] = {}
+    container_slots: dict[str, set[str]] = {}
+    container_aliases: dict[str, str] = {}
+    elem_to_collection: dict[str, str] = {}
+    func_ctor_aliases: set[str] = set()
     pruned_dead_sink = False
-    skip_until_rel_idx = -1
-    raw_lines = body_text.splitlines()
+    fn_syms = mod_func_names or set()
+    falsy_fields = falsy_init_fields or set()
 
-    def _js_invalidate_var(vname: str) -> None:
-        nonlocal pos_atoms, neg_atoms
-        pos_atoms = _purge_atoms_for_var(pos_atoms, vname)
-        neg_atoms = _purge_atoms_for_var(neg_atoms, vname)
-        bool_aliases.pop(vname, None)
-        for bk in list(bool_aliases.keys()):
-            bp, bn = bool_aliases[bk]
-            if any(_atom_mentions_var(a, vname) for a in (bp | bn)):
-                bool_aliases.pop(bk, None)
+    def _resolve_alias_path(ap: str) -> str:
+        parts = ap.split(".")
+        if parts[0] in container_aliases:
+            return container_aliases[parts[0]] + ("." + ".".join(parts[1:]) if len(parts) > 1 else "")
+        return ap
 
-    for rel_idx, line in _js_coalesce_multiline_statements(body_text):
-        if rel_idx <= skip_until_rel_idx:
-            continue
-        ln = base_line + rel_idx
+    def _exp_orig(vs: set[str]) -> set[str]:
+        r: set[str] = set()
+        for v in vs:
+            r.add(v)
+            ra = _resolve_alias_path(v)
+            r.add(ra)
+            r |= alias_origins.get(v, set())
+            if v in elem_to_collection:
+                coll = elem_to_collection[v]
+                r.add(coll)
+                r.add(_resolve_alias_path(coll))
+        return r
 
-        # 1. Early-exit or loop-skip (`return` / `throw` / `continue` / `break`) or positive `if (...)` guard
-        if line.startswith("if ") or line.startswith("if("):
-            open_p = line.find("(")
-            pc = _js_extract_paren(line, open_p)
-            if pc is not None:
-                cond, close_p = pc
-                tail = line[close_p + 1 :].strip()
-                is_early_exit = bool(re.search(r"\b(?:return|throw|continue|break)\b", tail))
-                if not is_early_exit and tail.startswith("{"):
-                    lines_slice = body_text.splitlines()[rel_idx : rel_idx + 4]
-                    joined_blk = " ".join(s.strip() for s in lines_slice)
-                    if re.search(r"\{\s*(?:res\.status\([^)]*\)\.[^;]+;\s*)?(?:return|throw|continue|break)\b", joined_blk):
-                        is_early_exit = True
+    def _extract_js_cond_guard(cond: str, *, negated: bool, ln: int) -> tuple[set[str], set[str], list[tuple[_IrCall, bool]]]:
+        gv: set[str] = set()
+        dm: set[str] = set()
+        gcalls: list[tuple[_IrCall, bool]] = []
+        c_strip = cond.strip()
+        chain_pat = r"([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)"
 
-                gv: set[str] = set()
-                dm: set[str] = set()
-                gcalls: list[tuple[_IrCall, bool]] = []
-
-                def _exp_orig(vs: set[str]) -> set[str]:
-                    r = set(vs)
-                    for v in list(vs):
-                        r |= alias_origins.get(v, set())
-                    return r
-
-                req_p, req_n = _js_extract_path_atoms(cond, bool_aliases)
-                then_dead = _atoms_conflict(pos_atoms | req_p, neg_atoms | req_n)
-                if then_dead:
-                    if tail.startswith("{"):
-                        sub_txt = "\n".join(raw_lines[rel_idx:])
-                        b_open = sub_txt.find("{")
-                        b_close = find_matching_brace_c_style(sub_txt, b_open) if b_open != -1 else -1
-                        if b_close != -1:
-                            dead_blk = sub_txt[b_open + 1 : b_close]
-                            if _js_text_has_any_sink(dead_blk):
-                                pruned_dead_sink = True
-                            skip_until_rel_idx = rel_idx + sub_txt[:b_close].count("\n")
-                            continue
-                    else:
-                        if _js_text_has_any_sink(tail):
-                            pruned_dead_sink = True
-                        continue
-
-                if is_early_exit:
-                    pos_atoms |= set(req_n)
-                    neg_atoms |= set(req_p)
-                    for a_eq in req_n:
-                        parts_eq = a_eq.split(":", 2)
-                        if len(parts_eq) == 3 and parts_eq[0] in {"eq", "in"} and parts_eq[2] != "None":
-                            stmts.append(_AssignStmt(target=parts_eq[1], line=ln, is_const=True))
-                    m_dash = re.search(r"\b([A-Za-z_$][\w$]*)\.startsWith\s*\(\s*['\"]-['\"]\s*\)", cond)
-                    if m_dash and not cond.strip().startswith("!"):
-                        gv |= _exp_orig({m_dash.group(1)})
-                        dm |= {"opt_nodash", "opt_flags"}
-                    m_colon = re.search(r"\b([A-Za-z_$][\w$]*)\.(?:includes|indexOf)\s*\(\s*['\"]:['\"]\s*\)", cond)
-                    if m_colon and ("!==" in cond or ">=" in cond or not cond.strip().startswith("!")):
-                        gv |= _exp_orig({m_colon.group(1)})
-                        dm.add("opt_proto")
-                    m_sw = re.search(r"!\s*([A-Za-z_$][\w$]*)\.startsWith\s*\(([^)]*)\)", cond)
-                    if m_sw:
-                        gv |= _exp_orig({m_sw.group(1)})
-                        sw_arg = m_sw.group(2)
-                        if "http://" in sw_arg or "https://" in sw_arg:
-                            dm |= {"host", "opt_proto", "opt_nodash"}
-                        elif "'/'" in sw_arg or '"/"' in sw_arg or "'./'" in sw_arg or '"./"' in sw_arg:
-                            dm |= {"path", "opt_nodash", "opt_path_anchored"}
-                        else:
-                            dm.add("path")
-                    m_inc = re.search(r"!\s*([^()]+)\.(?:includes|has|test)\s*\(\s*([A-Za-z_$][\w$]*)", cond)
-                    if m_inc:
-                        pat_lhs, v_tested = m_inc.group(1), m_inc.group(2)
-                        gv |= _exp_orig({v_tested})
-                        dm |= {"escape", "path", "host"}
-                        if re.search(r"\^\[[A-Za-z0-9_.@:/]+", pat_lhs) or not pat_lhs.strip().startswith("/"):
-                            dm.add("opt_nodash")
-                        if "https?" in pat_lhs:
-                            dm |= {"opt_proto", "opt_nodash"}
-                    m_ty = re.search(r"typeof\s+([A-Za-z_$][\w$]*)\s*!==?\s*['\"]number['\"]", cond)
-                    if m_ty:
-                        gv |= _exp_orig({m_ty.group(1)})
-                        dm |= {"escape", "path", "host"}
-                    m_host = re.search(r"([A-Za-z_$][\w$]*)\.(?:hostname|host|origin)\s*!==?\s*['\"]", cond)
-                    if m_host:
-                        gv |= _exp_orig({m_host.group(1)})
-                        dm.add("host")
-                    if re.search(r"['\"]__proto__['\"]", cond) and re.search(r"['\"]constructor['\"]", cond):
-                        gv |= _exp_orig(_js_collect_vars(cond))
-                        dm.add("proto")
-                    # `if (!helperPred(x)) return/throw/continue;`
-                    if cond.strip().startswith("!"):
-                        cs = _js_extract_calls(cond.strip()[1:], ln)
-                        if cs:
-                            gcalls.append((cs[0], True))
+        if negated:
+            m_dash = re.search(rf"\b{chain_pat}\.startsWith\s*\(\s*['\"]-['\"]\s*\)", c_strip)
+            if m_dash and not c_strip.startswith("!"):
+                gv |= _exp_orig({m_dash.group(1)})
+                dm |= {"opt_nodash", "opt_flags"}
+            m_colon = re.search(rf"\b{chain_pat}\.(?:includes|indexOf)\s*\(\s*['\"]:['\"]\s*\)", c_strip)
+            if m_colon and ("!==" in c_strip or ">=" in c_strip or not c_strip.startswith("!")):
+                gv |= _exp_orig({m_colon.group(1)})
+                dm.add("opt_proto")
+            m_sw = re.search(rf"!\s*{chain_pat}\.startsWith\s*\(([^)]*)\)", c_strip)
+            if m_sw:
+                gv |= _exp_orig({m_sw.group(1)})
+                sw_arg = m_sw.group(2)
+                if "http://" in sw_arg or "https://" in sw_arg:
+                    dm |= {"host", "opt_proto", "opt_nodash"}
+                elif "'/'" in sw_arg or '"/"' in sw_arg or "'./'" in sw_arg or '"./"' in sw_arg:
+                    dm |= {"path", "opt_nodash", "opt_path_anchored"}
                 else:
-                    m_sw_p = re.search(r"\b([A-Za-z_$][\w$]*)\.startsWith\s*\(", cond)
-                    if m_sw_p and not cond.strip().startswith("!"):
-                        gv |= _exp_orig({m_sw_p.group(1)})
-                        dm.add("path")
-                    if not cond.strip().startswith("!"):
-                        cs = _js_extract_calls(cond, ln)
-                        if cs:
-                            gcalls.append((cs[0], True))
+                    dm.add("path")
+            m_inc = re.search(rf"!\s*([^()&|]+)\.(?:includes|has|test)\s*\(\s*{chain_pat}\s*\)", c_strip)
+            if m_inc:
+                pat_lhs, v_tested = m_inc.group(1).strip(), m_inc.group(2)
+                # Ensure any `&&` sibling conjunct only tests existence/type of `v_tested` itself (e.g. `if (opts.localsName && !_JS_IDENTIFIER.test(opts.localsName)) throw`)
+                conj_ok = True
+                if "||" not in c_strip and "&&" in c_strip:
+                    for cj in c_strip.split("&&"):
+                        if ".test(" in cj or ".includes(" in cj or ".has(" in cj:
+                            continue
+                        cj_vars = _js_collect_vars(cj, mod_func_names=fn_syms)
+                        if cj_vars and not all(cv == v_tested or v_tested.startswith(cv + ".") for cv in cj_vars):
+                            conj_ok = False
+                            break
+                if conj_ok:
+                    gv |= _exp_orig({v_tested})
+                    dm |= {"escape", "path", "host"}
+                    if re.search(r"\^\[[A-Za-z0-9_.@:/]+", pat_lhs) or not pat_lhs.startswith("/"):
+                        dm.add("opt_nodash")
+                    if "https?" in pat_lhs:
+                        dm |= {"opt_proto", "opt_nodash"}
+            m_ty = re.search(rf"typeof\s+{chain_pat}\s*!==?\s*['\"]number['\"]", c_strip)
+            if m_ty:
+                gv |= _exp_orig({m_ty.group(1)})
+                dm |= {"escape", "path", "host"}
+            m_host = re.search(rf"{chain_pat}\.(?:hostname|host|origin)\s*!==?\s*['\"]", c_strip)
+            if m_host:
+                gv |= _exp_orig({m_host.group(1)})
+                dm.add("host")
+            if re.search(r"['\"]__proto__['\"]", c_strip) and re.search(r"['\"]constructor['\"]", c_strip):
+                gv |= _exp_orig(_js_collect_vars(c_strip, mod_func_names=fn_syms))
+                dm.add("proto")
+            if c_strip.startswith("!"):
+                cs = _js_extract_calls(c_strip[1:], ln)
+                if cs:
+                    gcalls.append((cs[0], True))
+        else:
+            m_sw_p = re.search(rf"\b{chain_pat}\.startsWith\s*\(([^)]*)\)", c_strip)
+            if m_sw_p and not c_strip.startswith("!"):
+                gv |= _exp_orig({m_sw_p.group(1)})
+                sw_p_arg = m_sw_p.group(2)
+                if "'/'" in sw_p_arg or '"/"' in sw_p_arg or "'./'" in sw_p_arg or '"./"' in sw_p_arg:
+                    dm |= {"path", "opt_nodash", "opt_path_anchored"}
+                else:
+                    dm.add("path")
+            m_test_p = re.search(rf"^([^()!&|]+)\.(?:includes|has|test)\s*\(\s*{chain_pat}\s*\)$", c_strip)
+            if m_test_p:
+                gv |= _exp_orig({m_test_p.group(2)})
+                dm |= {"escape", "path", "host"}
+            if not c_strip.startswith("!"):
+                cs = _js_extract_calls(c_strip, ln)
+                if cs:
+                    gcalls.append((cs[0], True))
+        return gv, dm, gcalls
 
-                if gv or dm or gcalls:
-                    stmts.append(_GuardStmt(line=ln, guarded_vars=gv, guards=dm, guard_calls=gcalls))
-                if re.search(r"\bthrow\b", tail):
-                    stmts.append(_RaiseStmt(line=ln))
+    def _make_js_assign(tgt: str, rhs: str, ln: int) -> _Stmt:
+        tern = _js_split_top_ternary(rhs)
+        if tern is not None:
+            _, t_e, f_e = tern
+            return _BranchStmt(
+                line=ln,
+                then_stmts=[_make_js_assign(tgt, t_e, ln)],
+                else_stmts=[_make_js_assign(tgt, f_e, ln)],
+            )
+        is_c = _js_is_const_expr(rhs)
+        src_t = bool(
+            re.search(
+                r"\b(?:req|request)\.(?:query|body|params|headers|cookies)|"
+                r"\b(?:event|ev)\.data\b|\bprocess\.argv\b|\bURLSearchParams\b",
+                rhs,
+            )
+        )
+        dyn_cat = ("+" in rhs and not is_c) or ("${" in rhs and not is_c)
+        ig, origs = _js_inline_guards(rhs, file_has_proto_keys=file_has_proto_keys)
+        evars_raw = _js_collect_vars(rhs, skip_inline_sanitized_subtrees=True, mod_func_names=fn_syms)
+        evars = set(evars_raw) | {_resolve_alias_path(v) for v in evars_raw if _resolve_alias_path(v) != v}
+        if origs:
+            alias_origins[tgt] = set(origs)
+        elif len(evars_raw) == 1 and not is_c:
+            alias_origins[tgt] = set(evars_raw)
+        return _AssignStmt(
+            target=tgt,
+            line=ln,
+            is_const=is_c,
+            source_taint=src_t,
+            is_dynamic_concat=dyn_cat,
+            expr_vars=evars,
+            calls=_js_extract_calls(rhs, ln),
+            sanitized_guards=ig,
+            alias_origin_vars=origs,
+        )
+
+    def _emit_js_object_slots(tgt: str, rhs: str, ln: int, out_s: list[_Stmt]) -> None:
+        obj_entries = _js_parse_object_literal_entries(rhs)
+        if obj_entries is not None:
+            new_slots: set[str] = set()
+            for k_opt, v_s in obj_entries:
+                if k_opt is None:
+                    sp_src = _js_normalize_access_chain(v_s)
+                    sp_res = _resolve_alias_path(sp_src)
+                    for sk in sorted(container_slots.get(sp_src, ()) | container_slots.get(sp_res, ())):
+                        src_slot = f"{sp_res}.{sk}" if sk in container_slots.get(sp_res, ()) else f"{sp_src}.{sk}"
+                        out_s.append(_AssignStmt(target=f"{tgt}.{sk}", line=ln, expr_vars={src_slot}))
+                        new_slots.add(sk)
+                else:
+                    out_s.append(_make_js_assign(f"{tgt}.{k_opt}", v_s, ln))
+                    new_slots.add(k_opt)
+            if new_slots:
+                container_slots[tgt] = new_slots
+            return
+
+        # Container alias `var opts = this.opts;` or `this.opts = options;`
+        rhs_clean = rhs.split("||", 1)[0].strip()
+        if re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", rhs_clean):
+            src_norm = _js_normalize_access_chain(rhs_clean)
+            if src_norm not in _JS_BUILTIN_GLOBALS:
+                container_aliases[tgt] = _resolve_alias_path(src_norm)
+                for sk in sorted(container_slots.get(src_norm, ())):
+                    out_s.append(_AssignStmt(target=f"{tgt}.{sk}", line=ln, expr_vars={f"{src_norm}.{sk}"}))
+                    container_slots.setdefault(tgt, set()).add(sk)
+
+    def _consume_braced_or_single_stmt(lines_raw: list[str], start_rel: int, after_paren_tail: str) -> tuple[str, int, bool]:
+        """Extract `(inner_block_text, end_rel_idx, was_braced)` starting from `after_paren_tail` on `lines_raw[start_rel]`."""
+        t = after_paren_tail.strip()
+        if t.startswith("{"):
+            sub_txt = "\n".join([t] + lines_raw[start_rel + 1 :])
+            b_close = find_matching_brace_c_style(sub_txt, 0)
+            if b_close != -1:
+                inner = sub_txt[1:b_close]
+                end_rel = start_rel + sub_txt[:b_close].count("\n")
+                return inner, end_rel, True
+        if t:
+            return t, start_rel, False
+        if start_rel + 1 < len(lines_raw):
+            nxt_s = lines_raw[start_rel + 1].strip()
+            if nxt_s.startswith("{"):
+                sub_txt = "\n".join(lines_raw[start_rel + 1 :])
+                b_open = sub_txt.find("{")
+                b_close = find_matching_brace_c_style(sub_txt, b_open)
+                if b_close != -1:
+                    inner = sub_txt[b_open + 1 : b_close]
+                    end_rel = start_rel + 1 + sub_txt[:b_close].count("\n")
+                    return inner, end_rel, True
+            return nxt_s, start_rel + 1, False
+        return "", start_rel, False
+
+    def _lower_block(block_txt: str, blk_base_ln: int, p_atoms: set[str], n_atoms: set[str]) -> list[_Stmt]:
+        nonlocal pruned_dead_sink
+        out_s: list[_Stmt] = []
+        blk_lines = block_txt.splitlines()
+        coalesced = _js_coalesce_multiline_statements(block_txt)
+        idx_c = 0
+        skip_until = -1
+
+        def _inv_var(vname: str) -> None:
+            nonlocal p_atoms, n_atoms
+            p_atoms = _purge_atoms_for_var(p_atoms, vname)
+            n_atoms = _purge_atoms_for_var(n_atoms, vname)
+            bool_aliases.pop(vname, None)
+            for bk in list(bool_aliases.keys()):
+                bp, bn = bool_aliases[bk]
+                if any(_atom_mentions_var(a, vname) for a in (bp | bn)):
+                    bool_aliases.pop(bk, None)
+
+        while idx_c < len(coalesced):
+            rel_idx, line = coalesced[idx_c]
+            idx_c += 1
+            if rel_idx <= skip_until:
+                continue
+            ln = blk_base_ln + rel_idx
+
+            # 0. `try { ... } catch (...) { ... }`
+            if line.startswith("try") and (line == "try" or line[3:].lstrip().startswith("{")):
+                tail_try = line[3:].strip()
+                try_inner, try_end_rel, _ = _consume_braced_or_single_stmt(blk_lines, rel_idx, tail_try)
+                skip_until = try_end_rel
+                try_ir = _lower_block(try_inner, blk_base_ln + rel_idx, set(p_atoms), set(n_atoms))
+                # Check for immediately following `catch`
+                rem_try_line = blk_lines[try_end_rel].strip() if try_end_rel < len(blk_lines) else ""
+                catch_src = ""
+                if "catch" in rem_try_line:
+                    c_pos = rem_try_line.find("catch")
+                    catch_src = rem_try_line[c_pos:]
+                    c_rel = try_end_rel
+                elif try_end_rel + 1 < len(blk_lines) and blk_lines[try_end_rel + 1].strip().startswith("catch"):
+                    catch_src = blk_lines[try_end_rel + 1].strip()
+                    c_rel = try_end_rel + 1
+                else:
+                    c_rel = -1
+                if c_rel != -1 and catch_src:
+                    after_c = catch_src[5:].strip()
+                    if after_c.startswith("("):
+                        pc_c = _js_extract_paren(after_c, 0)
+                        after_c = after_c[pc_c[1] + 1 :].strip() if pc_c else ""
+                    catch_inner, catch_end_rel, _ = _consume_braced_or_single_stmt(blk_lines, c_rel, after_c)
+                    skip_until = catch_end_rel
+                    catch_ir = _lower_block(catch_inner, blk_base_ln + c_rel, set(p_atoms), set(n_atoms))
+                    out_s.append(
+                        _BranchStmt(
+                            line=ln,
+                            then_stmts=try_ir,
+                            else_stmts=catch_ir,
+                            then_exits=_js_stmts_always_exit(try_ir) or _js_raw_block_always_exits(try_inner),
+                            else_exits=_js_stmts_always_exit(catch_ir) or _js_raw_block_always_exits(catch_inner),
+                        )
+                    )
+                else:
+                    out_s.extend(try_ir)
                 continue
 
-        if line.startswith("throw ") or line.startswith("throw new "):
-            stmts.append(_RaiseStmt(line=ln))
-            continue
+            # 1. Structured `if (...) { ... } [else if / else ...]`
+            if line.startswith("if ") or line.startswith("if("):
+                open_p = line.find("(")
+                pc = _js_extract_paren(line, open_p)
+                if pc is not None:
+                    cond, close_p = pc
+                    tail = line[close_p + 1 :].strip()
+                    then_inner, then_end_rel, _ = _consume_braced_or_single_stmt(blk_lines, rel_idx, tail)
+                    skip_until = then_end_rel
 
-        # 2. Sinks check on line (Command, SQL, FS Path, Electron loadURL)
-        for call in _js_extract_calls(line, ln):
-            bare = call.bare_name
-            raw_c = call.raw_callee
-            m_pos = line.find(raw_c)
-            open_idx = line.find("(", m_pos + len(raw_c)) if m_pos != -1 else -1
-            pc_arg = _js_extract_paren(line, open_idx) if open_idx != -1 else None
-            raw_args = _js_split_top_args(pc_arg[0]) if pc_arg else []
-            a0_str = raw_args[0] if raw_args else ""
+                    # Check attached `else` / `else if`
+                    else_inner = ""
+                    has_else = False
+                    end_line_txt = blk_lines[then_end_rel].strip() if then_end_rel < len(blk_lines) else ""
+                    m_same_else = re.search(r"\}\s*else\b(.*)$", end_line_txt)
+                    else_rel = -1
+                    else_tail = ""
+                    if m_same_else:
+                        has_else = True
+                        else_rel = then_end_rel
+                        else_tail = m_same_else.group(1).strip()
+                    elif then_end_rel + 1 < len(blk_lines) and re.match(r"^else\b", blk_lines[then_end_rel + 1].strip()):
+                        has_else = True
+                        else_rel = then_end_rel + 1
+                        else_tail = blk_lines[else_rel].strip()[4:].strip()
 
-            if bare in {"exec", "execSync"} and raw_c not in {"RegExp.exec"} and not (call.receiver and "regex" in call.receiver.lower()):
-                if not re.search(r"/[^/]+/[gimsuy]*\.exec\s*\(", line):
+                    if has_else and else_rel != -1:
+                        if else_tail.startswith(("if ", "if(")):
+                            op2 = else_tail.find("(")
+                            pc2 = _js_extract_paren(else_tail, op2)
+                            if pc2 is not None:
+                                t2 = else_tail[pc2[1] + 1 :].strip()
+                                elif_lines = [else_tail] + blk_lines[else_rel + 1 :]
+                                _, e2_rel, _ = _consume_braced_or_single_stmt(elif_lines, 0, t2)
+                                cur_end = else_rel + e2_rel
+                                for _ in range(64):
+                                    el_line = blk_lines[cur_end].strip() if cur_end < len(blk_lines) else ""
+                                    m_se = re.search(r"\}\s*else\b(.*)$", el_line)
+                                    if m_se:
+                                        et = m_se.group(1).strip()
+                                        if et.startswith(("if ", "if(")):
+                                            pc3 = _js_extract_paren(et, et.find("("))
+                                            t3 = et[pc3[1] + 1 :].strip() if pc3 else ""
+                                            _, ee, _ = _consume_braced_or_single_stmt(blk_lines, cur_end, t3)
+                                        else:
+                                            _, ee, _ = _consume_braced_or_single_stmt(blk_lines, cur_end, et)
+                                        if ee <= cur_end:
+                                            break
+                                        cur_end = ee
+                                    elif cur_end + 1 < len(blk_lines) and re.match(r"^else\b", blk_lines[cur_end + 1].strip()):
+                                        et = blk_lines[cur_end + 1].strip()[4:].strip()
+                                        if et.startswith(("if ", "if(")):
+                                            pc3 = _js_extract_paren(et, et.find("("))
+                                            t3 = et[pc3[1] + 1 :].strip() if pc3 else ""
+                                            _, ee, _ = _consume_braced_or_single_stmt(blk_lines, cur_end + 1, t3)
+                                        else:
+                                            _, ee, _ = _consume_braced_or_single_stmt(blk_lines, cur_end + 1, et)
+                                        if ee <= cur_end:
+                                            cur_end = cur_end + 1
+                                            break
+                                        cur_end = ee
+                                    else:
+                                        break
+                                else_inner = "\n".join([else_tail] + blk_lines[else_rel + 1 : cur_end + 1])
+                                skip_until = max(skip_until, cur_end)
+                        else:
+                            else_inner, else_end_rel, _ = _consume_braced_or_single_stmt(blk_lines, else_rel, else_tail)
+                            skip_until = else_end_rel
+
+                    req_p, req_n = _js_extract_path_atoms(cond, bool_aliases)
+                    then_dead = _atoms_conflict(p_atoms | req_p, n_atoms | req_n)
+                    else_dead = _atoms_conflict(p_atoms | req_n, n_atoms | req_p)
+
+                    if then_dead and else_dead:
+                        if _js_text_has_any_sink(then_inner + "\n" + else_inner):
+                            pruned_dead_sink = True
+                        continue
+                    if then_dead:
+                        if _js_text_has_any_sink(then_inner):
+                            pruned_dead_sink = True
+                        if has_else:
+                            out_s.extend(_lower_block(else_inner, blk_base_ln + max(rel_idx, else_rel), set(p_atoms | req_n), set(n_atoms | req_p)))
+                        continue
+                    if else_dead:
+                        if has_else and _js_text_has_any_sink(else_inner):
+                            pruned_dead_sink = True
+                        gv_p, dm_p, gc_p = _extract_js_cond_guard(cond, negated=False, ln=ln)
+                        if gv_p or dm_p or gc_p:
+                            out_s.append(_GuardStmt(line=ln, guarded_vars=gv_p, guards=dm_p, guard_calls=gc_p))
+                        for a_eq in req_p:
+                            peq = a_eq.split(":", 2)
+                            if len(peq) == 3 and peq[0] in {"eq", "in"} and peq[2] != "None":
+                                out_s.append(_AssignStmt(target=peq[1], line=ln, is_const=True))
+                        out_s.extend(_lower_block(then_inner, ln, set(p_atoms | req_p), set(n_atoms | req_n)))
+                        continue
+
+                    then_ir: list[_Stmt] = []
+                    gv_t, dm_t, gc_t = _extract_js_cond_guard(cond, negated=False, ln=ln)
+                    if gv_t or dm_t or gc_t:
+                        then_ir.append(_GuardStmt(line=ln, guarded_vars=gv_t, guards=dm_t, guard_calls=gc_t))
+                    for a_eq in req_p:
+                        peq = a_eq.split(":", 2)
+                        if len(peq) == 3 and peq[0] in {"eq", "in"} and peq[2] != "None":
+                            then_ir.append(_AssignStmt(target=peq[1], line=ln, is_const=True))
+                    # Inside `if (!this.field)` where `this.field` was falsy-initialized in constructor, seed `this.field` as constant empty before `then` body runs
+                    m_lazy = re.fullmatch(r"!\s*(this\.[A-Za-z_$][\w$]*)", cond.strip())
+                    lazy_field = m_lazy.group(1) if m_lazy else ""
+                    if lazy_field and lazy_field in falsy_fields:
+                        then_ir.append(_AssignStmt(target=lazy_field, line=ln, is_const=True))
+                    then_ir.extend(_lower_block(then_inner, ln, set(p_atoms | req_p), set(n_atoms | req_n)))
+                    t_exits = _js_stmts_always_exit(then_ir) or _js_raw_block_always_exits(then_inner)
+
+                    if t_exits and not has_else:
+                        out_s.append(_BranchStmt(line=ln, then_stmts=then_ir, else_stmts=[], then_exits=True))
+                        p_atoms |= set(req_n)
+                        n_atoms |= set(req_p)
+                        for a_eq in req_n:
+                            peq = a_eq.split(":", 2)
+                            if len(peq) == 3 and peq[0] in {"eq", "in"} and peq[2] != "None":
+                                out_s.append(_AssignStmt(target=peq[1], line=ln, is_const=True))
+                        gv_n, dm_n, gc_n = _extract_js_cond_guard(cond, negated=True, ln=ln)
+                        if gv_n or dm_n or gc_n:
+                            out_s.append(_GuardStmt(line=ln, guarded_vars=gv_n, guards=dm_n, guard_calls=gc_n))
+                        continue
+
+                    else_ir: list[_Stmt] = []
+                    for a_f in req_p:
+                        if a_f.startswith("truthy:"):
+                            vf = a_f.split(":", 1)[1]
+                            vf_res = _resolve_alias_path(vf)
+                            else_ir.append(_AssignStmt(target=vf, line=ln, is_const=True))
+                            if vf_res != vf:
+                                else_ir.append(_AssignStmt(target=vf_res, line=ln, is_const=True))
+                    if has_else:
+                        gv_e, dm_e, gc_e = _extract_js_cond_guard(cond, negated=True, ln=ln)
+                        if gv_e or dm_e or gc_e:
+                            else_ir.append(_GuardStmt(line=ln, guarded_vars=gv_e, guards=dm_e, guard_calls=gc_e))
+                        for a_eq in req_n:
+                            peq = a_eq.split(":", 2)
+                            if len(peq) == 3 and peq[0] in {"eq", "in"} and peq[2] != "None":
+                                else_ir.append(_AssignStmt(target=peq[1], line=ln, is_const=True))
+                        else_ir.extend(_lower_block(else_inner, blk_base_ln + max(rel_idx, else_rel), set(p_atoms | req_n), set(n_atoms | req_p)))
+                    e_exits = (_js_stmts_always_exit(else_ir) or _js_raw_block_always_exits(else_inner)) if has_else else False
+
+                    is_idemp_lazy = bool(
+                        not has_else
+                        and lazy_field
+                        and lazy_field in falsy_fields
+                        and any(isinstance(ts, _AssignStmt) and ts.target == lazy_field and not ts.is_const for ts in then_ir)
+                    )
+                    out_s.append(
+                        _BranchStmt(
+                            line=ln,
+                            then_stmts=then_ir,
+                            else_stmts=else_ir,
+                            then_exits=t_exits,
+                            else_exits=e_exits,
+                            idempotent_lazy_init=is_idemp_lazy,
+                        )
+                    )
+                    continue
+
+            # 1b. Structured `for (...) { ... }` / `while (...) { ... }`
+            if line.startswith(("for ", "for(", "while ", "while(")):
+                open_p = line.find("(")
+                pc_l = _js_extract_paren(line, open_p)
+                if pc_l is not None:
+                    hdr_in, close_pl = pc_l
+                    m_for_of = re.match(r"^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+([A-Za-z_$][\w$.]*)", hdr_in.strip())
+                    if m_for_of:
+                        elem_to_collection[m_for_of.group(1)] = _resolve_alias_path(m_for_of.group(2))
+                    tail_l = line[close_pl + 1 :].strip()
+                    loop_inner, loop_end_rel, _ = _consume_braced_or_single_stmt(blk_lines, rel_idx, tail_l)
+                    skip_until = loop_end_rel
+                    out_s.extend(_lower_block(loop_inner, ln, set(p_atoms), set(n_atoms)))
+                    continue
+
+            if line.startswith("throw ") or line.startswith("throw new ") or line == "throw;":
+                out_s.append(_RaiseStmt(line=ln))
+                continue
+
+            # Track `ctor = Function;` / `ctor = (new Function('return (async function(){}).constructor;'))();`
+            m_ctor_fn = re.match(
+                r"^(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:Function\b|\(\s*new\s+Function\s*\([^)]*\)\s*\)\s*\(\s*\))",
+                line,
+            )
+            if m_ctor_fn:
+                func_ctor_aliases.add(m_ctor_fn.group(1))
+
+            # 2. Sinks check on line (Command, Dynamic Code Eval / `new Function` / `new ctor`, SQL, FS Path, Electron)
+            for call in _js_extract_calls(line, ln):
+                bare = call.bare_name
+                raw_c = call.raw_callee
+                m_pos = line.find(raw_c)
+                open_idx = line.find("(", m_pos + len(raw_c)) if m_pos != -1 else -1
+                pc_arg = _js_extract_paren(line, open_idx) if open_idx != -1 else None
+                raw_args = _js_split_top_args(pc_arg[0]) if pc_arg else []
+                a0_str = raw_args[0] if raw_args else ""
+                a0_vars = _js_collect_vars(a0_str, skip_inline_sanitized_subtrees=True, mod_func_names=fn_syms)
+                a0_vars |= {_resolve_alias_path(v) for v in list(a0_vars)}
+
+                if bare in {"exec", "execSync"} and raw_c not in {"RegExp.exec"} and not (call.receiver and "regex" in call.receiver.lower()):
+                    if not re.search(r"/[^/]+/[gimsuy]*\.exec\s*\(", line) and call.receiver not in {"pat", "re", "regex", "rx"}:
+                        ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
+                        out_s.append(
+                            _SinkStmt(
+                                line=ln,
+                                sink_kind="command_exec",
+                                sink_signal="command_exec",
+                                required_guard="escape",
+                                arg_vars=a0_vars,
+                                inline_calls=_js_extract_calls(a0_str, ln),
+                                inline_guards=ig,
+                                is_const_arg=_js_is_const_expr(a0_str),
+                                detail=f"{raw_c}(...)",
+                            )
+                        )
+                elif bare in {"spawn", "spawnSync"} and "shell" in line and "true" in line:
                     ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
-                    stmts.append(
+                    out_s.append(
                         _SinkStmt(
                             line=ln,
                             sink_kind="command_exec",
                             sink_signal="command_exec",
                             required_guard="escape",
-                            arg_vars=call.arg_vars[0] if call.arg_vars else set(),
+                            arg_vars=a0_vars,
                             inline_calls=_js_extract_calls(a0_str, ln),
                             inline_guards=ig,
-                            is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
+                            is_const_arg=_js_is_const_expr(a0_str),
+                            detail=f"{raw_c}(..., shell:true)",
+                        )
+                    )
+                elif raw_c in {"eval", "Function", "vm.runInNewContext", "vm.runInThisContext"} or (
+                    raw_c in func_ctor_aliases and re.search(rf"\bnew\s+{re.escape(raw_c)}\s*\(", line)
+                ):
+                    # `new Function(p1, ..., body)` compiles ALL arguments!
+                    all_eval_const = all(_js_is_const_expr(a) for a in raw_args) if raw_args else True
+                    all_eval_vars: set[str] = set()
+                    inter_eval_ig: set[str] | None = None
+                    eval_icalls: list[_IrCall] = []
+                    for ra in raw_args:
+                        if _js_is_const_expr(ra):
+                            continue
+                        rvs = _js_collect_vars(ra, skip_inline_sanitized_subtrees=True, mod_func_names=fn_syms)
+                        rvs |= {_resolve_alias_path(v) for v in list(rvs)}
+                        all_eval_vars |= rvs
+                        rig, _ = _js_inline_guards(ra, file_has_proto_keys=file_has_proto_keys)
+                        inter_eval_ig = set(rig) if inter_eval_ig is None else (inter_eval_ig & rig)
+                        eval_icalls.extend(_js_extract_calls(ra, ln))
+                    out_s.append(
+                        _SinkStmt(
+                            line=ln,
+                            sink_kind="command_exec",
+                            sink_signal="code_eval",
+                            required_guard="escape",
+                            arg_vars=all_eval_vars,
+                            inline_calls=eval_icalls,
+                            inline_guards=(inter_eval_ig or set()),
+                            is_const_arg=all_eval_const,
                             detail=f"{raw_c}(...)",
                         )
                     )
-            elif bare in {"spawn", "spawnSync"} and "shell" in line and "true" in line:
-                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
-                stmts.append(
-                    _SinkStmt(
-                        line=ln,
-                        sink_kind="command_exec",
-                        sink_signal="command_exec",
-                        required_guard="escape",
-                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
-                        inline_calls=_js_extract_calls(a0_str, ln),
-                        inline_guards=ig,
-                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
-                        detail=f"{raw_c}(..., shell:true)",
-                    )
-                )
-            elif raw_c in {"eval", "Function", "vm.runInNewContext", "vm.runInThisContext"}:
-                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
-                stmts.append(
-                    _SinkStmt(
-                        line=ln,
-                        sink_kind="command_exec",
-                        sink_signal="command_exec",
-                        required_guard="escape",
-                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
-                        inline_calls=_js_extract_calls(a0_str, ln),
-                        inline_guards=ig,
-                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
-                        detail=f"{raw_c}(...)",
-                    )
-                )
-            elif bare in {"readFile", "readFileSync", "writeFile", "writeFileSync", "unlink", "unlinkSync", "sendFile", "createReadStream"}:
-                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
-                stmts.append(
-                    _SinkStmt(
-                        line=ln,
-                        sink_kind="path_file_io",
-                        sink_signal="path_file_zip",
-                        required_guard="path",
-                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
-                        inline_calls=_js_extract_calls(a0_str, ln),
-                        inline_guards=ig,
-                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
-                        detail=f"{raw_c}(...)",
-                    )
-                )
-            elif bare == "query" and call.receiver and not _JS_CONST_LIT_RE.match(a0_str):
-                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
-                is_inline_cat = ("+" in a0_str) or ("${" in a0_str)
-                stmts.append(
-                    _SinkStmt(
-                        line=ln,
-                        sink_kind="sql_raw",
-                        sink_signal="sql_query",
-                        required_guard="escape",
-                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
-                        inline_calls=_js_extract_calls(a0_str, ln),
-                        inline_guards=ig,
-                        is_const_arg=False,
-                        requires_concat_for_sql=not is_inline_cat,
-                        detail=f"{raw_c}(dynamic_sql)",
-                    )
-                )
-            elif bare in {"loadURL", "executeJavaScript"}:
-                ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
-                stmts.append(
-                    _SinkStmt(
-                        line=ln,
-                        sink_kind="web_view_load",
-                        sink_signal="electron_ipc",
-                        required_guard="host" if bare == "loadURL" else "escape",
-                        arg_vars=call.arg_vars[0] if call.arg_vars else set(),
-                        inline_calls=_js_extract_calls(a0_str, ln),
-                        inline_guards=ig,
-                        is_const_arg=bool(_JS_CONST_LIT_RE.match(a0_str)),
-                        detail=f"{raw_c}(...)",
-                    )
-                )
-
-        # 3. Return statement
-        if line.startswith("return ") or line == "return;":
-            rhs = line[len("return") :].rstrip(";").strip()
-            ig, _ = _js_inline_guards(rhs, file_has_proto_keys=file_has_proto_keys)
-            if re.search(r"\.startsWith\s*\(", rhs):
-                ig.add("path")
-            elif re.search(r"\.(?:includes|has|test)\s*\(", rhs):
-                ig |= {"escape", "path", "host"}
-                if file_has_proto_keys:
-                    ig.add("proto")
-            elif re.search(r"\.(?:hostname|origin)\s*===", rhs):
-                ig.add("host")
-            stmts.append(
-                _ReturnStmt(
-                    line=ln,
-                    ret_vars=_js_collect_vars(rhs),
-                    ret_calls=_js_extract_calls(rhs, ln),
-                    ret_guards=ig,
-                    is_const=bool(not rhs or _JS_CONST_LIT_RE.match(rhs)),
-                )
-            )
-            continue
-
-        # 4. Destructuring assignment `const { a, b } = rhs;`
-        m_destr = re.match(r"^(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(.+?);?$", line)
-        if m_destr:
-            raw_fields, rhs = m_destr.group(1), m_destr.group(2).strip()
-            src_t = bool(re.search(r"\b(?:req|request)\.(?:query|body|params|headers)|process\.argv|location\.search", rhs))
-            evars = _js_collect_vars(rhs)
-            for fpart in raw_fields.split(","):
-                f_clean = fpart.split("=", 1)[0].strip()
-                tgt = f_clean.split(":", 1)[-1].strip()
-                if re.fullmatch(r"[A-Za-z_$][\w$]*", tgt):
-                    _js_invalidate_var(tgt)
-                    stmts.append(
-                        _AssignStmt(
-                            target=tgt,
+                elif bare in {"readFile", "readFileSync", "writeFile", "writeFileSync", "unlink", "unlinkSync", "sendFile", "createReadStream"}:
+                    ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
+                    out_s.append(
+                        _SinkStmt(
                             line=ln,
-                            is_const=False,
-                            source_taint=src_t,
-                            expr_vars=evars,
-                            calls=_js_extract_calls(rhs, ln),
+                            sink_kind="path_file_io",
+                            sink_signal="path_file_zip",
+                            required_guard="path",
+                            arg_vars=a0_vars,
+                            inline_calls=_js_extract_calls(a0_str, ln),
+                            inline_guards=ig,
+                            is_const_arg=_js_is_const_expr(a0_str),
+                            detail=f"{raw_c}(...)",
                         )
                     )
-            continue
+                elif bare == "query" and call.receiver and not _js_is_const_expr(a0_str):
+                    ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
+                    is_inline_cat = ("+" in a0_str) or ("${" in a0_str)
+                    out_s.append(
+                        _SinkStmt(
+                            line=ln,
+                            sink_kind="sql_raw",
+                            sink_signal="sql_query",
+                            required_guard="escape",
+                            arg_vars=a0_vars,
+                            inline_calls=_js_extract_calls(a0_str, ln),
+                            inline_guards=ig,
+                            is_const_arg=False,
+                            requires_concat_for_sql=not is_inline_cat,
+                            detail=f"{raw_c}(dynamic_sql)",
+                        )
+                    )
+                elif bare in {"loadURL", "executeJavaScript"}:
+                    ig, _ = _js_inline_guards(a0_str, file_has_proto_keys=file_has_proto_keys)
+                    out_s.append(
+                        _SinkStmt(
+                            line=ln,
+                            sink_kind="web_view_load",
+                            sink_signal="electron_ipc",
+                            required_guard="host" if bare == "loadURL" else "escape",
+                            arg_vars=a0_vars,
+                            inline_calls=_js_extract_calls(a0_str, ln),
+                            inline_guards=ig,
+                            is_const_arg=_js_is_const_expr(a0_str),
+                            detail=f"{raw_c}(...)",
+                        )
+                    )
 
-        # 5. Standard assignment `(const|let|var)? target = rhs;`
-        m_asgn = re.match(r"^(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?!=)(.+?);?$", line)
-        if m_asgn:
-            tgt, rhs = m_asgn.group(1), m_asgn.group(2).strip()
-            m_new = re.match(r"^new\s+([A-Z][\w$]*)\s*\(", rhs)
-            if m_new:
-                local_types[tgt] = m_new.group(1)
-            is_c = bool(_JS_CONST_LIT_RE.match(rhs))
-            src_t = bool(
-                re.search(
-                    r"\b(?:req|request)\.(?:query|body|params|headers|cookies)|"
-                    r"\b(?:event|ev)\.data\b|\bprocess\.argv\b|\bURLSearchParams\b",
-                    rhs,
+            # 3. Return statement (including ternary `return cond ? a : b;`)
+            if line.startswith("return ") or line == "return;":
+                rhs = line[len("return") :].rstrip(";").strip()
+                tern_r = _js_split_top_ternary(rhs)
+                if tern_r is not None:
+                    tmp_rv = f"__js_ret_{ln}"
+                    out_s.append(_make_js_assign(tmp_rv, rhs, ln))
+                    out_s.append(_ReturnStmt(line=ln, ret_vars={tmp_rv}, is_const=_js_is_const_expr(rhs)))
+                    continue
+                ig, _ = _js_inline_guards(rhs, file_has_proto_keys=file_has_proto_keys)
+                if re.search(r"\.startsWith\s*\(", rhs):
+                    ig.add("path")
+                elif re.search(r"\.(?:includes|has|test)\s*\(", rhs):
+                    ig |= {"escape", "path", "host"}
+                    if file_has_proto_keys:
+                        ig.add("proto")
+                elif re.search(r"\.(?:hostname|origin)\s*===", rhs):
+                    ig.add("host")
+                out_s.append(
+                    _ReturnStmt(
+                        line=ln,
+                        ret_vars=_js_collect_vars(rhs, skip_inline_sanitized_subtrees=True, mod_func_names=fn_syms),
+                        ret_calls=_js_extract_calls(rhs, ln),
+                        ret_guards=ig,
+                        is_const=_js_is_const_expr(rhs),
+                    )
                 )
-            )
-            dyn_cat = ("+" in rhs and not is_c) or ("${" in rhs)
-            ig, origs = _js_inline_guards(rhs, file_has_proto_keys=file_has_proto_keys)
-            evars = _js_collect_vars(rhs)
-            p_rhs_atoms, n_rhs_atoms = _js_extract_path_atoms(rhs, bool_aliases)
-            _js_invalidate_var(tgt)
-            if (p_rhs_atoms or n_rhs_atoms) and not re.fullmatch(r"[A-Za-z_$][\w$]*", rhs):
-                bool_aliases[tgt] = (p_rhs_atoms, n_rhs_atoms)
-            if origs:
-                alias_origins[tgt] = set(origs)
-            elif len(evars) == 1 and not is_c:
-                alias_origins[tgt] = set(evars)
-            stmts.append(
-                _AssignStmt(
-                    target=tgt,
-                    line=ln,
-                    is_const=is_c,
-                    source_taint=src_t,
-                    is_dynamic_concat=dyn_cat,
-                    expr_vars=evars,
-                    calls=_js_extract_calls(rhs, ln),
-                    sanitized_guards=ig,
-                    alias_origin_vars=origs,
-                )
-            )
-            continue
+                continue
 
-        # 6. Standalone call statement (`assertSafePath(base, p);`)
-        cs_line = _js_extract_calls(line, ln)
-        for c in cs_line:
-            stmts.append(_CallStmt(line=ln, call=c))
+            # 4. Property-sensitive destructuring `const { a, b: localB, c = 'def' } = rhs;`
+            m_destr = re.match(r"^(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(.+?);?$", line)
+            if m_destr:
+                raw_fields, rhs = m_destr.group(1), m_destr.group(2).strip()
+                src_t = bool(re.search(r"\b(?:req|request)\.(?:query|body|params|headers)|process\.argv|location\.search", rhs))
+                rhs_is_simple = bool(re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", rhs))
+                rhs_base = _resolve_alias_path(_js_normalize_access_chain(rhs)) if rhs_is_simple else ""
+                evars_rhs = _js_collect_vars(rhs, mod_func_names=fn_syms)
+                for fpart in _js_split_top_args(raw_fields):
+                    def_expr = ""
+                    if "=" in fpart:
+                        lhs_f, def_expr = [x.strip() for x in fpart.split("=", 1)]
+                    else:
+                        lhs_f = fpart.strip()
+                    if ":" in lhs_f:
+                        prop_k, tgt = [x.strip() for x in lhs_f.split(":", 1)]
+                    else:
+                        prop_k = tgt = lhs_f
+                    if re.fullmatch(r"[A-Za-z_$][\w$]*", tgt) and re.fullmatch(r"[A-Za-z_$][\w$]*", prop_k):
+                        _inv_var(tgt)
+                        prop_evars = {f"{rhs_base}.{prop_k}"} if (rhs_base and not src_t) else set(evars_rhs)
+                        if def_expr and not _js_is_const_expr(def_expr):
+                            prop_evars |= _js_collect_vars(def_expr, mod_func_names=fn_syms)
+                        out_s.append(
+                            _AssignStmt(
+                                target=tgt,
+                                line=ln,
+                                is_const=False,
+                                source_taint=src_t,
+                                expr_vars=prop_evars,
+                                calls=_js_extract_calls(rhs, ln),
+                            )
+                        )
+                continue
 
-    return stmts, local_types, pruned_dead_sink
+            # 5a. Compound `+=` assignment: `prepended += rhs;` / `this.source += rhs;`
+            m_aug = re.match(
+                r"""^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[(?:'[^'\.\]]+'|"[^"\.\]]+")\])*)\s*\+=\s*(.+?);?$""",
+                line,
+            )
+            if m_aug:
+                tgt_aug = _js_normalize_access_chain(m_aug.group(1))
+                tgt_res = _resolve_alias_path(tgt_aug)
+                rhs_aug = m_aug.group(2).strip()
+                _inv_var(tgt_aug)
+                rhs_c = _js_is_const_expr(rhs_aug)
+                ig_a, _ = _js_inline_guards(rhs_aug, file_has_proto_keys=file_has_proto_keys)
+                rhs_ev = _js_collect_vars(rhs_aug, skip_inline_sanitized_subtrees=True, mod_func_names=fn_syms)
+                rhs_ev |= {_resolve_alias_path(v) for v in list(rhs_ev)}
+                # Emit temp for RHS when RHS is a sanitized sub-expression so `tgt += sanitizedTerm` intersects `{tgt, tmp_rhs}` cleanly
+                if ig_a and not rhs_ev and not rhs_c:
+                    tmp_aug = f"__aug_rhs_{ln}"
+                    out_s.append(_AssignStmt(target=tmp_aug, line=ln, sanitized_guards=ig_a, calls=_js_extract_calls(rhs_aug, ln)))
+                    rhs_ev = {tmp_aug}
+                if "." not in tgt_aug:
+                    container_aliases.pop(tgt_aug, None)
+                    tgt_res = tgt_aug
+                for write_t in ({tgt_aug, tgt_res} if ("." in tgt_aug and tgt_res != tgt_aug) else {tgt_aug}):
+                    out_s.append(
+                        _AssignStmt(
+                            target=write_t,
+                            line=ln,
+                            is_const=False,
+                            source_taint=bool(re.search(r"\b(?:req|request)\.(?:query|body|params|headers)", rhs_aug)),
+                            is_dynamic_concat=True,
+                            expr_vars={write_t} | rhs_ev,
+                            calls=_js_extract_calls(rhs_aug, ln),
+                        )
+                    )
+                continue
+
+            # 5b. Standard & property/bracket assignment `(const|let|var)? target = rhs;` / `obj.prop = rhs;` / `obj['prop'] = rhs;`
+            m_asgn = re.match(
+                r"^(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[[^\];=]+\])*)\s*=\s*(?!=)(.+?);?$",
+                line,
+            )
+            if m_asgn:
+                raw_lhs, rhs = m_asgn.group(1).strip(), m_asgn.group(2).strip()
+                # Check dynamic bracket write `obj[dynKey] = rhs` (excluding two-level prototype-pollution writes handled separately)
+                m_dyn_brk = re.fullmatch(r"""([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\[([^'"\]]+)\]""", raw_lhs)
+                if m_dyn_brk:
+                    b_dyn = _resolve_alias_path(_js_normalize_access_chain(m_dyn_brk.group(1)))
+                    weak_s: list[_Stmt] = [_make_js_assign(b_dyn, rhs, ln)]
+                    for sk in sorted(container_slots.get(b_dyn, ())):
+                        weak_s.append(_make_js_assign(f"{b_dyn}.{sk}", rhs, ln))
+                    out_s.append(_BranchStmt(line=ln, then_stmts=weak_s, else_stmts=[]))
+                    continue
+
+                if "[" in raw_lhs and not re.search(r"""\[(?:'[^'\.\]]+'|"[^"\.\]]+")\]$""", raw_lhs):
+                    continue
+
+                tgt = _js_normalize_access_chain(raw_lhs)
+                if "." not in tgt:
+                    container_aliases.pop(tgt, None)
+                tgt_res = _resolve_alias_path(tgt) if "." in tgt else tgt
+                if "." in tgt:
+                    b_o, k_s = tgt.rsplit(".", 1)
+                    container_slots.setdefault(b_o, set()).add(k_s)
+                if "." in tgt_res:
+                    b_o2, k_s2 = tgt_res.rsplit(".", 1)
+                    container_slots.setdefault(b_o2, set()).add(k_s2)
+
+                m_new = re.match(r"^new\s+([A-Z][\w$]*)\s*\(", rhs)
+                if m_new:
+                    local_types[tgt] = m_new.group(1)
+
+                # Record array indexing `var name = opts.destructuredLocals[i];` for element->collection guard propagation
+                m_elem = re.fullmatch(r"""([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\[[^'"\]]+\]""", rhs)
+                if m_elem:
+                    coll_norm = _js_normalize_access_chain(m_elem.group(1))
+                    elem_to_collection[tgt] = _resolve_alias_path(coll_norm)
+                    rhs = coll_norm
+
+                p_rhs_atoms, n_rhs_atoms = _js_extract_path_atoms(rhs, bool_aliases)
+                _inv_var(tgt)
+                if (p_rhs_atoms or n_rhs_atoms) and not re.fullmatch(r"[A-Za-z_$][\w$]*", rhs):
+                    bool_aliases[tgt] = (p_rhs_atoms, n_rhs_atoms)
+
+                out_s.append(_make_js_assign(tgt, rhs, ln))
+                if tgt_res != tgt:
+                    out_s.append(_make_js_assign(tgt_res, rhs, ln))
+                _emit_js_object_slots(tgt, rhs, ln, out_s)
+                continue
+
+            # 6. `Object.assign(target, { ... })`
+            m_oa = re.match(r"^Object\.assign\s*\(\s*([A-Za-z_$][\w$.]*)\s*,\s*(.+)\)\s*;?$", line)
+            if m_oa:
+                oa_tgt = _js_normalize_access_chain(m_oa.group(1))
+                for oa_arg in _js_split_top_args(m_oa.group(2)):
+                    _emit_js_object_slots(oa_tgt, oa_arg, ln, out_s)
+                continue
+
+            # 7. Standalone call statement (`assertSafePath(base, p);`)
+            cs_line = _js_extract_calls(line, ln)
+            for c in cs_line:
+                out_s.append(_CallStmt(line=ln, call=c))
+
+        return out_s
+
+    top_stmts = _lower_block(body_text, base_line, set(), set())
+    return top_stmts, local_types, pruned_dead_sink, elem_to_collection
 
 
 def _lower_js_ts_file(
@@ -2851,8 +4106,7 @@ def _lower_js_ts_file(
     if not raw_text.strip():
         return []
 
-    cleaned = _JS_BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw_text)
-    cleaned = _JS_LINE_COMMENT_RE.sub("", cleaned)
+    cleaned = _js_strip_comments_quote_aware(raw_text)
 
     lang = "ts" if file_path.suffix.lower() in {".ts", ".tsx"} else "js"
     mod_key = _js_module_key_from_rel(rel_path)
@@ -2949,6 +4203,34 @@ def _lower_js_ts_file(
                 inf_g = set(inf_g) | {"opt_flags"}
             stmts.insert(0, _GuardStmt(line=s_ln, guarded_vars={params[0]}, guards=inf_g))
 
+    # Collect module-level declared function names (`function rethrow(...)`) & ES5 prototype classes (`Template.prototype = { ... }`)
+    mod_func_names: set[str] = {
+        m_fn.group(1)
+        for m_fn in re.finditer(r"^[ \t]*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", cleaned, re.MULTILINE)
+    }
+    proto_classes: set[str] = {
+        m_pc.group(1)
+        for m_pc in re.finditer(r"\b([A-Za-z_$][\w$]*)\.prototype\b\s*(?:=\s*\{|\.[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?function\b)", cleaned)
+    }
+    falsy_init_by_cls: dict[str, set[str]] = {}
+    for pc_name in proto_classes:
+        m_ctor_hdr = re.search(rf"^[ \t]*(?:export\s+)?function\s+{re.escape(pc_name)}\s*\([^)]*\)\s*\{{", cleaned, re.MULTILINE)
+        if m_ctor_hdr:
+            c_open = m_ctor_hdr.end() - 1
+            c_close = find_matching_brace_c_style(cleaned, c_open)
+            if c_close != -1:
+                ctor_body = cleaned[c_open + 1 : c_close]
+                for m_fi in re.finditer(r"""\b(this\.[A-Za-z_$][\w$]*)\s*=\s*(?:''|""|null|false|0)\s*;""", ctor_body):
+                    falsy_init_by_cls.setdefault(pc_name, set()).add(m_fi.group(1))
+    for cm_pre in _JS_CLASS_HDR_RE.finditer(cleaned):
+        cn_pre = cm_pre.group(1)
+        co_pre = cm_pre.end() - 1
+        cc_pre = find_matching_brace_c_style(cleaned, co_pre)
+        if cc_pre != -1:
+            cb_pre = cleaned[co_pre + 1 : cc_pre]
+            for m_fi in re.finditer(r"""\b(this\.[A-Za-z_$][\w$]*)\s*=\s*(?:''|""|null|false|0)\s*;""", cb_pre):
+                falsy_init_by_cls.setdefault(cn_pre, set()).add(m_fi.group(1))
+
     funcs: list[_IrFunc] = []
     seen_spans: set[tuple[int, int]] = set()
 
@@ -2987,19 +4269,21 @@ def _lower_js_ts_file(
             params = _js_clean_param_names(mm.group(2))
             m_body_slice = cleaned[abs_open + 1 : abs_close]
             m_base_ln = offset_to_line(cleaned, abs_open)
-            stmts, ltypes, js_pruned_m = _js_lower_body_statements(
+            stmts, ltypes, js_pruned_m, elem_map_m = _js_lower_body_statements(
                 m_body_slice,
                 m_base_ln,
                 file_has_proto_keys=file_has_proto_keys,
+                mod_func_names=mod_func_names,
+                falsy_init_fields=falsy_init_by_cls.get(cname),
             )
             _augment_js_cwe88_validators(m_body_slice, s_ln, params, stmts)
-            js_c88 = [] if js_pruned_m and not any(isinstance(s, _SinkStmt) for s in stmts) else _js_extract_cwe88_sinks(
+            js_c88 = [] if js_pruned_m and not any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(stmts)) else _js_extract_cwe88_sinks(
                 m_body_slice,
                 m_base_ln,
                 mod_str_consts=mod_str_consts,
                 mod_const_arrays=mod_const_arrays,
             )
-            has_live_m_sink = bool(js_c88) or any(isinstance(s, _SinkStmt) for s in stmts)
+            has_live_m_sink = bool(js_c88) or any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(stmts))
             funcs.append(
                 _IrFunc(
                     func_id=f"{lang}:{rel_path}:{cname}:{mname}:{s_ln}",
@@ -3018,10 +4302,130 @@ def _lower_js_ts_file(
                     imports_map=dict(imports_map),
                     local_var_types=ltypes,
                     stmts=stmts,
+                    elem_to_collection=elem_map_m,
                     cwe88_sinks=js_c88,
                     infeasible_sink_pruned=(js_pruned_m and not has_live_m_sink),
                 )
             )
+
+    # 2b. ES5 `ClassName.prototype = { m: function(...) { ... } }` & `ClassName.prototype.m = function(...) { ... }`
+    for pm in re.finditer(r"\b([A-Za-z_$][\w$]*)\.prototype\s*=\s*\{", cleaned):
+        p_cls = pm.group(1)
+        p_open = pm.end() - 1
+        p_close = find_matching_brace_c_style(cleaned, p_open)
+        if p_close == -1:
+            continue
+        class_spans.append((p_open, p_close))
+        p_cls_exp = (not p_cls.startswith("_")) and (
+            (not file_has_explicit_exports)
+            or bool(re.search(rf"(?:exports\.{re.escape(p_cls)}|module\.exports\s*=\s*{re.escape(p_cls)})\b", cleaned))
+        )
+        obj_slice = cleaned[p_open + 1 : p_close]
+        p_base_off = p_open + 1
+        for pfm in re.finditer(r"^[ \t]*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s+)?function\b[^({]*\(([^)]*)\)\s*\{", obj_slice, re.MULTILINE):
+            mname = pfm.group(1)
+            if mname in _JS_KEYWORDS_SKIP:
+                continue
+            abs_start = p_base_off + pfm.start()
+            abs_open = p_base_off + pfm.end() - 1
+            abs_close = find_matching_brace_c_style(cleaned, abs_open)
+            if abs_close == -1 or abs_close > p_close:
+                continue
+            s_ln = offset_to_line(cleaned, abs_start)
+            e_ln = offset_to_line(cleaned, abs_close)
+            if (s_ln, e_ln) in seen_spans:
+                continue
+            seen_spans.add((s_ln, e_ln))
+            params = _js_clean_param_names(pfm.group(2))
+            m_body_slice = cleaned[abs_open + 1 : abs_close]
+            m_base_ln = offset_to_line(cleaned, abs_open)
+            stmts, ltypes, js_pruned_p, elem_map_p = _js_lower_body_statements(
+                m_body_slice,
+                m_base_ln,
+                file_has_proto_keys=file_has_proto_keys,
+                mod_func_names=mod_func_names,
+                falsy_init_fields=falsy_init_by_cls.get(p_cls),
+            )
+            _augment_js_cwe88_validators(m_body_slice, s_ln, params, stmts)
+            js_c88_p = _js_extract_cwe88_sinks(m_body_slice, m_base_ln, mod_str_consts=mod_str_consts, mod_const_arrays=mod_const_arrays)
+            has_live_p_sink = bool(js_c88_p) or any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(stmts))
+            funcs.append(
+                _IrFunc(
+                    func_id=f"{lang}:{rel_path}:{p_cls}:{mname}:{s_ln}",
+                    language=lang,
+                    rel_path=rel_path,
+                    module_key=mod_key,
+                    class_name=p_cls,
+                    method_name=mname,
+                    symbol=f"{p_cls}.{mname}",
+                    start_line=s_ln,
+                    end_line=e_ln,
+                    params=params,
+                    is_method=True,
+                    is_entry=False,
+                    is_exported=p_cls_exp and not mname.startswith("_"),
+                    imports_map=dict(imports_map),
+                    local_var_types=ltypes,
+                    stmts=stmts,
+                    elem_to_collection=elem_map_p,
+                    cwe88_sinks=js_c88_p,
+                    infeasible_sink_pruned=(js_pruned_p and not has_live_p_sink),
+                )
+            )
+    for dpm in re.finditer(r"^[ \t]*([A-Za-z_$][\w$]*)\.prototype\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\b[^({]*\(([^)]*)\)\s*\{", cleaned, re.MULTILINE):
+        p_cls, mname = dpm.group(1), dpm.group(2)
+        if mname in _JS_KEYWORDS_SKIP:
+            continue
+        abs_open = dpm.end() - 1
+        abs_close = find_matching_brace_c_style(cleaned, abs_open)
+        if abs_close == -1:
+            continue
+        class_spans.append((dpm.start(), abs_close))
+        s_ln = offset_to_line(cleaned, dpm.start())
+        e_ln = offset_to_line(cleaned, abs_close)
+        if (s_ln, e_ln) in seen_spans:
+            continue
+        seen_spans.add((s_ln, e_ln))
+        p_cls_exp = (not p_cls.startswith("_")) and (
+            (not file_has_explicit_exports)
+            or bool(re.search(rf"(?:exports\.{re.escape(p_cls)}|module\.exports\s*=\s*{re.escape(p_cls)})\b", cleaned))
+        )
+        params = _js_clean_param_names(dpm.group(3))
+        m_body_slice = cleaned[abs_open + 1 : abs_close]
+        m_base_ln = offset_to_line(cleaned, abs_open)
+        stmts, ltypes, js_pruned_dp, elem_map_dp = _js_lower_body_statements(
+            m_body_slice,
+            m_base_ln,
+            file_has_proto_keys=file_has_proto_keys,
+            mod_func_names=mod_func_names,
+            falsy_init_fields=falsy_init_by_cls.get(p_cls),
+        )
+        _augment_js_cwe88_validators(m_body_slice, s_ln, params, stmts)
+        js_c88_dp = _js_extract_cwe88_sinks(m_body_slice, m_base_ln, mod_str_consts=mod_str_consts, mod_const_arrays=mod_const_arrays)
+        has_live_dp_sink = bool(js_c88_dp) or any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(stmts))
+        funcs.append(
+            _IrFunc(
+                func_id=f"{lang}:{rel_path}:{p_cls}:{mname}:{s_ln}",
+                language=lang,
+                rel_path=rel_path,
+                module_key=mod_key,
+                class_name=p_cls,
+                method_name=mname,
+                symbol=f"{p_cls}.{mname}",
+                start_line=s_ln,
+                end_line=e_ln,
+                params=params,
+                is_method=True,
+                is_entry=False,
+                is_exported=p_cls_exp and not mname.startswith("_"),
+                imports_map=dict(imports_map),
+                local_var_types=ltypes,
+                stmts=stmts,
+                elem_to_collection=elem_map_dp,
+                cwe88_sinks=js_c88_dp,
+                infeasible_sink_pruned=(js_pruned_dp and not has_live_dp_sink),
+            )
+        )
 
     # 3. Top-level named functions, CommonJS default `module.exports = function(...)`, & block arrow functions
     for fm in _JS_FN_HEADER_RE.finditer(cleaned):
@@ -3052,26 +4456,40 @@ def _lower_js_ts_file(
         tainted_p = {0} if (is_route and params) else set()
         body_slice = cleaned[open_b + 1 : close_b]
         fn_base_ln = offset_to_line(cleaned, open_b)
-        stmts, ltypes, js_pruned_top = _js_lower_body_statements(
+        is_es5_ctor = fname in proto_classes
+        top_cls = fname if is_es5_ctor else mod_stem
+        stmts, ltypes, js_pruned_top, elem_map_top = _js_lower_body_statements(
             body_slice,
             fn_base_ln,
             file_has_proto_keys=file_has_proto_keys,
+            mod_func_names=mod_func_names,
+            falsy_init_fields=falsy_init_by_cls.get(top_cls),
         )
         _augment_js_cwe88_validators(body_slice, s_ln, params, stmts)
-        js_c88_top = [] if js_pruned_top and not any(isinstance(s, _SinkStmt) for s in stmts) else _js_extract_cwe88_sinks(
+        js_c88_top = [] if js_pruned_top and not any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(stmts)) else _js_extract_cwe88_sinks(
             body_slice,
             fn_base_ln,
             mod_str_consts=mod_str_consts,
             mod_const_arrays=mod_const_arrays,
         )
-        has_live_top_sink = bool(js_c88_top) or any(isinstance(s, _SinkStmt) for s in stmts)
+        has_live_top_sink = bool(js_c88_top) or any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(stmts))
         hdr_line = cleaned[fm.start() : open_b]
+        # True export boundary check: `export ...`, `exports.<fname> =`, `module.exports = <fname>`, or `{ ..., <fname> }` in `module.exports = { ... }` / `export { ... }`
+        tail_after_fn = cleaned[close_b:]
+        is_explicitly_reexported = bool(
+            re.search(
+                rf"(?:(?:module\.)?exports\.{re.escape(fname)}\s*=|"
+                rf"module\.exports\s*=\s*{re.escape(fname)}\b|"
+                rf"(?:module\.exports\s*=\s*\{{|export\s*\{{)[^}}]*\b{re.escape(fname)}\b)",
+                cleaned,
+            )
+        )
         is_exp = (
             is_route
             or (not file_has_explicit_exports)
             or ("export " in hdr_line)
             or ("exports" in hdr_line)
-            or bool(re.search(rf"\b{re.escape(fname)}\b", cleaned[close_b:]))
+            or is_explicitly_reexported
         )
         has_task_spread = bool(
             re.search(
@@ -3083,22 +4501,24 @@ def _lower_js_ts_file(
         )
         funcs.append(
             _IrFunc(
-                func_id=f"{lang}:{rel_path}:{mod_stem}:{fname}:{s_ln}",
+                func_id=f"{lang}:{rel_path}:{top_cls}:{fname}:{s_ln}",
                 language=lang,
                 rel_path=rel_path,
                 module_key=mod_key,
-                class_name=mod_stem,
+                class_name=top_cls,
                 method_name=fname,
-                symbol=f"{mod_stem}.{fname}",
+                symbol=f"{top_cls}.{fname}",
                 start_line=s_ln,
                 end_line=e_ln,
                 params=params,
+                is_method=is_es5_ctor,
                 is_entry=is_route,
                 is_exported=is_exp and not fname.startswith("_"),
                 tainted_entry_params=tainted_p,
                 imports_map=dict(imports_map),
                 local_var_types=ltypes,
                 stmts=stmts,
+                elem_to_collection=elem_map_top,
                 cwe88_sinks=js_c88_top,
                 has_js_git_task_spread=has_task_spread,
                 infeasible_sink_pruned=(js_pruned_top and not has_live_top_sink),
@@ -3115,10 +4535,11 @@ def _lower_js_ts_file(
             continue
         seen_spans.add((s_ln, s_ln))
         params = _js_clean_param_names(pstr)
-        stmts, ltypes, _ = _js_lower_body_statements(
+        stmts, ltypes, _, _ = _js_lower_body_statements(
             f"return {expr};",
             s_ln,
             file_has_proto_keys=file_has_proto_keys,
+            mod_func_names=mod_func_names,
         )
         funcs.append(
             _IrFunc(
@@ -3164,10 +4585,11 @@ def _lower_js_ts_file(
             params = _js_clean_param_names(pstr)
             tainted_p = set(range(1, len(params))) if len(params) >= 2 else ({0} if params else set())
 
-        stmts, ltypes, _ = _js_lower_body_statements(
+        stmts, ltypes, _, elem_map_rt = _js_lower_body_statements(
             cleaned[open_b + 1 : close_b],
             offset_to_line(cleaned, open_b),
             file_has_proto_keys=file_has_proto_keys,
+            mod_func_names=mod_func_names,
         )
         funcs.append(
             _IrFunc(
@@ -3218,7 +4640,7 @@ class _CallResolver:
             self.by_file_and_name.setdefault((f.rel_path, f.method_name), []).append(f)
             self.by_class_and_name.setdefault((f.class_name, f.method_name), []).append(f)
             self.by_bare_name.setdefault(f.method_name, []).append(f)
-            if f.method_name in {"__init__", "constructor"}:
+            if f.method_name in {"__init__", "constructor"} or (f.is_method and f.method_name == f.class_name):
                 self.by_mod_and_class_init.setdefault((f.module_key, f.class_name), []).append(f)
                 self.by_class_init.setdefault(f.class_name, []).append(f)
 
@@ -3307,6 +4729,61 @@ class _CallResolver:
         return []
 
 
+def _seed_property_slot_in_state(
+    v: str,
+    defined_vars: set[str],
+    const_vars: set[str],
+    var_guards: dict[str, set[str]],
+    *,
+    param_origins: dict[str, set[int]] | None = None,
+    tainted_vars: set[str] | None = None,
+) -> None:
+    """Lazy parent-to-child seeding: `opts.outputFunctionName` inherits initial state from `opts` without aliasing sibling `opts.localsName`."""
+    if v in defined_vars or "." not in v:
+        return
+    parts = v.split(".")
+    for k in range(len(parts) - 1, 0, -1):
+        parent = ".".join(parts[:k])
+        if parent in defined_vars:
+            defined_vars.add(v)
+            if parent in const_vars:
+                const_vars.add(v)
+            var_guards[v] = set(var_guards.get(parent, set()))
+            if param_origins is not None:
+                param_origins[v] = set(param_origins.get(parent, set()))
+            if tainted_vars is not None and parent in tainted_vars:
+                tainted_vars.add(v)
+            return
+
+
+def _phi_join_guard_maps(
+    all_vars: set[str],
+    d1: set[str],
+    c1: set[str],
+    g1: dict[str, set[str]],
+    d2: set[str],
+    c2: set[str],
+    g2: dict[str, set[str]],
+    c_join: set[str],
+) -> dict[str, set[str]]:
+    out_g: dict[str, set[str]] = {}
+    for v in all_vars:
+        if v in c_join:
+            out_g[v] = {"escape", "path", "host", "auth", "proto"}
+            continue
+        eff1 = None if (v in c1 or v not in d1) else set(g1.get(v, set()))
+        eff2 = None if (v in c2 or v not in d2) else set(g2.get(v, set()))
+        if eff1 is None and eff2 is None:
+            out_g[v] = {"escape", "path", "host", "auth", "proto"}
+        elif eff1 is None:
+            out_g[v] = eff2
+        elif eff2 is None:
+            out_g[v] = eff1
+        else:
+            out_g[v] = eff1 & eff2
+    return out_g
+
+
 def _solve_single_func_summary(
     fn: _IrFunc,
     resolver: _CallResolver,
@@ -3315,13 +4792,18 @@ def _solve_single_func_summary(
     *,
     max_hops: int,
 ) -> _FuncSummary:
-    """Compute intraprocedural symbolic taint & guard state transfer for `fn` using current callee summaries."""
-    param_origins: dict[str, set[int]] = {p: {idx} for idx, p in enumerate(fn.params)}
-    var_guards: dict[str, set[str]] = {p: set(fn.entry_guards) for p in fn.params}
-    var_concat: dict[str, bool] = {}
+    """Compute intraprocedural symbolic taint & guard state transfer for `fn` with `_BranchStmt` phi-joins."""
+    init_defined: set[str] = set(fn.params)
+    if fn.vararg_name:
+        init_defined.add(fn.vararg_name)
+    if fn.kwarg_name:
+        init_defined.add(fn.kwarg_name)
+    init_origins: dict[str, set[int]] = {p: {idx} for idx, p in enumerate(fn.params)}
+    init_guards: dict[str, set[str]] = {p: set(fn.entry_guards) for p in fn.params}
+    init_consts: set[str] = set()
+    init_concat: dict[str, bool] = {}
 
-    has_raise = any(isinstance(s, _RaiseStmt) for s in fn.stmts)
-    dom_param_guards: dict[int, set[str]] = {}
+    has_raise = any(isinstance(s, _RaiseStmt) for s in _iter_all_stmts(fn.stmts))
     ret_guards_acc: list[set[str]] = []
     param_to_ret: set[int] = set()
     param_sinks: list[_ParamSinkFlow] = []
@@ -3330,252 +4812,361 @@ def _solve_single_func_summary(
     def _lookup_ext(call: _IrCall) -> dict[str, Any] | None:
         return ext_summaries.get(call.raw_callee) or ext_summaries.get(call.bare_name)
 
-    def _call_return_effect(call: _IrCall) -> tuple[set[int], set[str]]:
-        ext = _lookup_ext(call)
-        if ext is not None:
-            role = ext.get("role")
-            if role == "sanitizer":
-                return set(), set(ext.get("guards") or ())
-            if role == "numeric_coercion":
-                return set(), {"escape", "path", "host"}
+    def _exec_summary_stmts(
+        stmt_list: list[_Stmt],
+        defined_vars: set[str],
+        const_vars: set[str],
+        param_origins: dict[str, set[int]],
+        var_guards: dict[str, set[str]],
+        var_concat: dict[str, bool],
+        dom_param_guards: dict[int, set[str]],
+    ) -> tuple[set[str], set[str], dict[str, set[int]], dict[str, set[str]], dict[str, bool], dict[int, set[str]]]:
+        nonlocal param_to_ret
 
-        callees = resolver.resolve(fn, call)
-        if not callees:
-            p_orig: set[int] = set()
-            g_inter: set[str] | None = None
+        def _seed(v: str) -> None:
+            _seed_property_slot_in_state(v, defined_vars, const_vars, var_guards, param_origins=param_origins)
+
+        def _call_return_effect(call: _IrCall) -> tuple[set[int], set[str]]:
+            ext = _lookup_ext(call)
+            if ext is not None:
+                role = ext.get("role")
+                if role == "sanitizer":
+                    return set(), set(ext.get("guards") or ())
+                if role == "numeric_coercion":
+                    return set(), {"escape", "path", "host"}
+
+            callees = resolver.resolve(fn, call)
             all_arg_sets = [*call.arg_vars, *(kvs for kvs, _ in call.kw_args.values())]
             for avs in all_arg_sets:
                 for v in avs:
-                    if v in param_origins:
-                        p_orig |= param_origins[v]
-                        vg = var_guards.get(v, set())
-                        g_inter = set(vg) if g_inter is None else (g_inter & vg)
-            return p_orig, (g_inter or set())
+                    _seed(v)
+            if not callees:
+                p_orig: set[int] = set()
+                g_inter: set[str] | None = None
+                for avs in all_arg_sets:
+                    for v in avs:
+                        if v in const_vars:
+                            continue
+                        if v in param_origins and param_origins[v]:
+                            p_orig |= param_origins[v]
+                            vg = var_guards.get(v, set())
+                            g_inter = set(vg) if g_inter is None else (g_inter & vg)
+                return p_orig, (g_inter or set())
 
-        union_orig: set[int] = set()
-        inter_san: set[str] | None = None
-        for cal in callees:
-            csum = summaries.get(cal.func_id)
-            if csum is None:
-                inter_san = set()
-                continue
-            cal_san = set(csum.return_sanitized_guards)
-            for p_idx in csum.param_to_return:
-                avs, _, provided = _align_call_arg(call, cal.params, p_idx)
-                if provided:
-                    for av in avs:
-                        union_orig |= param_origins.get(av, set())
-            inter_san = cal_san if inter_san is None else (inter_san & cal_san)
-
-        return union_orig, (inter_san or set())
-
-    def _apply_validator_call(call: _IrCall, *, is_bool_pred: bool) -> None:
-        ext = _lookup_ext(call)
-        if ext is not None and ext.get("role") in {"validator", "sanitizer"}:
-            eg = set(ext.get("guards") or ())
-            for avs in call.arg_vars:
-                for av in avs:
-                    var_guards.setdefault(av, set()).update(eg)
-                    for pidx in param_origins.get(av, ()):
-                        dom_param_guards.setdefault(pidx, set()).update(eg)
-            return
-
-        callees = resolver.resolve(fn, call)
-        if not callees:
-            return
-        max_p = max((len(c.params) for c in callees), default=len(call.arg_vars))
-        for arg_i in range(max_p):
-            inter_g: set[str] | None = None
-            union_avs: set[str] = set()
+            union_orig: set[int] = set()
+            inter_san: set[str] | None = None
             for cal in callees:
-                avs, _, provided = _align_call_arg(call, cal.params, arg_i)
-                if provided:
-                    union_avs |= avs
                 csum = summaries.get(cal.func_id)
                 if csum is None:
-                    inter_g = set()
-                    break
-                gmap = csum.bool_pred_param_guards if is_bool_pred else csum.validator_param_guards
-                cg = gmap.get(arg_i, set())
-                inter_g = set(cg) if inter_g is None else (inter_g & cg)
-            if inter_g and union_avs:
-                for av in union_avs:
-                    var_guards.setdefault(av, set()).update(inter_g)
-                    for pidx in param_origins.get(av, ()):
-                        dom_param_guards.setdefault(pidx, set()).update(inter_g)
+                    inter_san = set()
+                    continue
+                cal_san = set(csum.return_sanitized_guards)
+                for p_idx in csum.param_to_return:
+                    avs, _, provided = _align_call_arg(call, cal.params, p_idx)
+                    if provided:
+                        for av in avs:
+                            _seed(av)
+                            union_orig |= param_origins.get(av, set())
+                inter_san = cal_san if inter_san is None else (inter_san & cal_san)
+            return union_orig, (inter_san or set())
 
-    def _check_callee_param_sinks(call: _IrCall) -> None:
-        ext = _lookup_ext(call)
-        if ext is not None and ext.get("role") == "sink":
-            sk = str(ext.get("sink_kind") or "command_exec")
-            s_arg = int(ext.get("sink_arg", 0))
-            req_g = "path" if sk == "path_file_io" else ("host" if sk == "web_view_load" else "escape")
-            if s_arg < len(call.arg_vars):
-                for av in call.arg_vars[s_arg]:
-                    if req_g in var_guards.get(av, set()):
+        def _apply_validator_call(call: _IrCall, *, is_bool_pred: bool) -> None:
+            ext = _lookup_ext(call)
+            if ext is not None and ext.get("role") in {"validator", "sanitizer"}:
+                eg = set(ext.get("guards") or ())
+                for avs in call.arg_vars:
+                    for av in avs:
+                        _seed(av)
+                        var_guards.setdefault(av, set()).update(eg)
+                        for pidx in param_origins.get(av, ()):
+                            dom_param_guards.setdefault(pidx, set()).update(eg)
+                return
+
+            callees = resolver.resolve(fn, call)
+            if not callees:
+                return
+            max_p = max((len(c.params) for c in callees), default=len(call.arg_vars))
+            for arg_i in range(max_p):
+                inter_g: set[str] | None = None
+                union_avs: set[str] = set()
+                for cal in callees:
+                    avs, _, provided = _align_call_arg(call, cal.params, arg_i)
+                    if provided:
+                        union_avs |= avs
+                    csum = summaries.get(cal.func_id)
+                    if csum is None:
+                        inter_g = set()
+                        break
+                    gmap = csum.bool_pred_param_guards if is_bool_pred else csum.validator_param_guards
+                    cg = gmap.get(arg_i, set())
+                    inter_g = set(cg) if inter_g is None else (inter_g & cg)
+                if inter_g and union_avs:
+                    for av in union_avs:
+                        _seed(av)
+                        var_guards.setdefault(av, set()).update(inter_g)
+                        for pidx in param_origins.get(av, ()):
+                            dom_param_guards.setdefault(pidx, set()).update(inter_g)
+
+        def _check_callee_param_sinks(call: _IrCall) -> None:
+            ext = _lookup_ext(call)
+            if ext is not None and ext.get("role") == "sink":
+                sk = str(ext.get("sink_kind") or "command_exec")
+                s_arg = int(ext.get("sink_arg", 0))
+                req_g = "path" if sk == "path_file_io" else ("host" if sk == "web_view_load" else "escape")
+                if s_arg < len(call.arg_vars):
+                    for av in call.arg_vars[s_arg]:
+                        _seed(av)
+                        if av in const_vars or req_g in var_guards.get(av, set()):
+                            continue
+                        for pidx in param_origins.get(av, ()):
+                            key = (pidx, sk, fn.func_id)
+                            if key not in seen_psink_keys:
+                                seen_psink_keys.add(key)
+                                param_sinks.append(
+                                    _ParamSinkFlow(
+                                        param_idx=pidx,
+                                        sink_kind=sk,
+                                        sink_signal=sk if sk != "sql_raw" else "sql_query",
+                                        required_guard=req_g,
+                                        hop_count=1,
+                                        sink_func_id=fn.func_id,
+                                        sink_line=call.line,
+                                        witness_tail=[
+                                            {
+                                                "symbol": fn.symbol,
+                                                "role": "sink",
+                                                "rel_path": fn.rel_path,
+                                                "line": call.line,
+                                                "detail": f"external_sink:{call.raw_callee}",
+                                            }
+                                        ],
+                                    )
+                                )
+                return
+
+            for cal in resolver.resolve(fn, call):
+                csum = summaries.get(cal.func_id)
+                if csum is None:
+                    continue
+                for ps in csum.param_sinks:
+                    if ps.hop_count + 1 > max_hops:
+                        continue
+                    avs, is_c, provided = _align_call_arg(call, cal.params, ps.param_idx)
+                    if not provided or is_c:
+                        continue
+                    for av in avs:
+                        _seed(av)
+                        if av in const_vars or ps.required_guard in var_guards.get(av, set()):
+                            continue
+                        for pidx in param_origins.get(av, ()):
+                            key = (pidx, ps.sink_kind, ps.sink_func_id)
+                            if key not in seen_psink_keys:
+                                seen_psink_keys.add(key)
+                                step = {
+                                    "symbol": fn.symbol,
+                                    "role": "propagate_call",
+                                    "rel_path": fn.rel_path,
+                                    "line": call.line,
+                                    "detail": f"calls {cal.symbol} (param {pidx} -> arg {ps.param_idx})",
+                                }
+                                param_sinks.append(
+                                    _ParamSinkFlow(
+                                        param_idx=pidx,
+                                        sink_kind=ps.sink_kind,
+                                        sink_signal=ps.sink_signal,
+                                        required_guard=ps.required_guard,
+                                        hop_count=ps.hop_count + 1,
+                                        sink_func_id=ps.sink_func_id,
+                                        sink_line=ps.sink_line,
+                                        witness_tail=[step, *ps.witness_tail],
+                                    )
+                                )
+
+        for st in stmt_list:
+            if isinstance(st, _BranchStmt):
+                d1, c1, o1, g1, cat1, dg1 = _exec_summary_stmts(
+                    st.then_stmts,
+                    set(defined_vars),
+                    set(const_vars),
+                    {k: set(v) for k, v in param_origins.items()},
+                    {k: set(v) for k, v in var_guards.items()},
+                    dict(var_concat),
+                    {k: set(v) for k, v in dom_param_guards.items()},
+                )
+                d2, c2, o2, g2, cat2, dg2 = _exec_summary_stmts(
+                    st.else_stmts,
+                    set(defined_vars),
+                    set(const_vars),
+                    {k: set(v) for k, v in param_origins.items()},
+                    {k: set(v) for k, v in var_guards.items()},
+                    dict(var_concat),
+                    {k: set(v) for k, v in dom_param_guards.items()},
+                )
+                if st.then_exits and st.else_exits:
+                    defined_vars, const_vars, param_origins, var_guards, var_concat, dom_param_guards = d1, c1, o1, g1, cat1, dg1
+                elif st.then_exits:
+                    defined_vars, const_vars, param_origins, var_guards, var_concat, dom_param_guards = d2, c2, o2, g2, cat2, dg2
+                elif st.else_exits or st.idempotent_lazy_init:
+                    defined_vars, const_vars, param_origins, var_guards, var_concat, dom_param_guards = d1, c1, o1, g1, cat1, dg1
+                else:
+                    d_join = d1 | d2
+                    c_join = {
+                        v for v in d_join
+                        if (v in c1 or v not in d1) and (v in c2 or v not in d2) and (v in c1 or v in c2)
+                    }
+                    g_join = _phi_join_guard_maps(d_join, d1, c1, g1, d2, c2, g2, c_join)
+                    o_join = {
+                        v: (set() if v in c_join else (o1.get(v, set()) | o2.get(v, set())))
+                        for v in d_join
+                    }
+                    cat_join = {
+                        v: (False if v in c_join else (cat1.get(v, False) or cat2.get(v, False)))
+                        for v in d_join
+                    }
+                    dg_join: dict[int, set[str]] = {}
+                    for pidx in set(dg1) & set(dg2):
+                        inter_dg = dg1[pidx] & dg2[pidx]
+                        if inter_dg:
+                            dg_join[pidx] = inter_dg
+                    defined_vars, const_vars, param_origins, var_guards, var_concat, dom_param_guards = (
+                        d_join, c_join, o_join, g_join, cat_join, dg_join
+                    )
+                continue
+
+            if isinstance(st, _AssignStmt):
+                for c in st.calls:
+                    _check_callee_param_sinks(c)
+                for ev in st.expr_vars:
+                    _seed(ev)
+                pre_consts = set(const_vars)
+                defined_vars.add(st.target)
+                if st.is_const or (
+                    not st.source_taint and not st.calls and st.expr_vars and st.expr_vars.issubset(pre_consts)
+                ):
+                    const_vars.add(st.target)
+                    param_origins[st.target] = set()
+                    var_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
+                    var_concat[st.target] = False
+                    continue
+
+                const_vars.discard(st.target)
+                new_orig: set[int] = set()
+                carried_guards: set[str] | None = None
+                has_non_const_ev = False
+                for ev in st.expr_vars:
+                    if ev in pre_consts:
+                        continue
+                    has_non_const_ev = True
+                    if ev in param_origins and param_origins[ev]:
+                        new_orig |= param_origins[ev]
+                    eg = var_guards.get(ev, set())
+                    carried_guards = set(eg) if carried_guards is None else (carried_guards & eg)
+
+                call_guards: set[str] = set()
+                for c in st.calls:
+                    c_orig, c_san = _call_return_effect(c)
+                    new_orig |= c_orig
+                    call_guards |= c_san
+
+                base_carried = (carried_guards if carried_guards is not None else set()) if has_non_const_ev else set()
+                eff_g = base_carried | set(st.sanitized_guards) | call_guards
+                param_origins[st.target] = new_orig
+                var_guards[st.target] = eff_g
+                var_concat[st.target] = st.is_dynamic_concat or any(var_concat.get(ev, False) for ev in st.expr_vars)
+
+            elif isinstance(st, _GuardStmt):
+                for gv in st.guarded_vars:
+                    _seed(gv)
+                    defined_vars.add(gv)
+                    var_guards.setdefault(gv, set()).update(st.guards)
+                    for pidx in param_origins.get(gv, ()):
+                        dom_param_guards.setdefault(pidx, set()).update(st.guards)
+                for gc, truthy in st.guard_calls:
+                    if truthy:
+                        _apply_validator_call(gc, is_bool_pred=True)
+
+            elif isinstance(st, _CallStmt):
+                _apply_validator_call(st.call, is_bool_pred=False)
+                _check_callee_param_sinks(st.call)
+
+            elif isinstance(st, _SinkStmt):
+                for ic in st.inline_calls:
+                    _check_callee_param_sinks(ic)
+                if st.is_const_arg:
+                    continue
+                inline_san = set(st.inline_guards)
+                for ic in st.inline_calls:
+                    _, c_san = _call_return_effect(ic)
+                    inline_san |= c_san
+                if st.required_guard in inline_san:
+                    continue
+
+                for av in st.arg_vars:
+                    _seed(av)
+                    if av in const_vars or st.required_guard in var_guards.get(av, set()):
+                        continue
+                    if st.requires_concat_for_sql and not var_concat.get(av, False) and av not in fn.params:
                         continue
                     for pidx in param_origins.get(av, ()):
-                        key = (pidx, sk, fn.func_id)
+                        key = (pidx, st.sink_kind, fn.func_id)
                         if key not in seen_psink_keys:
                             seen_psink_keys.add(key)
                             param_sinks.append(
                                 _ParamSinkFlow(
                                     param_idx=pidx,
-                                    sink_kind=sk,
-                                    sink_signal=sk if sk != "sql_raw" else "sql_query",
-                                    required_guard=req_g,
-                                    hop_count=1,
+                                    sink_kind=st.sink_kind,
+                                    sink_signal=st.sink_signal,
+                                    required_guard=st.required_guard,
+                                    hop_count=0,
                                     sink_func_id=fn.func_id,
-                                    sink_line=call.line,
+                                    sink_line=st.line,
                                     witness_tail=[
                                         {
                                             "symbol": fn.symbol,
                                             "role": "sink",
                                             "rel_path": fn.rel_path,
-                                            "line": call.line,
-                                            "detail": f"external_sink:{call.raw_callee}",
+                                            "line": st.line,
+                                            "detail": st.detail,
                                         }
                                     ],
                                 )
                             )
-            return
 
-        for cal in resolver.resolve(fn, call):
-            csum = summaries.get(cal.func_id)
-            if csum is None:
-                continue
-            for ps in csum.param_sinks:
-                if ps.hop_count + 1 > max_hops:
+            elif isinstance(st, _ReturnStmt):
+                for rc in st.ret_calls:
+                    _check_callee_param_sinks(rc)
+                if st.is_const:
                     continue
-                avs, is_c, provided = _align_call_arg(call, cal.params, ps.param_idx)
-                if not provided or is_c:
-                    continue
-                for av in avs:
-                    if ps.required_guard in var_guards.get(av, set()):
+                r_san = set(st.ret_guards)
+                for rc in st.ret_calls:
+                    c_orig, c_san = _call_return_effect(rc)
+                    r_san |= c_san
+                    param_to_ret |= c_orig
+                non_const_rv_guards: set[str] | None = None
+                has_non_const_rv = False
+                for rv in st.ret_vars:
+                    _seed(rv)
+                    if rv in const_vars:
                         continue
-                    for pidx in param_origins.get(av, ()):
-                        key = (pidx, ps.sink_kind, ps.sink_func_id)
-                        if key not in seen_psink_keys:
-                            seen_psink_keys.add(key)
-                            step = {
-                                "symbol": fn.symbol,
-                                "role": "propagate_call",
-                                "rel_path": fn.rel_path,
-                                "line": call.line,
-                                "detail": f"calls {cal.symbol} (param {pidx} -> arg {ps.param_idx})",
-                            }
-                            param_sinks.append(
-                                _ParamSinkFlow(
-                                    param_idx=pidx,
-                                    sink_kind=ps.sink_kind,
-                                    sink_signal=ps.sink_signal,
-                                    required_guard=ps.required_guard,
-                                    hop_count=ps.hop_count + 1,
-                                    sink_func_id=ps.sink_func_id,
-                                    sink_line=ps.sink_line,
-                                    witness_tail=[step, *ps.witness_tail],
-                                )
-                            )
-
-    for st in fn.stmts:
-        if isinstance(st, _AssignStmt):
-            for c in st.calls:
-                _check_callee_param_sinks(c)
-            if st.is_const:
-                param_origins[st.target] = set()
-                var_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
-                var_concat[st.target] = False
-                continue
-
-            new_orig: set[int] = set()
-            carried_guards: set[str] | None = None
-            for ev in st.expr_vars:
-                if ev in param_origins and param_origins[ev]:
-                    new_orig |= param_origins[ev]
-                    eg = var_guards.get(ev, set())
-                    carried_guards = set(eg) if carried_guards is None else (carried_guards & eg)
-
-            call_guards: set[str] = set()
-            for c in st.calls:
-                c_orig, c_san = _call_return_effect(c)
-                new_orig |= c_orig
-                call_guards |= c_san
-
-            eff_g = (carried_guards or set()) | set(st.sanitized_guards) | call_guards
-            param_origins[st.target] = new_orig
-            var_guards[st.target] = eff_g
-            var_concat[st.target] = st.is_dynamic_concat or any(var_concat.get(ev, False) for ev in st.expr_vars)
-
-        elif isinstance(st, _GuardStmt):
-            for gv in st.guarded_vars:
-                var_guards.setdefault(gv, set()).update(st.guards)
-                for pidx in param_origins.get(gv, ()):
-                    dom_param_guards.setdefault(pidx, set()).update(st.guards)
-            for gc, truthy in st.guard_calls:
-                if truthy:
-                    _apply_validator_call(gc, is_bool_pred=True)
-
-        elif isinstance(st, _CallStmt):
-            _apply_validator_call(st.call, is_bool_pred=False)
-            _check_callee_param_sinks(st.call)
-
-        elif isinstance(st, _SinkStmt):
-            for ic in st.inline_calls:
-                _check_callee_param_sinks(ic)
-            if st.is_const_arg:
-                continue
-            inline_san = set(st.inline_guards)
-            for ic in st.inline_calls:
-                _, c_san = _call_return_effect(ic)
-                inline_san |= c_san
-            if st.required_guard in inline_san:
-                continue
-
-            for av in st.arg_vars:
-                if st.required_guard in var_guards.get(av, set()):
-                    continue
-                if st.requires_concat_for_sql and not var_concat.get(av, False) and av not in fn.params:
-                    continue
-                for pidx in param_origins.get(av, ()):
-                    key = (pidx, st.sink_kind, fn.func_id)
-                    if key not in seen_psink_keys:
-                        seen_psink_keys.add(key)
-                        param_sinks.append(
-                            _ParamSinkFlow(
-                                param_idx=pidx,
-                                sink_kind=st.sink_kind,
-                                sink_signal=st.sink_signal,
-                                required_guard=st.required_guard,
-                                hop_count=0,
-                                sink_func_id=fn.func_id,
-                                sink_line=st.line,
-                                witness_tail=[
-                                    {
-                                        "symbol": fn.symbol,
-                                        "role": "sink",
-                                        "rel_path": fn.rel_path,
-                                        "line": st.line,
-                                        "detail": st.detail,
-                                    }
-                                ],
-                            )
-                        )
-
-        elif isinstance(st, _ReturnStmt):
-            for rc in st.ret_calls:
-                _check_callee_param_sinks(rc)
-            if st.is_const:
-                continue
-            r_san = set(st.ret_guards)
-            for rc in st.ret_calls:
-                c_orig, c_san = _call_return_effect(rc)
-                r_san |= c_san
-                param_to_ret |= c_orig
-            for rv in st.ret_vars:
-                param_to_ret |= param_origins.get(rv, set())
-                r_san |= var_guards.get(rv, set())
-            if r_san:
+                    has_non_const_rv = True
+                    param_to_ret |= param_origins.get(rv, set())
+                    rvg = var_guards.get(rv, set())
+                    non_const_rv_guards = set(rvg) if non_const_rv_guards is None else (non_const_rv_guards & rvg)
+                if has_non_const_rv:
+                    r_san |= (non_const_rv_guards or set())
                 ret_guards_acc.append(r_san)
+
+        return defined_vars, const_vars, param_origins, var_guards, var_concat, dom_param_guards
+
+    _, _, _, _, _, dom_param_guards = _exec_summary_stmts(
+        fn.stmts,
+        init_defined,
+        init_consts,
+        init_origins,
+        init_guards,
+        init_concat,
+        {},
+    )
 
     ret_san_final: set[str] = set()
     if ret_guards_acc:
@@ -3617,37 +5208,38 @@ def _compute_constant_params_and_fields(
     - `sandbox_cls_env[class_name]`: True when `class_name` initializes a `self.<env>` field with
       `ImmutableSandboxedEnvironment` / `SandboxedEnvironment`.
     """
-    # Collect all call sites `(caller_fn, call, callee_fn)` across the repo
+    # Collect all call sites `(caller_fn, call, callee_fn)` across the repo (including inside `_BranchStmt`)
     incoming_sites: dict[str, list[tuple[_IrFunc, _IrCall, _IrFunc]]] = {}
     for fn in funcs:
-        for st in fn.stmts:
-            calls_here: list[_IrCall] = []
-            if isinstance(st, _AssignStmt):
-                calls_here.extend(st.calls)
-            elif isinstance(st, _GuardStmt):
-                calls_here.extend(c for c, _ in st.guard_calls)
-            elif isinstance(st, _CallStmt):
-                calls_here.append(st.call)
-            elif isinstance(st, _SinkStmt):
-                calls_here.extend(st.inline_calls)
-            elif isinstance(st, _ReturnStmt):
-                calls_here.extend(st.ret_calls)
-            for c in calls_here:
-                for cal in resolver.resolve(fn, c):
-                    incoming_sites.setdefault(cal.func_id, []).append((fn, c, cal))
+        for c in _iter_all_calls_in_stmts(fn.stmts):
+            for cal in resolver.resolve(fn, c):
+                incoming_sites.setdefault(cal.func_id, []).append((fn, c, cal))
 
-    # Track local literal-constant variables inside each function
+    def _eval_must_const_locals(stmt_list: list[_Stmt], d_in: set[str], c_in: set[str]) -> tuple[set[str], set[str]]:
+        d_cur, c_cur = set(d_in), set(c_in)
+        for st in stmt_list:
+            if isinstance(st, _BranchStmt):
+                d1, c1 = _eval_must_const_locals(st.then_stmts, d_cur, c_cur)
+                d2, c2 = _eval_must_const_locals(st.else_stmts, d_cur, c_cur)
+                if st.then_exits and not st.else_exits:
+                    d_cur, c_cur = d2, c2
+                elif (st.else_exits or st.idempotent_lazy_init) and not st.then_exits:
+                    d_cur, c_cur = d1, c1
+                elif not (st.then_exits and st.else_exits):
+                    d_j = d1 | d2
+                    c_j = {v for v in d_j if (v in c1 or v not in d1) and (v in c2 or v not in d2) and (v in c1 or v in c2)}
+                    d_cur, c_cur = d_j, c_j
+            elif isinstance(st, _AssignStmt) and not st.target.startswith(("self.", "this.")):
+                d_cur.add(st.target)
+                if st.is_const or (not st.source_taint and not st.calls and st.expr_vars and st.expr_vars.issubset(c_cur)):
+                    c_cur.add(st.target)
+                else:
+                    c_cur.discard(st.target)
+        return d_cur, c_cur
+
     local_const_vars: dict[str, set[str]] = {}
     for fn in funcs:
-        cset: set[str] = set()
-        reassigned_non_c: set[str] = set()
-        for st in fn.stmts:
-            if isinstance(st, _AssignStmt) and not st.target.startswith("self."):
-                if st.is_const and st.target not in reassigned_non_c:
-                    cset.add(st.target)
-                else:
-                    cset.discard(st.target)
-                    reassigned_non_c.add(st.target)
+        _, cset = _eval_must_const_locals(fn.stmts, set(fn.params), set())
         local_const_vars[fn.func_id] = cset
 
     # 2-round fixed-point for transitive constant parameters (e.g. `SqliteSpiderQueue.__init__` -> `JsonSqlitePriorityQueue.__init__`)
@@ -3706,8 +5298,8 @@ def _compute_constant_params_and_fields(
             continue
         if fn.sandboxed_self_fields:
             sandbox_cls_env[fn.class_name] = True
-        for st in fn.stmts:
-            if isinstance(st, _AssignStmt) and st.target.startswith("self."):
+        for st in _iter_all_stmts(fn.stmts):
+            if isinstance(st, _AssignStmt) and st.target.startswith(("self.", "this.")):
                 field_writes_by_cls.setdefault(fn.class_name, {}).setdefault(st.target, []).append((fn, st))
 
     const_fields_by_cls: dict[str, set[str]] = {}
@@ -3819,26 +5411,65 @@ def _evaluate_entry_and_disproofs(
     non_const_call_adj: dict[str, set[str]] = {}
 
     for caller_fn in funcs:
-        for cst in caller_fn.stmts:
-            calls_here: list[_IrCall] = []
-            if isinstance(cst, _AssignStmt):
-                calls_here.extend(cst.calls)
-            elif isinstance(cst, _GuardStmt):
-                calls_here.extend(c for c, _ in cst.guard_calls)
-            elif isinstance(cst, _CallStmt):
-                calls_here.append(cst.call)
-            elif isinstance(cst, _SinkStmt):
-                calls_here.extend(cst.inline_calls)
-            elif isinstance(cst, _ReturnStmt):
-                calls_here.extend(cst.ret_calls)
-            for cc in calls_here:
-                pos_c_pre = all(cc.arg_is_const) if cc.arg_is_const else True
-                kw_c_pre = all(kc for _, kc in cc.kw_args.values()) if cc.kw_args else True
-                is_all_const_call = (bool(cc.arg_is_const) or bool(cc.kw_args)) and pos_c_pre and kw_c_pre
-                for cal_fn in resolver.resolve(caller_fn, cc):
-                    direct_call_sites.setdefault(cal_fn.func_id, []).append((caller_fn, cc))
-                    if not is_all_const_call:
-                        non_const_call_adj.setdefault(caller_fn.func_id, set()).add(cal_fn.func_id)
+        # Compute caller-local variables carrying external/parameter/field provenance (excluding pure OS/env enumeration locals)
+        ext_prov: set[str] = set(caller_fn.params)
+        if caller_fn.vararg_name:
+            ext_prov.add(caller_fn.vararg_name)
+        if caller_fn.kwarg_name:
+            ext_prov.add(caller_fn.kwarg_name)
+        caller_c_fields = const_fields_by_cls.get(caller_fn.class_name, set()) if caller_fn.is_method else set()
+        for _ in range(2):
+            for ast_s in _iter_all_stmts(caller_fn.stmts):
+                if isinstance(ast_s, _AssignStmt) and not ast_s.is_const:
+                    has_field_ev = any(
+                        ev.startswith(("self.", "this.")) and ev not in caller_c_fields
+                        for ev in ast_s.expr_vars
+                    )
+                    has_prov_ev = any(
+                        ev in ext_prov or ev.split(".", 1)[0] in ext_prov
+                        for ev in ast_s.expr_vars
+                    )
+                    has_prov_call = any(
+                        any((av in ext_prov or av.split(".", 1)[0] in ext_prov) for avs in ac.arg_vars for av in avs)
+                        or any((av in ext_prov or av.split(".", 1)[0] in ext_prov) for kvs, _ in ac.kw_args.values() for av in kvs)
+                        for ac in ast_s.calls
+                    )
+                    if ast_s.source_taint or has_field_ev or has_prov_ev or has_prov_call:
+                        ext_prov.add(ast_s.target)
+                        if "." in ast_s.target:
+                            ext_prov.add(ast_s.target.split(".", 1)[0])
+
+        for cc in _iter_all_calls_in_stmts(caller_fn.stmts):
+            pos_c_pre = all(cc.arg_is_const) if cc.arg_is_const else True
+            kw_c_pre = all(kc for _, kc in cc.kw_args.values()) if cc.kw_args else True
+            is_all_const_call = (bool(cc.arg_is_const) or bool(cc.kw_args)) and pos_c_pre and kw_c_pre
+            has_prov_arg = (
+                (cc.receiver in {"self", "cls", "this"} or cc.receiver in ext_prov)
+                or any(
+                    not (idx_a < len(cc.arg_is_const) and cc.arg_is_const[idx_a])
+                    and any(
+                        av in ext_prov
+                        or av.split(".", 1)[0] in ext_prov
+                        or (av.startswith(("self.", "this.")) and av not in caller_c_fields)
+                        for av in avs
+                    )
+                    for idx_a, avs in enumerate(cc.arg_vars)
+                )
+                or any(
+                    not kc
+                    and any(
+                        av in ext_prov
+                        or av.split(".", 1)[0] in ext_prov
+                        or (av.startswith(("self.", "this.")) and av not in caller_c_fields)
+                        for av in kvs
+                    )
+                    for kvs, kc in cc.kw_args.values()
+                )
+            )
+            for cal_fn in resolver.resolve(caller_fn, cc):
+                direct_call_sites.setdefault(cal_fn.func_id, []).append((caller_fn, cc))
+                if not is_all_const_call and has_prov_arg:
+                    non_const_call_adj.setdefault(caller_fn.func_id, set()).add(cal_fn.func_id)
 
     # Transitive Public Reachability Closure (Pulse-X MANIFEST vs LATENT boundary)
     public_reachable: set[str] = {f.func_id for f in funcs if f.is_entry or f.is_exported}
@@ -4036,10 +5667,12 @@ def _evaluate_entry_and_disproofs(
                     inter_g = set(cg) if inter_g is None else (inter_g & cg)
                 if inter_g:
                     for av in list(union_avs):
+                        defined_vars.add(av)
                         var_guards.setdefault(av, set()).update(inter_g)
                         # Propagate element-wise loop validation `for ref in args: validate(ref)` to `args`
                         coll = fn.elem_to_collection.get(av)
                         if coll:
+                            defined_vars.add(coll)
                             var_guards.setdefault(coll, set()).update(inter_g)
                         # Propagate to local variables derived earlier from `av` (e.g. `multi = shlex.split(...multi_options...)`)
                         for dv, dsrcs in derived_from_vars.items():
@@ -4047,100 +5680,235 @@ def _evaluate_entry_and_disproofs(
                                 var_guards.setdefault(dv, set()).update(inter_g)
                     fn_verified_guards.update(inter_g)
 
-        for st in fn.stmts:
-            if isinstance(st, _AssignStmt):
-                call_tainted = False
-                call_san: set[str] = set()
-                for c in st.calls:
-                    ct, cs = _record_call_to_callees(c)
-                    call_tainted = call_tainted or ct
-                    call_san |= cs
+        defined_vars: set[str] = set(fn.params) | set(var_const_overwritten) | set(tainted_vars)
+        if fn.vararg_name:
+            defined_vars.add(fn.vararg_name)
+        if fn.kwarg_name:
+            defined_vars.add(fn.kwarg_name)
+        had_unguarded_code_eval = False
 
-                if st.is_const:
-                    if st.target in var_ever_tainted or not st.target.startswith("self."):
-                        var_const_overwritten.add(st.target)
-                    tainted_vars.discard(st.target)
-                    var_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
-                    var_concat[st.target] = False
+        def _exec_eval_stmts(
+            stmt_list: list[_Stmt],
+            cur_defined: set[str],
+            cur_consts: set[str],
+            cur_tainted: set[str],
+            cur_guards: dict[str, set[str]],
+            cur_concat: dict[str, bool],
+        ) -> tuple[set[str], set[str], set[str], dict[str, set[str]], dict[str, bool]]:
+            nonlocal defined_vars, tainted_vars, var_guards, var_const_overwritten, var_concat
+            nonlocal had_sink_stmt, all_sinks_const_overwritten, had_unguarded_code_eval
+
+            def _sync_closures() -> None:
+                nonlocal defined_vars, tainted_vars, var_guards, var_const_overwritten, var_concat
+                defined_vars = cur_defined
+                tainted_vars = cur_tainted
+                var_guards = cur_guards
+                var_const_overwritten = cur_consts
+                var_concat = cur_concat
+
+            def _seed_ev(v: str) -> None:
+                _seed_property_slot_in_state(
+                    v, cur_defined, cur_consts, cur_guards, tainted_vars=cur_tainted
+                )
+
+            _sync_closures()
+            for st in stmt_list:
+                if isinstance(st, _BranchStmt):
+                    d1, c1, t1, g1, cat1 = _exec_eval_stmts(
+                        st.then_stmts,
+                        set(cur_defined),
+                        set(cur_consts),
+                        set(cur_tainted),
+                        {k: set(v) for k, v in cur_guards.items()},
+                        dict(cur_concat),
+                    )
+                    d2, c2, t2, g2, cat2 = _exec_eval_stmts(
+                        st.else_stmts,
+                        set(cur_defined),
+                        set(cur_consts),
+                        set(cur_tainted),
+                        {k: set(v) for k, v in cur_guards.items()},
+                        dict(cur_concat),
+                    )
+                    if st.then_exits and st.else_exits:
+                        cur_defined, cur_consts, cur_tainted, cur_guards, cur_concat = d1, c1, t1, g1, cat1
+                    elif st.then_exits:
+                        cur_defined, cur_consts, cur_tainted, cur_guards, cur_concat = d2, c2, t2, g2, cat2
+                    elif st.else_exits or st.idempotent_lazy_init:
+                        cur_defined, cur_consts, cur_tainted, cur_guards, cur_concat = d1, c1, t1, g1, cat1
+                    else:
+                        d_j = d1 | d2
+                        c_j = {
+                            v for v in d_j
+                            if (v in c1 or v not in d1) and (v in c2 or v not in d2) and (v in c1 or v in c2)
+                        }
+                        t_j = (t1 | t2) - c_j
+                        g_j = _phi_join_guard_maps(d_j, d1, c1, g1, d2, c2, g2, c_j)
+                        if st.else_stmts and all(isinstance(es, _AssignStmt) and es.is_const for es in st.else_stmts):
+                            for es in st.else_stmts:
+                                if isinstance(es, _AssignStmt) and es.target in fn.elem_to_collection:
+                                    coll_e = fn.elem_to_collection[es.target]
+                                    if coll_e in g1:
+                                        g_j[coll_e] = set(g_j.get(coll_e, set())) | (g1[coll_e] - cur_guards.get(coll_e, set()))
+                        cat_j = {
+                            v: (False if v in c_j else (cat1.get(v, False) or cat2.get(v, False)))
+                            for v in d_j
+                        }
+                        cur_defined, cur_consts, cur_tainted, cur_guards, cur_concat = d_j, c_j, t_j, g_j, cat_j
+                    _sync_closures()
                     continue
 
-                # Preserve constant provenance when assigning purely from already-proven constants (`q = "select %s" % self.table`)
-                if (
-                    not st.source_taint
-                    and not st.calls
-                    and st.expr_vars
-                    and st.expr_vars.issubset(var_const_overwritten)
-                    and not (st.expr_vars & tainted_vars)
-                ):
-                    var_const_overwritten.add(st.target)
-                    tainted_vars.discard(st.target)
-                    var_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
-                    var_concat[st.target] = False
-                    continue
+                if isinstance(st, _AssignStmt):
+                    for ev in st.expr_vars:
+                        _seed_ev(ev)
+                    for c in st.calls:
+                        for avs in c.arg_vars:
+                            for av in avs:
+                                _seed_ev(av)
+                        for kvs, _ in c.kw_args.values():
+                            for av in kvs:
+                                _seed_ev(av)
+                    _sync_closures()
+                    call_tainted = False
+                    call_san: set[str] = set()
+                    for c in st.calls:
+                        ct, cs = _record_call_to_callees(c)
+                        call_tainted = call_tainted or ct
+                        call_san |= cs
 
-                is_t = st.source_taint or call_tainted or bool(st.expr_vars & tainted_vars)
-                if is_t:
-                    tainted_vars.add(st.target)
-                    var_ever_tainted.add(st.target)
-                    var_const_overwritten.discard(st.target)
-                else:
-                    tainted_vars.discard(st.target)
-                    if st.target in var_const_overwritten and not st.expr_vars.issubset(var_const_overwritten):
-                        var_const_overwritten.discard(st.target)
+                    pre_consts_ev = set(cur_consts)
+                    cur_defined.add(st.target)
+                    if st.is_const:
+                        cur_consts.add(st.target)
+                        cur_tainted.discard(st.target)
+                        cur_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
+                        cur_concat[st.target] = False
+                        _sync_closures()
+                        continue
 
-                carried: set[str] | None = None
-                for ev in st.expr_vars & tainted_vars:
-                    eg = var_guards.get(ev, set())
-                    carried = set(eg) if carried is None else (carried & eg)
-                if st.expr_vars:
-                    derived_from_vars[st.target] = set(st.expr_vars)
-                carried_all: set[str] | None = None
-                for ev in st.expr_vars:
-                    if ev in var_guards and var_guards[ev]:
-                        eg_all = var_guards[ev]
-                        carried_all = set(eg_all) if carried_all is None else (carried_all & eg_all)
-                eff_g = (carried or set()) | (carried_all or set()) | set(st.sanitized_guards) | call_san
-                var_guards[st.target] = eff_g
-                if st.sanitized_guards:
-                    fn_verified_guards.update(st.sanitized_guards)
-                var_concat[st.target] = st.is_dynamic_concat or any(var_concat.get(ev, False) for ev in st.expr_vars)
+                    if (
+                        not st.source_taint
+                        and not st.calls
+                        and st.expr_vars
+                        and st.expr_vars.issubset(pre_consts_ev)
+                        and not (st.expr_vars & cur_tainted)
+                    ):
+                        cur_consts.add(st.target)
+                        cur_tainted.discard(st.target)
+                        cur_guards[st.target] = {"escape", "path", "host", "auth", "proto"}
+                        cur_concat[st.target] = False
+                        _sync_closures()
+                        continue
 
-            elif isinstance(st, _GuardStmt):
-                for gv in st.guarded_vars:
-                    var_guards.setdefault(gv, set()).update(st.guards)
-                if st.guards:
-                    fn_verified_guards.update(st.guards)
-                for gc, truthy in st.guard_calls:
-                    if truthy:
-                        _apply_guard_call(gc, is_bool_pred=True)
+                    cur_consts.discard(st.target)
+                    is_t = st.source_taint or call_tainted or bool(st.expr_vars & cur_tainted)
+                    if is_t:
+                        cur_tainted.add(st.target)
+                        var_ever_tainted.add(st.target)
+                    else:
+                        cur_tainted.discard(st.target)
 
-            elif isinstance(st, _CallStmt):
-                _apply_guard_call(st.call, is_bool_pred=False)
-                _record_call_to_callees(st.call)
+                    if st.expr_vars:
+                        derived_from_vars[st.target] = set(st.expr_vars)
 
-            elif isinstance(st, _SinkStmt):
-                had_sink_stmt = True
-                inline_san = set(st.inline_guards)
-                for ic in st.inline_calls:
-                    _, cs = _record_call_to_callees(ic)
-                    inline_san |= cs
-                if inline_san:
-                    fn_verified_guards.update(inline_san)
+                    # Sound guard intersection over ALL non-constant value operands!
+                    carried_non_const: set[str] | None = None
+                    has_non_const_ev = False
+                    for ev in st.expr_vars:
+                        if ev in pre_consts_ev:
+                            continue
+                        has_non_const_ev = True
+                        eg_ev = cur_guards.get(ev, set())
+                        carried_non_const = set(eg_ev) if carried_non_const is None else (carried_non_const & eg_ev)
 
-                if st.is_const_arg:
-                    continue
-                if st.arg_vars and st.arg_vars.issubset(var_const_overwritten) and not (st.arg_vars & tainted_vars):
-                    continue
-                all_sinks_const_overwritten = False
-                req_g = st.required_guard
-                if req_g not in inline_san:
-                    if not st.arg_vars or any(req_g not in var_guards.get(av, set()) for av in st.arg_vars):
-                        if not (st.requires_concat_for_sql and all(not var_concat.get(av, False) and av not in fn.params for av in st.arg_vars)):
-                            unguarded_sink_domains.add(req_g)
+                    base_carried = (carried_non_const if carried_non_const is not None else set()) if has_non_const_ev else set()
+                    eff_g = base_carried | set(st.sanitized_guards) | call_san
+                    cur_guards[st.target] = eff_g
+                    if st.sanitized_guards:
+                        fn_verified_guards.update(st.sanitized_guards)
+                    cur_concat[st.target] = st.is_dynamic_concat or any(cur_concat.get(ev, False) for ev in st.expr_vars)
+                    _sync_closures()
 
-            elif isinstance(st, _ReturnStmt):
-                for rc in st.ret_calls:
-                    _record_call_to_callees(rc)
+                elif isinstance(st, _GuardStmt):
+                    for gv in st.guarded_vars:
+                        _seed_ev(gv)
+                        cur_defined.add(gv)
+                        cur_guards.setdefault(gv, set()).update(st.guards)
+                        coll_g = fn.elem_to_collection.get(gv)
+                        if coll_g:
+                            _seed_ev(coll_g)
+                            cur_defined.add(coll_g)
+                            cur_guards.setdefault(coll_g, set()).update(st.guards)
+                    if st.guards:
+                        fn_verified_guards.update(st.guards)
+                    _sync_closures()
+                    for gc, truthy in st.guard_calls:
+                        for avs in gc.arg_vars:
+                            for av in avs:
+                                _seed_ev(av)
+                        _sync_closures()
+                        if truthy:
+                            _apply_guard_call(gc, is_bool_pred=True)
+
+                elif isinstance(st, _CallStmt):
+                    for avs in st.call.arg_vars:
+                        for av in avs:
+                            _seed_ev(av)
+                    _sync_closures()
+                    _apply_guard_call(st.call, is_bool_pred=False)
+                    _record_call_to_callees(st.call)
+
+                elif isinstance(st, _SinkStmt):
+                    had_sink_stmt = True
+                    for av in st.arg_vars:
+                        _seed_ev(av)
+                    _sync_closures()
+                    inline_san = set(st.inline_guards)
+                    for ic in st.inline_calls:
+                        _, cs = _record_call_to_callees(ic)
+                        inline_san |= cs
+                    if inline_san:
+                        fn_verified_guards.update(inline_san)
+
+                    if st.is_const_arg:
+                        fn_verified_guards.add(st.required_guard)
+                        continue
+                    if st.arg_vars and st.arg_vars.issubset(cur_consts) and not (st.arg_vars & cur_tainted):
+                        fn_verified_guards.add(st.required_guard)
+                        continue
+                    all_sinks_const_overwritten = False
+                    req_g = st.required_guard
+                    non_const_sink_vars = [av for av in st.arg_vars if av not in cur_consts]
+                    if req_g not in inline_san:
+                        if not st.arg_vars or any(req_g not in cur_guards.get(av, set()) for av in non_const_sink_vars):
+                            if not (st.requires_concat_for_sql and all(not cur_concat.get(av, False) and av not in fn.params for av in non_const_sink_vars)):
+                                unguarded_sink_domains.add(req_g)
+                                if st.sink_signal == "code_eval":
+                                    had_unguarded_code_eval = True
+                    if st.sink_signal == "code_eval" and not had_unguarded_code_eval:
+                        fn_verified_guards.add("escape")
+
+                elif isinstance(st, _ReturnStmt):
+                    for rc in st.ret_calls:
+                        for avs in rc.arg_vars:
+                            for av in avs:
+                                _seed_ev(av)
+                        _sync_closures()
+                        _record_call_to_callees(rc)
+
+            _sync_closures()
+            return cur_defined, cur_consts, cur_tainted, cur_guards, cur_concat
+
+        defined_vars, var_const_overwritten, tainted_vars, var_guards, var_concat = _exec_eval_stmts(
+            fn.stmts,
+            defined_vars,
+            var_const_overwritten,
+            tainted_vars,
+            var_guards,
+            var_concat,
+        )
+        if had_unguarded_code_eval and fn.language in {"js", "ts"}:
+            fn_verified_guards.add("eval_violated")
 
         if unguarded_sink_domains:
             fn_verified_guards -= unguarded_sink_domains
@@ -4183,13 +5951,7 @@ def _evaluate_entry_and_disproofs(
                         for caller_fn in funcs:
                             if caller_fn.func_id == fn.func_id:
                                 continue
-                            for cst in caller_fn.stmts:
-                                c_list = (
-                                    cst.calls if isinstance(cst, _AssignStmt)
-                                    else ([cst.call] if isinstance(cst, _CallStmt)
-                                          else (cst.ret_calls if isinstance(cst, _ReturnStmt) else []))
-                                )
-                                for cc in c_list:
+                            for cc in _iter_all_calls_in_stmts(caller_fn.stmts):
                                     if fn in resolver.resolve(caller_fn, cc) and p_idx < len(cc.arg_vars):
                                         caller_sites += 1
                                         arr_vars = cc.arg_vars[p_idx]
@@ -4297,7 +6059,7 @@ def _evaluate_entry_and_disproofs(
     for fn in funcs:
         if fn.is_entry or incoming_calls_count[fn.func_id] < 1:
             continue
-        has_local_sink = any(isinstance(s, _SinkStmt) for s in fn.stmts)
+        has_local_sink = any(isinstance(s, _SinkStmt) for s in _iter_all_stmts(fn.stmts))
         if not has_local_sink:
             continue
         if not fn.is_exported or not fn.is_entry:
@@ -4435,24 +6197,12 @@ def analyze_py_js_ir_ssa(
     adj: list[list[int]] = [[] for _ in range(len(funcs))]
     for i, fn in enumerate(funcs):
         seen_c: set[int] = set()
-        for st in fn.stmts:
-            calls_in_st: list[_IrCall] = []
-            if isinstance(st, _AssignStmt):
-                calls_in_st.extend(st.calls)
-            elif isinstance(st, _GuardStmt):
-                calls_in_st.extend(c for c, _ in st.guard_calls)
-            elif isinstance(st, _CallStmt):
-                calls_in_st.append(st.call)
-            elif isinstance(st, _SinkStmt):
-                calls_in_st.extend(st.inline_calls)
-            elif isinstance(st, _ReturnStmt):
-                calls_in_st.extend(st.ret_calls)
-            for c in calls_in_st:
-                for cal in resolver.resolve(fn, c):
-                    j = idx_of.get(cal.func_id)
-                    if j is not None and j != i and j not in seen_c:
-                        seen_c.add(j)
-                        adj[i].append(j)
+        for c in _iter_all_calls_in_stmts(fn.stmts):
+            for cal in resolver.resolve(fn, c):
+                j = idx_of.get(cal.func_id)
+                if j is not None and j != i and j not in seen_c:
+                    seen_c.add(j)
+                    adj[i].append(j)
 
     sccs = _tarjan_scc_py(len(funcs), adj)
 

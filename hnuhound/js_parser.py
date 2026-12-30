@@ -84,7 +84,8 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         24.0,
         re.compile(
             r"\b(?:eval\s*\(|new\s+Function\s*\(|vm\.runIn(?:New|This)?Context\s*\(|"
-            r"set(?:Timeout|Interval)\s*\(\s*['\"`])"
+            r"set(?:Timeout|Interval)\s*\(\s*['\"`]|"
+            r"=\s*Function\s*;[\s\S]{0,240}?\bnew\s+[A-Za-z_$][\w$]*\s*\()"
         ),
     ),
     (
@@ -557,6 +558,62 @@ def _has_dynamic_path_join(body: str) -> bool:
     return False
 
 
+_JS_PROTO_OBJ_HDR_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\.prototype\s*=\s*\{")
+_JS_PROTO_PROP_FN_RE = re.compile(
+    r"^[ \t]*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s+)?function\b(?:[^{;]|\([^{;]*\)){0,240}\{",
+    re.MULTILINE,
+)
+_JS_PROTO_DIRECT_FN_RE = re.compile(
+    r"^[ \t]*([A-Za-z_$][\w$]*)\.prototype\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\b(?:[^{;]|\([^{;]*\)){0,240}\{",
+    re.MULTILINE,
+)
+
+
+def _extract_es5_prototype_methods(
+    text: str,
+    min_func_lines: int,
+) -> list[tuple[str, str, int, int, str, str, dict[str, str]]]:
+    items: list[tuple[str, str, int, int, str, str, dict[str, str]]] = []
+    for pm in _JS_PROTO_OBJ_HDR_RE.finditer(text):
+        cls_name = pm.group(1)
+        open_obj = pm.end() - 1
+        close_obj = find_matching_brace_js(text, open_obj)
+        if close_obj == -1:
+            continue
+        obj_slice = text[open_obj + 1 : close_obj]
+        base_off = open_obj + 1
+        for fm in _JS_PROTO_PROP_FN_RE.finditer(obj_slice):
+            mname = fm.group(1)
+            if mname in JS_KEYWORDS:
+                continue
+            abs_start = base_off + fm.start()
+            abs_open = base_off + fm.end() - 1
+            abs_close = find_matching_brace_js(text, abs_open)
+            if abs_close == -1 or abs_close > close_obj:
+                continue
+            s_ln = offset_to_line(text, abs_start)
+            e_ln = offset_to_line(text, abs_close)
+            if e_ln - s_ln + 1 < min_func_lines:
+                continue
+            body = text[abs_start : abs_close + 1]
+            items.append((cls_name, mname, s_ln, e_ln, body, body, {}))
+    for dm in _JS_PROTO_DIRECT_FN_RE.finditer(text):
+        cls_name, mname = dm.group(1), dm.group(2)
+        if mname in JS_KEYWORDS:
+            continue
+        abs_open = dm.end() - 1
+        abs_close = find_matching_brace_js(text, abs_open)
+        if abs_close == -1:
+            continue
+        s_ln = offset_to_line(text, dm.start())
+        e_ln = offset_to_line(text, abs_close)
+        if e_ln - s_ln + 1 < min_func_lines:
+            continue
+        body = text[dm.start() : abs_close + 1]
+        items.append((cls_name, mname, s_ln, e_ln, body, body, {}))
+    return items
+
+
 def _score_js_body(body: str) -> tuple[list[str], float]:
     signals: list[str] = []
     score = 0.0
@@ -678,6 +735,12 @@ def parse_js_file(
                 continue
             body = text[start_off : close_brace + 1]
             parsed_items.append((default_class_name, method_name, start_line, end_line, body, body, extra_ctx))
+
+    existing_spans = {(s_ln, e_ln) for _, _, s_ln, e_ln, _, _, _ in parsed_items}
+    for proto_item in _extract_es5_prototype_methods(text, min_func_lines):
+        if (proto_item[2], proto_item[3]) not in existing_spans:
+            parsed_items.append(proto_item)
+            existing_spans.add((proto_item[2], proto_item[3]))
 
     for class_name, method_name, start_line, end_line, body, match_body, extra_ctx in parsed_items:
         line_count = end_line - start_line + 1

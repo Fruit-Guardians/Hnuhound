@@ -400,6 +400,7 @@ VIOLATION_IMPACT: dict[str, float] = {
     "python_sql_orm_injection": 92.0,
     "python_dynamic_attr_pollution": 88.0,
     "python_code_eval": 95.0,
+    "js_code_eval": 95.0,
     "cwe88_argument_option_injection": 93.0,
     "quantifier_mismatch_forall_implements_exists": 92.0,
     "fail_open_auth_return_true": 92.0,
@@ -1026,6 +1027,7 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "template_ssti": ("SANDBOXED_OR_STATIC_TEMPLATE", re.compile(r"\b(?:ImmutableSandboxedEnvironment|SandboxedEnvironment)\b")),
     "prototype_pollution": ("PROTOTYPE_KEY_AND_NULL_PROTO_GUARD", re.compile(r"(?:Object\.create\s*\(\s*null\s*\)|Object\.hasOwn\s*\(|\.hasOwnProperty\s*\(|\bnew\s+Map\s*\(|getOwnPropertyNames\s*\(\s*Object\.prototype\s*\))")),
     "dynamic_attr_pollution": ("ATTRIBUTE_ALLOWLIST_OR_PRIVATE_GUARD", re.compile(r"(?:ALLOWED_ATTRS|allowlist|startswith\s*\(\s*['\"]_['\"]\s*\))", re.I)),
+    "code_eval": ("DYNAMIC_CODE_EVAL_GUARD", re.compile(r"\b(?:JSON\.parse|Number|parseInt|parseFloat|ast\.literal_eval)\b")),
     "argument_injection": ("END_OF_OPTIONS_DELIMITER_AND_FLAG_GUARD", re.compile(r"""(?:['\"]--['\"]|check_unsafe_options|preventProtocolOverride)""")),
 }
 
@@ -1589,6 +1591,7 @@ def evaluate_hoare_k3_logic(
     # v2.17.0 JS/TS 3-Label Prototype Pollution Automaton, Electron weak origin & Python K3 violations
     from .polyglot_v217 import (
         detect_electron_weak_postmessage,
+        detect_js_code_eval,
         detect_js_cwe88_argument_injection,
         detect_js_prototype_pollution,
         detect_python_k3_violations,
@@ -1604,6 +1607,10 @@ def evaluate_hoare_k3_logic(
         if detect_js_cwe88_argument_injection(code, verified_guards=ssa_verified_guards):
             if "cwe88_argument_option_injection" not in explicit_violations:
                 explicit_violations.append("cwe88_argument_option_injection")
+    if "code_eval" in signals and not re.search(r"\b(?:def\s+|async\s+def\s+|\$[A-Za-z_])", code):
+        if detect_js_code_eval(code, verified_guards=ssa_verified_guards):
+            if "js_code_eval" not in explicit_violations:
+                explicit_violations.append("js_code_eval")
     if any(s in signals for s in ("deserialization_reflect", "template_ssti", "command_exec", "sql_query", "dynamic_attr_pollution", "code_eval", "argument_injection")):
         # Only run Python K3 checks when code looks like Python
         if re.search(r"\b(?:def\s+|async\s+def\s+|pickle\.|yaml\.|torch\.load|subprocess\.|os\.(?:system|execv|spawnv)|git\.|render_template_string|jinja2\.|from_string\s*\(|setattr\s*\(|__dict__)", code):
