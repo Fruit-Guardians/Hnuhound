@@ -9,7 +9,14 @@ from pathlib import Path
 from hnuhound.analysis import refine_nodes_with_z3, run_ir_ssa_multihop_analysis
 from hnuhound.cli import render_markdown_report, run_preprocess
 from hnuhound.frontends import ParserRegistry, get_default_parser_registry
-from hnuhound.pipeline import FunctionStage, PipelineConfig, PipelineContext, PipelineRunner
+from hnuhound.pipeline import (
+    FunctionStage,
+    PipelineConfig,
+    PipelineContext,
+    PipelineRunner,
+    build_default_ranking_pipeline,
+)
+from hnuhound.ranking import rank_and_enrich_nodes
 from hnuhound.reporting import (
     render_exploitability_markdown,
     render_score_attribution_markdown,
@@ -83,6 +90,52 @@ class TestV3ModularPipeline(unittest.TestCase):
             self.assertIn("## Score Attribution & Traceability Summary", md)
             self.assertIn("Stage Latency Profile", md)
 
+
+    def test_default_ranking_pipeline_7_stages_and_custom_runner_injection(self) -> None:
+        runner = build_default_ranking_pipeline()
+        expected_stages = [
+            "ir_ssa_and_shards",
+            "local_metrics",
+            "global_graph_and_disproof",
+            "bayesian_calibration",
+            "cybernetic_cegar_and_smt",
+            "selection_and_compression",
+            "chains_stratification_and_finalize",
+        ]
+        self.assertEqual(runner.stage_names(), expected_stages)
+
+        hook_ran: list[int] = []
+        runner.insert_after(
+            "bayesian_calibration",
+            FunctionStage(
+                "custom_audit_tagger",
+                lambda ctx: hook_ran.append(len(ctx.nodes)),
+                "Custom test stage",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f = root / "app.py"
+            f.write_text(
+                "import os\ndef handle(req):\n    os.system(req.args.get('c'))\n",
+                encoding="utf-8",
+            )
+            from hnuhound.python_parser import parse_python_file
+
+            nodes = parse_python_file(f, root)
+            ranked, _shards, theory = rank_and_enrich_nodes(
+                source_root=root,
+                rel_files=["app.py"],
+                nodes=nodes,
+                use_git_churn=False,
+                pipeline_runner=runner,
+            )
+            self.assertGreaterEqual(len(ranked), 1)
+            self.assertEqual(len(hook_ran), 1)
+            stages_ms = theory["pipeline_profile"]["stages_ms"]
+            for st_name in expected_stages:
+                self.assertIn(st_name, stages_ms)
+            self.assertIn("custom_audit_tagger", stages_ms)
 
 if __name__ == "__main__":
     unittest.main()

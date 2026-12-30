@@ -66,3 +66,4 @@ class PipelineContext:
     score_ledger: ScoreLedger = field(default_factory=ScoreLedger)
     meta: dict[str, Any] = field(default_factory=dict)
     stage_status: dict[str, str] = field(default_factory=dict)
+    state: dict[str, Any] = field(default_factory=dict)
