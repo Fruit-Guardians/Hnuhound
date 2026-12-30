@@ -29,6 +29,7 @@ from .chain_explain import (
 from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .polyglot_v217 import export_sarif_v210
+from .go_parser import parse_go_file
 from .python_parser import parse_python_file
 from .ranking import rank_and_enrich_nodes
 from .security_audit_v216 import (
@@ -120,6 +121,7 @@ def run_preprocess(
     sarif_payload: dict[str, Any] | None = None,
     baseline_nodes: list[dict[str, Any]] | None = None,
     use_smt: bool = True,
+    legacy_v2_math: bool = False,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -185,6 +187,7 @@ def run_preprocess(
     total_js = 0
     total_php = 0
     total_py = 0
+    total_go = 0
     total_skipped_tp = 0
     total_skipped_min = 0
     all_module_manifests_count = 0
@@ -219,6 +222,7 @@ def run_preprocess(
         total_js += len(idx.js_ts_files)
         total_php += len(idx.php_files)
         total_py += len(idx.python_files)
+        total_go += len(idx.go_files)
         total_skipped_tp += idx.skipped_third_party_dirs
         total_skipped_min += idx.skipped_minified_files
         all_module_manifests_count += len(idx.module_manifests)
@@ -452,6 +456,14 @@ def run_preprocess(
             )
             all_nodes.extend(parsed)
 
+        for fpath in idx.go_files:
+            r_global = _rel_global(fpath)
+            rel_files.append(r_global)
+            indexed_file_entries.append((fpath, r_global))
+            parsed = parse_go_file(fpath, idx.source_root, rel_path=r_global)
+            all_nodes.extend(parsed)
+
+
     promote_unsanitized_sink_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
     promote_custom_alloc_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
     total_before_selection = len(all_nodes)
@@ -487,6 +499,7 @@ def run_preprocess(
         auto_eig_second_pass=auto_eig_second_pass,
         threat_model=threat_model,
         use_smt=use_smt,
+        legacy_v2_math=legacy_v2_math,
     )
     total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -563,6 +576,7 @@ def run_preprocess(
             "js_ts_files_scanned": total_js,
             "php_files_scanned": total_php,
             "python_files_scanned": total_py,
+            "go_files_scanned": total_go,
             "skipped_third_party_dirs": total_skipped_tp,
             "skipped_minified_files": total_skipped_min,
             "shards_count": len(shards),
@@ -622,7 +636,7 @@ def render_markdown_report(
             f"- **Files scanned**: Java `{st['java_files_scanned']}` | "
             f"C `{st['c_files_scanned']}` | C++ `{st['cpp_files_scanned']}` | "
             f"Headers `{st['header_files_scanned']}` | JS/TS `{st['js_ts_files_scanned']}` | "
-            f"PHP `{st['php_files_scanned']}` | Python `{st.get('python_files_scanned', 0)}` "
+            f"PHP `{st['php_files_scanned']}` | Python `{st.get('python_files_scanned', 0)}` | Go `{st.get('go_files_scanned', 0)}` "
             f"(skipped third-party dirs: `{st['skipped_third_party_dirs']}`, "
             f"minified JS: `{st['skipped_minified_files']}`)"
         ),
@@ -1037,6 +1051,22 @@ def render_markdown_report(
             f"`{k3}` | {ace:+.2f} | {vg} | `{n.file_path}:{n.start_line}-{n.end_line}` | {sym_disp} | {top_driver} |"
         )
     lines.append("")
+    exp_meta = th.get("exploitability_profiles") or {}
+    exp_profs = exp_meta.get("profiles") or []
+    if exp_profs:
+        lines.append("## Exploitability Profiles (Tier-A Actionable)")
+        lines.append("")
+        lines.append("| Symbol | Tier | Score | Sink Class | Auth Barrier | Repro Skeleton |")
+        lines.append("| :--- | :--- | ---: | :--- | :--- | :--- |")
+        for ep in exp_profs[:15]:
+            sym = str(ep.get("symbol", "")).replace("|", "/")
+            tier = str(ep.get("evidence_tier", ""))
+            sc = f"{float(ep.get('priority_score', 0.0)):.2f}"
+            scls = str(ep.get("sink_class", "")).replace("|", "/")
+            auth = str(ep.get("auth_barrier", ""))
+            repro = str(ep.get("repro_skeleton", "")).replace("|", "/")[:110]
+            lines.append(f"| `{sym}` | `{tier}` | {sc} | {scls} | `{auth}` | `{repro}` |")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1322,6 +1352,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Export findings with K3/3-Axis Quorum/BoundaryContract ledger as SARIF v2.1.0 (report.sarif.json)",
     )
     p.add_argument(
+        "--legacy-v2-math",
+        action="store_true",
+        default=False,
+        help="Re-enable legacy v2 geometry/tensor/sheaf/rolecast LLR layers.",
+    )
+    p.add_argument(
         "--no-smt",
         action="store_true",
         help="Disable optional Z3 SMT refinement even when z3-solver (`pip install hnuhound[smt]`) is installed",
@@ -1449,6 +1485,7 @@ def main(argv: list[str] | None = None) -> int:
         sarif_payload=json.loads(args.triage_sarif.read_text(encoding='utf-8')) if args.triage_sarif and args.triage_sarif.is_file() else None,
         baseline_nodes=json.loads(args.verify_patch_against.read_text(encoding='utf-8')) if args.verify_patch_against and args.verify_patch_against.is_file() else None,
         use_smt=not getattr(args, 'no_smt', False),
+        legacy_v2_math=bool(getattr(args, 'legacy_v2_math', False)),
     )
     if args.init_threat_model is not None:
         tm_init = generate_default_threat_model(res['nodes'], project_name=source_paths[0].name)
@@ -1485,7 +1522,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[OK] Scanned Java={st['java_files_scanned']}, C={st['c_files_scanned']}, "
         f"C++={st['cpp_files_scanned']}, Headers={st['header_files_scanned']}, "
-        f"JS/TS={st['js_ts_files_scanned']}, PHP={st['php_files_scanned']}, Python={st.get('python_files_scanned', 0)} "
+        f"JS/TS={st['js_ts_files_scanned']}, PHP={st['php_files_scanned']}, Python={st.get('python_files_scanned', 0)}, Go={st.get('go_files_scanned', 0)} "
         f"in {st['elapsed_ms']} ms -> {st['total_nodes']} nodes ({st['exported_nodes']} exported, "
         f"K3={th['logic_k3_distribution']}) across {st['shards_count']} shards."
     )

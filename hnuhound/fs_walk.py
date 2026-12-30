@@ -20,6 +20,7 @@ JS_BUNDLE_EXTS: frozenset[str] = frozenset({".bundle", ".jsbundle"})
 JS_TS_EXTS: frozenset[str] = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".ets", ".bundle", ".jsbundle"})
 PHP_EXTS: frozenset[str] = frozenset({".php", ".phtml", ".inc"})
 PYTHON_EXTS: frozenset[str] = frozenset({".py"})
+GO_EXTS: frozenset[str] = frozenset({".go"})
 
 ALWAYS_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -285,7 +286,7 @@ def parse_language_selection(languages: str) -> set[str]:
     """Parse `all`, `auto`, or comma-separated tokens into canonical `{java, cpp, js, php}`."""
     raw = (languages or "all").lower().strip()
     if raw in {"", "all", "auto"}:
-        return {"java", "cpp", "js", "php", "python"}
+        return {"java", "cpp", "js", "php", "python", "go"}
     selected: set[str] = set()
     aliases = {
         "java": "java",
@@ -304,12 +305,14 @@ def parse_language_selection(languages: str) -> set[str]:
         "ets": "js",
         "php": "php",
         "py": "python",
+        "go": "go",
+        "golang": "go",
         "python": "python",
     }
     for part in raw.split(","):
         tok = part.strip()
         if tok in {"all", "auto"}:
-            return {"java", "cpp", "js", "php", "python"}
+            return {"java", "cpp", "js", "php", "python", "go"}
         if tok in aliases:
             selected.add(aliases[tok])
     return selected or {"java", "cpp", "js", "php"}
@@ -341,6 +344,7 @@ class MultiLangRepoIndex:
     js_ts_files: list[Path] = field(default_factory=list)
     php_files: list[Path] = field(default_factory=list)
     python_files: list[Path] = field(default_factory=list)
+    go_files: list[Path] = field(default_factory=list)
     skipped_third_party_dirs: int = 0
     skipped_minified_files: int = 0
     manifest_path: Path | None = None
@@ -361,6 +365,7 @@ class MultiLangRepoIndex:
             *self.js_ts_files,
             *self.php_files,
             *self.python_files,
+            *self.go_files,
         ]
 
 
@@ -459,6 +464,7 @@ def index_sources(
     want_js = "js" in langs
     want_php = "php" in langs
     want_python = "python" in langs
+    want_go = "go" in langs
 
     if not resolved.exists():
         return MultiLangRepoIndex(source_root=resolved)
@@ -495,6 +501,8 @@ def index_sources(
             idx.php_files.append(resolved)
         elif want_python and ext in PYTHON_EXTS:
             idx.python_files.append(resolved)
+        elif want_go and ext in GO_EXTS and not resolved.name.endswith("_test.go"):
+            idx.go_files.append(resolved)
         return idx
 
     resolved_root = resolved
@@ -608,6 +616,8 @@ def index_sources(
                 idx.php_files.append(fpath)
             elif want_python and ext in PYTHON_EXTS:
                 idx.python_files.append(fpath)
+            elif want_go and ext in GO_EXTS and not fpath.name.endswith("_test.go"):
+                idx.go_files.append(fpath)
             else:
                 continue
 

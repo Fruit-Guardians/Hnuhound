@@ -1,9 +1,8 @@
-"""Optional tree-sitter AST backend with transparent zero-dependency fallback.
+"""Unified tree-sitter AST backend (powered by tree-sitter + tree-sitter-language-pack).
 
-If `tree_sitter` and a language grammar package (e.g. `tree_sitter_cpp`,
-`tree_sitter_java`, `tree_sitter_javascript`, `tree_sitter_php`) are installed,
-Hnuhound uses exact AST function/method byte spans. Otherwise it falls back
-silently to the built-in zero-dependency brace-matching chunker.
+Supports Java, C, C++, JS, TS, TSX, PHP, Python, and Go with exact AST node spans,
+class/struct inheritance, and reusable parse trees. Falls back cleanly if a grammar
+is unavailable.
 """
 
 from __future__ import annotations
@@ -12,13 +11,17 @@ import importlib
 from dataclasses import dataclass
 from typing import Any
 
-_GRAMMAR_MODULES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "cpp": ("tree_sitter_cpp", ("function_definition",)),
-    "c": ("tree_sitter_c", ("function_definition",)),
-    "java": ("tree_sitter_java", ("method_declaration", "constructor_declaration")),
-    "js": ("tree_sitter_javascript", ("function_declaration", "method_definition", "arrow_function")),
-    "ts": ("tree_sitter_typescript", ("function_declaration", "method_definition", "arrow_function")),
-    "php": ("tree_sitter_php", ("function_definition", "method_declaration")),
+# language key -> (language_pack_name, legacy_module_name, function_node_types)
+_GRAMMAR_SPECS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "cpp": ("cpp", "tree_sitter_cpp", ("function_definition",)),
+    "c": ("c", "tree_sitter_c", ("function_definition",)),
+    "java": ("java", "tree_sitter_java", ("method_declaration", "constructor_declaration")),
+    "js": ("javascript", "tree_sitter_javascript", ("function_declaration", "method_definition", "arrow_function")),
+    "ts": ("typescript", "tree_sitter_typescript", ("function_declaration", "method_definition", "arrow_function")),
+    "tsx": ("tsx", "tree_sitter_typescript", ("function_declaration", "method_definition", "arrow_function")),
+    "php": ("php", "tree_sitter_php", ("function_definition", "method_declaration")),
+    "python": ("python", "tree_sitter_python", ("function_definition",)),
+    "go": ("go", "tree_sitter_go", ("function_declaration", "method_declaration")),
 }
 
 _PARSER_CACHE: dict[str, Any] = {}
@@ -51,19 +54,11 @@ class AstFileSummary:
 
 
 def get_available_ast_languages() -> list[str]:
-    """Return list of languages for which optional tree-sitter grammars are installed."""
+    """Return list of languages for which tree-sitter grammars are available."""
     avail: list[str] = []
-    try:
-        importlib.import_module("tree_sitter")
-    except ImportError:
-        return avail
-
-    for lang, (mod_name, _) in _GRAMMAR_MODULES.items():
-        try:
-            importlib.import_module(mod_name)
+    for lang in _GRAMMAR_SPECS:
+        if _get_ts_parser(lang) is not None:
             avail.append(lang)
-        except ImportError:
-            continue
     return avail
 
 
@@ -71,13 +66,30 @@ def _get_ts_parser(language: str) -> tuple[Any, tuple[str, ...]] | None:
     if language in _PARSER_CACHE:
         return _PARSER_CACHE[language]
 
-    spec = _GRAMMAR_MODULES.get(language)
+    spec = _GRAMMAR_SPECS.get(language)
     if spec is None:
         _PARSER_CACHE[language] = None
         return None
-    mod_name, node_types = spec
+    pack_name, mod_name, node_types = spec
+
     try:
         ts = importlib.import_module("tree_sitter")
+    except ImportError:
+        _PARSER_CACHE[language] = None
+        return None
+
+    # Preferred v3 path: tree_sitter_language_pack
+    try:
+        tslp = importlib.import_module("tree_sitter_language_pack")
+        ts_lang = tslp.get_language(pack_name)
+        parser = ts.Parser(ts_lang)
+        _PARSER_CACHE[language] = (parser, node_types)
+        return parser, node_types
+    except Exception:
+        pass
+
+    # Fallback: standalone tree_sitter_<lang> grammar package
+    try:
         gram = importlib.import_module(mod_name)
         lang_fn = getattr(gram, "language", None) or getattr(gram, "language_typescript", None)
         if lang_fn is None:
@@ -90,6 +102,16 @@ def _get_ts_parser(language: str) -> tuple[Any, tuple[str, ...]] | None:
     except Exception:
         _PARSER_CACHE[language] = None
         return None
+
+
+def parse_ast_tree(text: str, language: str) -> tuple[Any, bytes] | None:
+    """Parse source text into a tree-sitter ``(tree, raw_bytes)`` pair."""
+    entry = _get_ts_parser(language)
+    if entry is None:
+        return None
+    parser, _ = entry
+    raw = text.encode("utf-8", errors="ignore")
+    return parser.parse(raw), raw
 
 
 def extract_ast_function_spans(text: str, language: str) -> list[AstFunctionSpan] | None:
@@ -131,7 +153,10 @@ _CLASS_NODE_TYPES: dict[str, tuple[str, ...]] = {
     "java": ("class_declaration", "interface_declaration", "enum_declaration"),
     "js": ("class_declaration",),
     "ts": ("class_declaration", "interface_declaration"),
+    "tsx": ("class_declaration", "interface_declaration"),
     "php": ("class_declaration", "interface_declaration", "trait_declaration"),
+    "python": ("class_definition",),
+    "go": ("type_spec",),
 }
 
 _FIELD_NODE_TYPES: frozenset[str] = frozenset(
@@ -153,11 +178,9 @@ def _unwrap_type_name(raw_type: str) -> str:
     t = raw_type.strip()
     if not t:
         return ""
-    # Strip qualifiers
     for q in ("const ", "volatile ", "static ", "final ", "private ", "protected ", "public ", "readonly ", "struct ", "class "):
         if t.startswith(q):
             t = t[len(q) :].strip()
-    # Unwrap smart pointers / generic containers
     if "<" in t and ">" in t:
         outer = t[: t.find("<")].rsplit("::", 1)[-1].strip()
         if outer in {
@@ -175,11 +198,7 @@ def _unwrap_type_name(raw_type: str) -> str:
 
 
 def extract_ast_file_summary(text: str, language: str) -> AstFileSummary | None:
-    """Extract classes, inheritance bases, typed fields, and function spans via tree-sitter.
-
-    Returns `None` when the optional tree-sitter grammar is unavailable so `symbol_table.py`
-    falls back cleanly to the zero-dependency structural parser.
-    """
+    """Extract classes/structs, inheritance bases, typed fields, and function spans via tree-sitter."""
     entry = _get_ts_parser(language)
     if entry is None:
         return None
@@ -212,8 +231,14 @@ def extract_ast_file_summary(text: str, language: str) -> AstFileSummary | None:
                                 cand = _unwrap_type_name(_node_text(raw, sub))
                                 if cand and cand != cname and cand not in parents:
                                     parents.append(cand)
-                    elif ct in {"field_declaration_list", "class_body", "declaration_list", "interface_body"}:
-                        for mem in ch.children:
+                    elif ct in {"field_declaration_list", "class_body", "declaration_list", "interface_body", "struct_type"}:
+                        container = ch
+                        if ct == "struct_type":
+                            for sub in ch.children:
+                                if sub.type == "field_declaration_list":
+                                    container = sub
+                                    break
+                        for mem in container.children:
                             if mem.type in _FIELD_NODE_TYPES:
                                 tnode = mem.child_by_field_name("type")
                                 dnode = mem.child_by_field_name("declarator") or mem.child_by_field_name("name")

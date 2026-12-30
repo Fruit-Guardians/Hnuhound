@@ -16,6 +16,13 @@ from typing import Any
 from .ir_ssa_flow import run_ir_ssa_multihop_analysis
 from .sibling_guard_anomaly import detect_sibling_guard_anomalies
 from .merlin_chucky_inference import build_merlin_eig_guard_candidates, run_merlin_chucky_inference
+from .exploitability import synthesize_exploitability_profiles
+from .v3_scoring import (
+    StageProfiler,
+    apply_merlin_closed_loop_refinement,
+    deduplicate_correlated_llrs,
+    stratify_evidence_tiers,
+)
 from .android_flows import (
     analyze_cross_component_intent_and_webview_flows,
     analyze_indirect_js_bridges,
@@ -662,8 +669,11 @@ def rank_and_enrich_nodes(
     auto_eig_second_pass: bool = True,
     threat_model: dict[str, Any] | None = None,
     use_smt: bool = True,
+    legacy_v2_math: bool = False,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
-    """Apply all 6 mathematical frameworks to enrich, score, and select the frontier."""
+    """Enrich, prove, stratify, and rank vulnerability candidates (v3 pipeline)."""
+    profiler = StageProfiler()
+    profiler.start("ir_ssa")
     exp_cls_for_ssa = {
         n.class_name.split("$", 1)[0]
         for n in nodes
@@ -685,6 +695,8 @@ def rank_and_enrich_nodes(
         auto_eig_second_pass=auto_eig_second_pass,
     )
 
+    profiler.stop("ir_ssa")
+    profiler.start("local_and_context")
     shards = partition_repo_shards(source_root, rel_files)
     for n in nodes:
         sid = assign_shard_id(n.file_path, shards)
@@ -812,7 +824,10 @@ def rank_and_enrich_nodes(
             context=n.context,
             prescreen_mask=(rust_k3_masks.get(n.node_id) if rust_k3_masks is not None else None),
         )
-        n.logic_verdict = logic.to_dict()
+        if n.language == "go" and isinstance(n.logic_verdict, dict) and n.logic_verdict.get("status") in {"VIOLATED", "SATISFIED"}:
+            pass
+        else:
+            n.logic_verdict = logic.to_dict()
 
         # Pure Noisy-OR prior (no double counting with raw parser BaseWeight)
         feat_probs: dict[str, float] = {}
@@ -1106,40 +1121,56 @@ def rank_and_enrich_nodes(
         nodes.append(_sn)
         llr_by_node.setdefault(_sn.node_id, {})
 
+    profiler.stop("local_and_context")
+    profiler.start("merlin_and_closed_loop")
     merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files)
     merlin_eig_candidates, merlin_candidate_summaries = build_merlin_eig_guard_candidates(merlin_chucky_meta)
+    merlin_closed_loop_meta = apply_merlin_closed_loop_refinement(nodes, merlin_chucky_meta)
+    profiler.stop("merlin_and_closed_loop")
 
-    # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
-    forman_rep = compute_forman_ricci_curvature(directed_edges)
-    h1_cycles = find_h1_call_cycles(directed_edges)
-    unique_cycles = {tuple(c) for c in h1_cycles.values()}
-    for n in nodes:
-        f_v = forman_rep.node_curvature.get(n.node_id)
-        is_choke = n.node_id in forman_rep.choke_point_ids
-        cyc_members = h1_cycles.get(n.node_id)
-        if f_v is not None or cyc_members:
-            n.context["geometry"] = {
-                "forman_ricci_curvature": f_v if f_v is not None else 0.0,
-                "is_choke_point": is_choke,
-                "in_h1_call_cycle": bool(cyc_members),
-                "h1_cycle_size": len(cyc_members) if cyc_members else 0,
-            }
-        if is_choke and f_v is not None and f_v < 0.0:
-            llr_by_node[n.node_id]["forman_choke_point"] = round(min(0.45, 0.08 * math.log1p(-f_v)), 4)
-        if cyc_members:
-            llr_by_node[n.node_id]["h1_call_cycle"] = 0.25
+    # Legacy v2 speculative geometry / tensor / sheaf layers: disabled by default in v3
+    if legacy_v2_math:
+        forman_rep = compute_forman_ricci_curvature(directed_edges)
+        h1_cycles = find_h1_call_cycles(directed_edges)
+        unique_cycles = {tuple(c) for c in h1_cycles.values()}
+        for n in nodes:
+            f_v = forman_rep.node_curvature.get(n.node_id)
+            is_choke = n.node_id in forman_rep.choke_point_ids
+            cyc_members = h1_cycles.get(n.node_id)
+            if f_v is not None or cyc_members:
+                n.context["geometry"] = {
+                    "forman_ricci_curvature": f_v if f_v is not None else 0.0,
+                    "is_choke_point": is_choke,
+                    "in_h1_call_cycle": bool(cyc_members),
+                    "h1_cycle_size": len(cyc_members) if cyc_members else 0,
+                }
+            if is_choke and f_v is not None and f_v < 0.0:
+                llr_by_node[n.node_id]["forman_choke_point"] = round(min(0.45, 0.08 * math.log1p(-f_v)), 4)
+            if cyc_members:
+                llr_by_node[n.node_id]["h1_call_cycle"] = 0.25
 
-    # 3rd-Order Tensor CP-ALS Residual Anomaly Detection over (Shard x Signal x State)
-    tensor_llrs, tensor_meta = compute_cp_tensor_anomalies(nodes)
-    for nid, t_llr in tensor_llrs.items():
-        if nid in llr_by_node:
-            llr_by_node[nid]["tensor_cp_anomaly"] = t_llr
+        tensor_llrs, tensor_meta = compute_cp_tensor_anomalies(nodes)
+        for nid, t_llr in tensor_llrs.items():
+            if nid in llr_by_node:
+                llr_by_node[nid]["tensor_cp_anomaly"] = t_llr
 
-    # Cellular Sheaf H^1 Local-to-Global Obstruction Detection (Sha-inspired contract mismatch)
-    sheaf_llrs, sheaf_h1_meta = compute_sheaf_h1_obstructions(nodes, directed_edges)
-    for nid, s_llr in sheaf_llrs.items():
-        if nid in llr_by_node:
-            llr_by_node[nid]["sheaf_h1_obstruction"] = s_llr
+        sheaf_llrs, sheaf_h1_meta = compute_sheaf_h1_obstructions(nodes, directed_edges)
+        for nid, s_llr in sheaf_llrs.items():
+            if nid in llr_by_node:
+                llr_by_node[nid]["sheaf_h1_obstruction"] = s_llr
+    else:
+        from types import SimpleNamespace
+        forman_rep = SimpleNamespace(
+            edges_analyzed=0,
+            avg_node_curvature=0.0,
+            min_edge_curvature=0.0,
+            choke_point_ids=set(),
+            node_curvature={},
+        )
+        h1_cycles = {}
+        unique_cycles = set()
+        tensor_meta = {"enabled": False, "skipped_in_v3": True}
+        sheaf_h1_meta = {"enabled": False, "skipped_in_v3": True}
 
     churn_files_hit = 0
     if use_git_churn and nodes:
@@ -1165,15 +1196,21 @@ def rank_and_enrich_nodes(
                 if matched_vals:
                     llr_by_node[n.node_id]["learned_git_prior"] = round(max(matched_vals), 4)
 
-    # Unified Bayesian Log-Odds Calibration with base-rate intercept -> spread [0, 100] posterior score
+    # Unified Bayesian Log-Odds Calibration with v3 correlated-LLR deduplication
+    profiler.start("scoring_and_cegar")
+    llr_dedup_dropped = 0
     for n in nodes:
-        llrs = llr_by_node[n.node_id]
+        raw_llrs = llr_by_node[n.node_id]
+        eff_llrs, dedup_info = deduplicate_correlated_llrs(raw_llrs, legacy_v2_math=legacy_v2_math)
+        if dedup_info.get("dedup_applied"):
+            llr_dedup_dropped += len(dedup_info.get("dropped_keys") or [])
+            n.context["llr_dedup"] = dedup_info
         post_p, score_100 = bayesian_log_odds_update(
-            n.prior_probability, llrs, base_rate_intercept=base_rate_intercept
+            n.prior_probability, eff_llrs, base_rate_intercept=base_rate_intercept
         )
         n.posterior_probability = post_p
         n.priority_score = score_100
-        n.context["llr_breakdown"] = llrs
+        n.context["llr_breakdown"] = eff_llrs
 
     # 3b. Vendored Multi-Plugin Duplicate Collapse + Structural Shingle Root-Cause Clustering
     nodes, vendored_dups_collapsed = _deduplicate_vendored_nodes(nodes)
@@ -1356,6 +1393,14 @@ def rank_and_enrich_nodes(
         nodes.sort(key=lambda x: (-x.priority_score, -x.posterior_probability, x.file_path, x.start_line))
         all_nodes_for_chains.sort(key=lambda x: (-x.priority_score, -x.posterior_probability, x.file_path, x.start_line))
 
+    profiler.stop("scoring_and_cegar")
+    profiler.start("stratify_and_finalize")
+    v3_tier_meta = stratify_evidence_tiers(all_nodes_for_chains)
+    exploitability_meta = synthesize_exploitability_profiles(all_nodes_for_chains)
+    if not legacy_v2_math:
+        nodes.sort(key=lambda x: (-x.priority_score, int(x.context.get("evidence_tier_rank", 2)), -x.posterior_probability, x.file_path, x.start_line))
+        all_nodes_for_chains.sort(key=lambda x: (-x.priority_score, int(x.context.get("evidence_tier_rank", 2)), -x.posterior_probability, x.file_path, x.start_line))
+
     # Finalize orthogonal Impact [0, 100], Expected Risk [0, 100], and symmetric Evidence Ledger
     _, two_graph_meta = detect_two_graph_energy_conflicts(all_nodes_for_chains, directed_edges)
     evidence_meta = attach_evidence_balance(all_nodes_for_chains)
@@ -1480,6 +1525,7 @@ def rank_and_enrich_nodes(
             ordered,
             key=lambda x: (
                 -x.priority_score,
+                int(x.context.get("evidence_tier_rank", 2)) if not legacy_v2_math else 0,
                 -x.risk_score,
                 int(x.context.get("celf_rank", 999999)),
                 x.file_path,
@@ -1543,8 +1589,17 @@ def rank_and_enrich_nodes(
         parser_backend_label = f"tree_sitter({','.join(ast_langs)})"
     else:
         parser_backend_label = "regex_brace_zero_dep"
+    profiler.stop("stratify_and_finalize")
     theory_meta = {
-        "scoring_model": "bayesian_log_odds_bounded_0_100",
+        "scoring_model": "v3_stratified_bayesian_log_odds" if not legacy_v2_math else "bayesian_log_odds_bounded_0_100",
+        "v3_scoring": {
+            "legacy_v2_math": bool(legacy_v2_math),
+            "llr_dedup_dropped_channels": llr_dedup_dropped,
+            "merlin_closed_loop": merlin_closed_loop_meta,
+            "evidence_tiers": v3_tier_meta,
+        },
+        "exploitability_profiles": exploitability_meta,
+        "pipeline_profile": profiler.summary(),
         "empirical_bayes_guard_prior": {"alpha0": alpha0, "beta0": beta0},
         "logic_k3_distribution": dict(k3_counts),
         "logic_k4_distribution": dict(k4_counts),
