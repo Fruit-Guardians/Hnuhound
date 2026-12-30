@@ -674,7 +674,18 @@ def evaluate_hoare_k3_logic(
     # Android/Java Untrusted ObjectInputStream.readObject() without ObjectInputFilter or custom resolveClass subclass
     if "deserialization_reflect" in signals and re.search(r"\bObjectInputStream\b", code) and re.search(r"\.readObject\s*\(", code):
         if not re.search(r"\b(?:ObjectInputFilter|setObjectInputFilter|resolveClass|ValidatingObjectInputStream|Whitelist|Allowlist)\b", code, re.IGNORECASE):
-            explicit_violations.append("java_unfiltered_object_deserialization")
+            # Exclude standard Java Serializable field-restoration callbacks (`private void readObject(ObjectInputStream in)`)
+            # unless the callback itself invokes a dangerous gadget sink (reflection/exec/JNDI/file-write).
+            _is_benign_serializable_hook = bool(
+                re.search(r"\bprivate\s+void\s+readObject\s*\(\s*(?:final\s+)?ObjectInputStream\b", code)
+                and "new ObjectInputStream" not in code
+                and not re.search(
+                    r"\b(?:Runtime\.getRuntime|ProcessBuilder|Method\.invoke|\.invoke\s*\(|Class\.forName|InitialContext|lookup\s*\(|FileOutputStream|FileWriter|RandomAccessFile|ScriptEngine)\b",
+                    code,
+                )
+            )
+            if not _is_benign_serializable_hook:
+                explicit_violations.append("java_unfiltered_object_deserialization")
 
     # Archive/Path validator checking ONLY prefix `startsWith("../")` / `startsWith("..\\")` (bypassed by `dir/../../etc`)
     if (_pm is None or (_pm & (1 << 10))) and re.search(r'startsWith\s*\(\s*"\.\.[\\/]"', code):

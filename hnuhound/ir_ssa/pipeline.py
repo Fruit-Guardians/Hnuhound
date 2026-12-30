@@ -156,6 +156,37 @@ def run_ir_ssa_multihop_analysis(
         }
         backend = "py_js_ir_ssa"
 
+    # Filter out same-symbol overload-collision chains (e.g. Java `IOUtils.toByteArray` bouncing
+    # cyclically across incompatible overloads with identical short symbol name)
+    raw_fnds = res.get("findings") or []
+    if raw_fnds:
+        filtered_fnds = []
+        for _fnd in raw_fnds:
+            _chain = _fnd.get("witness_chain") or []
+            _hop_locs = [
+                (s.get("symbol"), s.get("rel_path"), s.get("line"))
+                for s in _chain
+                if isinstance(s, dict) and s.get("role") == "call_hop"
+            ]
+            _same_sym_chain = bool(_fnd.get("entry_symbol")) and _fnd.get("entry_symbol") == _fnd.get("sink_symbol")
+            _has_hop_cycle = _same_sym_chain and len(_hop_locs) != len(set(_hop_locs))
+            _all_same_sym_overload = (
+                int(_fnd.get("hop_count") or 0) >= 3
+                and bool(_fnd.get("entry_symbol"))
+                and _fnd.get("entry_symbol") == _fnd.get("sink_symbol")
+                and len(_chain) >= 4
+                and all(
+                    isinstance(s, dict)
+                    and s.get("symbol") == _fnd.get("entry_symbol")
+                    and s.get("rel_path") == _fnd.get("entry_rel_path")
+                    for s in _chain
+                )
+            )
+            if _has_hop_cycle or _all_same_sym_overload:
+                continue
+            filtered_fnds.append(_fnd)
+        res["findings"] = filtered_fnds
+
     # Discharge intra-C JNI `memcpy` findings whose Java callers ALL enforce verified range guards
     discharged_jni_syms: set[str] = set(ffi_res.get("discharged_jni_c_symbols") or ())
     if discharged_jni_syms:

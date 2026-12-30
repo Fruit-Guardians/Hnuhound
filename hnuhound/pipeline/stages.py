@@ -562,12 +562,29 @@ def stage_global_graph_and_disproof(ctx: PipelineContext) -> None:
         cg_llr = float(cg_info.get("call_graph_llr", 0.0))
         if abs(cg_llr) > 1e-6:
             llr_by_node[n.node_id]["call_graph"] = round(cg_llr, 4)
-        # v2.9.0 Call-Graph Entry-Reachability Disambiguation for Internal File-IO Wrappers in Android Apps
-        if (
-            has_android_manifest
-            and entry_node_ids
+        # Generalized Call-Graph Entry-Reachability & Library-Adapter Disambiguation for Java File-IO Wrappers
+        _is_unreachable_app_io = bool(
+            entry_node_ids
             and n.node_id not in entry_node_ids
             and cg_info.get("entry_reachable") is False
+        )
+        _is_pure_lib_io_adapter = bool(
+            not entry_node_ids
+            and not has_android_manifest
+            and n.language == "java"
+            and len(rel_files) >= 5
+            and cg_info.get("fan_in", 0) == 0
+            and (
+                re.search(r"\bprivate\s+", (n.snippet or "").splitlines()[0] if n.snippet else "")
+                or (
+                    n.method_name == n.class_name.rsplit("$", 1)[-1]
+                    and re.search(r"\((?:[^)]*\b(?:File|Path)\b)", n.snippet or "")
+                    and not re.search(r"\bnew\s+File\s*\([^,)]+,", n.snippet or "")
+                )
+            )
+        )
+        if (
+            (_is_unreachable_app_io or _is_pure_lib_io_adapter)
             and n.logic_verdict.get("status") == "VIOLATED"
             and n.logic_verdict.get("explicit_violations") == ["java_arbitrary_file_write"]
             and not n.context.get("exported")

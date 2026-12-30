@@ -558,5 +558,41 @@ class TestV3ModularPipeline(unittest.TestCase):
             self.assertEqual(len(idx_apache.java_files), 1)
             self.assertEqual(idx_apache.java_files[0].name, "FileUtils.java")
 
+    def test_java_library_serializable_hook_and_file_adapter_rules(self) -> None:
+        from hnuhound.math_core.causality import analyze_intra_procedural_causality
+        from hnuhound.math_core.logic_k3 import evaluate_hoare_k3_logic
+
+        # 1. Benign Java Serializable field-restoration callback is NOT MANIFEST_VIOLATED
+        benign_hook = (
+            "private void readObject(final ObjectInputStream in) throws Exception {\n"
+            "    this.fileTime = FileTime.from((Instant) in.readObject());\n"
+            "}"
+        )
+        c1 = analyze_intra_procedural_causality(benign_hook, has_external_entry=False)
+        v1 = evaluate_hoare_k3_logic(benign_hook, ["deserialization_reflect"], c1, method_name="readObject")
+        self.assertNotIn("java_unfiltered_object_deserialization", v1.explicit_violations)
+
+        # 2. Malicious readObject gadget calling Runtime.getRuntime().exec() IS still flagged
+        gadget_hook = (
+            "private void readObject(ObjectInputStream in) throws Exception {\n"
+            "    String cmd = (String) in.readObject();\n"
+            "    Runtime.getRuntime().exec(cmd);\n"
+            "}"
+        )
+        c2 = analyze_intra_procedural_causality(gadget_hook, has_external_entry=False)
+        v2 = evaluate_hoare_k3_logic(gadget_hook, ["deserialization_reflect"], c2, method_name="readObject")
+        self.assertIn("java_unfiltered_object_deserialization", v2.explicit_violations)
+
+        # 3. Direct ObjectInputStream deserialization entry (like Termux FileUtils) IS still flagged
+        entry_deser = (
+            "public static Object readObj(File f) throws Exception {\n"
+            "    ObjectInputStream ois = new ObjectInputStream(new FileInputStream(f));\n"
+            "    return ois.readObject();\n"
+            "}"
+        )
+        c3 = analyze_intra_procedural_causality(entry_deser, has_external_entry=False)
+        v3 = evaluate_hoare_k3_logic(entry_deser, ["deserialization_reflect"], c3, method_name="readObj")
+        self.assertIn("java_unfiltered_object_deserialization", v3.explicit_violations)
+
 if __name__ == "__main__":
     unittest.main()
