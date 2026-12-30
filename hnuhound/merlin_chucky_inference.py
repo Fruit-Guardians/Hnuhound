@@ -81,7 +81,6 @@ _COND_SEMANTIC_BUCKETS: list[tuple[str, re.Pattern[str]]] = [
     ("cond:auth_perm_check", re.compile(r"\b(?:auth|admin|role|perm|permission|privilege|privileged|token|session|owner|user|caller|uid)\w*\b", re.IGNORECASE)),
     ("cond:allowlist_regex_check", re.compile(r"\b(?:allow|whitelist|allowlist|valid|safe|match|test|regex|pattern|in\s+[A-Z_]{2,}|has\(|includes\()\b", re.IGNORECASE)),
     ("cond:type_numeric_check", re.compile(r"\b(?:isinstance|typeof|isFinite|isInteger|isdigit|isnumeric|parseInt|Number)\b")),
-    ("cond:error_status_check", re.compile(r"\b(?:err|error|ok|status|errno|valid)\b", re.IGNORECASE)),
 ]
 
 # Structural 1-hop WL-style token vocabulary (H=1 abstraction of control/data ops, no raw identifiers)
@@ -219,7 +218,13 @@ def _run_merlin_belief_propagation(
     p_san: dict[str, float] = {}
     known_san: set[str] = set()
     known_snk: set[str] = set()
+    guard_helper_ids: set[str] = set()
     has_guard_structure: dict[str, bool] = {}
+    _GUARD_HELPER_NAME_RE = re.compile(
+        r"(?:^|[.:])(?:is_?auth|is_?authenticated|is_?authorized|check_?auth|get_?perm|has_?perm|"
+        r"check_?perm|verify_?token|verify_?session|require_?auth|authorize|validate_?|sanitize_?)",
+        re.IGNORECASE,
+    )
 
     _ENTRY_SIGNALS = {
         "http_route_entry", "http_route_handler", "manifest_exported",
@@ -238,7 +243,14 @@ def _run_merlin_belief_propagation(
         lv = n.logic_verdict or {}
         is_entry = bool(sigs & _ENTRY_SIGNALS) or bool(n.context.get("route"))
         is_sink = bool(sigs & _SINK_SIGNALS) or bool(_extract_sink_families(n))
-        is_guard_known = bool(n.has_guard_check) or lv.get("status") == "SATISFIED"
+        is_guard_known = (
+            bool(n.has_guard_check)
+            or lv.get("status") == "SATISFIED"
+            or "access_control_gate" in sigs
+            or bool(_GUARD_HELPER_NAME_RE.search(n.symbol or n.method_name or ""))
+        )
+        if is_guard_known:
+            guard_helper_ids.add(n.node_id)
         has_g_struct = bool(_GUARD_BODY_STRUCTURE_RE.search(code))
         has_guard_structure[n.node_id] = has_g_struct
 
@@ -322,7 +334,7 @@ def _run_merlin_belief_propagation(
     for nid in by_id:
         if nid not in known_san and nid not in known_snk and p_san[nid] >= 0.62:
             inferred_sanitizers[nid] = round(p_san[nid], 4)
-        elif nid not in known_snk and p_snk[nid] >= 0.62 and nid not in inferred_sanitizers:
+        elif nid not in known_snk and nid not in guard_helper_ids and p_snk[nid] >= 0.62 and nid not in inferred_sanitizers:
             inferred_sink_wrappers[nid] = round(p_snk[nid], 4)
 
     bp_meta = {

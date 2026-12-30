@@ -27,9 +27,9 @@ from hnuhound.models import SurfaceNode
 _PUBLIC_ROUTE_EXEMPT_RE = re.compile(
     r"(?:^|/|_)(?:login|signin|sign[-_]?in|signup|sign[-_]?up|register|logout|signout|"
     r"health|healthz|ready|readyz|live|livez|ping|status|metrics|version|"
-    r"public|static|assets|favicon|robots|docs|openapi|swagger|redoc|"
+    r"public|static|assets|favicon|robots|sitemap|manifest|docs|openapi|swagger|redoc|"
     r"oauth|callback|sso|saml|webhook|forgot|reset[-_]?password|verify[-_]?email|"
-    r"captcha|csrf|well-known)(?:$|/|_)",
+    r"captcha|csrf|well-known)(?:$|/|_|\.)",
     re.IGNORECASE,
 )
 
@@ -57,7 +57,9 @@ _AUTH_GUARD_RE = re.compile(
     r"checkAuth|checkPermission|checkPermissions|checkRole|checkAccess|checkOwnership|assertAuthorized|"
     r"authorize|enforceCallingPermission|enforceCallingOrSelfPermission|checkCallingPermission|"
     r"checkCallingOrSelfPermission|get_current_user|require_auth|require_admin|check_permission|"
-    r"verify_token|login_required|requireLogin|Auth::check|SecurityContextHolder\.getContext)\s*(?:\(|,|\)))",
+    r"check_permissions|check_auth|check_role|check_access|has_permission|is_authenticated|is_authorized|"
+    r"ensure_authenticated|verify_session|verify_token|login_required|requireLogin|Auth::check|"
+    r"SecurityContextHolder\.getContext)\s*(?:\(|,|\)))",
     re.IGNORECASE,
 )
 
@@ -195,14 +197,58 @@ def _find_path_guards(code: str) -> list[str]:
     return guards
 
 
+_STR_LITERAL_RE = re.compile(r'''(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')''')
+_CONST_STATIC_SEND_RE = re.compile(
+    r"""\b(?:send_from_directory|send_file|sendFile)\s*\(\s*(?:'[^']*'|"[^"]*")(?:\s*,\s*(?:'[^']*'|"[^"]*"))?\s*\)"""
+)
+_DYNAMIC_FS_REQ_RE = re.compile(
+    r"\b(?:req|request|params|query|body|form|args|kwargs|filename|filepath|file_path|file_name|dirpath|dir_path|target_path|rel_path|subpath)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_const_static_fs(code: str) -> bool:
+    """Return True if all filesystem calls in `code` use purely constant string arguments."""
+    if not _CONST_STATIC_SEND_RE.search(code):
+        return False
+    stripped = _CONST_STATIC_SEND_RE.sub("", code)
+    return not bool(_FS_IO_RE.search(stripped))
+
+
+def _has_dynamic_fs_input(code: str) -> bool:
+    """Check whether a file-touching function plausibly accepts external/non-numeric path input."""
+    if _is_const_static_fs(code):
+        return False
+    if _DYNAMIC_FS_REQ_RE.search(code):
+        return True
+    # Inspect Python/JS/Java signature for at least one non-self, non-numeric parameter
+    sig_m = re.search(r"def\s+[A-Za-z_]\w*\s*\(([^)]{0,200})\)", code)
+    if sig_m:
+        raw_params = [p.strip() for p in sig_m.group(1).split(",") if p.strip()]
+        non_self = [p for p in raw_params if not re.match(r"^(?:self|cls)\b", p)]
+        if not non_self:
+            return False
+        # If every non-self parameter is explicitly typed int/float/bool, it cannot carry a path string
+        all_numeric = all(
+            bool(re.search(r":\s*(?:int|float|bool)\b", p)) or bool(re.match(r"^[A-Za-z_]\w*\s*=\s*(?:\d+|True|False)\b", p))
+            for p in non_self
+        )
+        if all_numeric:
+            return False
+    return True
+
+
 def _is_sensitive_unit(http_method: str, name: str, route: str, code: str, node: SurfaceNode | None) -> bool:
     if http_method.upper() in {"POST", "PUT", "DELETE", "PATCH"}:
         return True
+    if _is_const_static_fs(code) and not (node is not None and bool(node.signals)):
+        return False
     if node is not None and bool(node.signals):
         return True
-    if _FS_IO_RE.search(code):
+    if _FS_IO_RE.search(code) and not _is_const_static_fs(code):
         return True
-    if _SENSITIVE_OP_RE.search(name) or _SENSITIVE_OP_RE.search(route) or _SENSITIVE_OP_RE.search(code):
+    code_no_lits = _STR_LITERAL_RE.sub("", code)
+    if _SENSITIVE_OP_RE.search(name) or _SENSITIVE_OP_RE.search(route) or _SENSITIVE_OP_RE.search(code_no_lits):
         return True
     return False
 
@@ -722,8 +768,8 @@ def detect_sibling_guard_anomalies(
                         len(auth_candidates),
                     )
 
-        # 2. Path-confinement sibling symmetry check (strictly among file-touching siblings)
-        fs_members = [m for m in members if m.touches_fs]
+        # 2. Path-confinement sibling symmetry check (strictly among file-touching siblings with dynamic input)
+        fs_members = [m for m in members if m.touches_fs and (m.path_guards or _has_dynamic_fs_input(m.code))]
         if len(fs_members) >= 3:
             p_guarded = [m for m in fs_members if m.path_guards]
             p_unguarded = [m for m in fs_members if not m.path_guards]

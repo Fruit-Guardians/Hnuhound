@@ -334,5 +334,61 @@ public class AdminUserController {
             self.assertEqual(flagged[0].logic_verdict.get("k4_status"), "MANIFEST_VIOLATED")
 
 
+    def test_real_world_benign_flask_and_numeric_log_not_flagged(self) -> None:
+        code = """\
+import os, flask
+from flask import Blueprint
+bp = Blueprint("app", __name__)
+
+@bp.route("/admin/users", methods=["GET"])
+@login_required
+def users():
+    return db.query_users()
+
+@bp.route("/admin/settings", methods=["POST"])
+@login_required
+def settings():
+    return db.save_settings(flask.request.json)
+
+@bp.route("/admin/jobs", methods=["POST"])
+@login_required
+def jobs():
+    return db.create_job(flask.request.json)
+
+@bp.route("/render/<path:filename>")
+def render(filename):
+    if filename not in ["login.html"] and not is_authenticated():
+        return flask.redirect("/login")
+    return flask.render_template(filename)
+
+@bp.route("/robots.txt")
+def robots():
+    return flask.Response("User-agent: *\nDisallow: /", mimetype="text/plain")
+
+@bp.route("/qr-redirector")
+def qr_redirector():
+    return flask.send_from_directory("static", "qr-redirector.html")
+
+class LogApi:
+    def read_a(self, rel: str):
+        p = safe_join(self.root, rel)
+        return open(p).read()
+
+    def read_b(self, rel: str):
+        p = safe_join(self.root, rel)
+        return open(p).read()
+
+    def get_log(self, offset: int = 0):
+        path = os.path.join(self.userdir, "app.log")
+        return open(path).readlines()[offset:]
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app_bp.py").write_text(code, encoding="utf-8")
+            nodes, _shards, meta = _scan_dir(root)
+            sga = meta.get("geometry_topology", {}).get("sibling_guard_anomaly", {})
+            self.assertEqual(sga.get("anomalies_found", 0), 0, f"Unexpected FP: {sga}")
+
+
 if __name__ == "__main__":
     unittest.main()

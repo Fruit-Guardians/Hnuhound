@@ -131,5 +131,20 @@ class TestMerlinChuckyInference(unittest.TestCase):
         self.assertNotIn("chucky_missing_check", llr_by_node["f5"])
 
 
+    def test_error_callback_and_auth_helper_not_misclassified(self) -> None:
+        # Chucky must not flag missing generic `if (err)` callback error handling (P4 guard)
+        n1 = _mk_node("q1", "routes", "a", "function a(db, x) { db.query(x, (err, r) => { if (err) return err; }); }", signals=["sql_query"])
+        n2 = _mk_node("q2", "routes", "b", "function b(db, x) { db.query(x, (err, r) => { if (err) return err; }); }", signals=["sql_query"])
+        n3 = _mk_node("q3", "routes", "c", "function c(db, x) { return db.query(x); }", signals=["sql_query"])
+        # Merlin must not mislabel an auth helper calling a sink-like helper as a sink wrapper
+        auth_h = _mk_node("auth1", "helpers", "is_authenticated", "def is_authenticated():\n  return check_session()", lang="python", signals=["access_control_gate"])
+        sink_h = _mk_node("snk1", "db", "check_session", "def check_session():\n  return open('/var/run/sess').read()", lang="python", signals=["path_fs_io"])
+        nodes = [n1, n2, n3, auth_h, sink_h]
+        llr_by_node = {n.node_id: {} for n in nodes}
+        meta = run_merlin_chucky_inference(nodes, [("auth1", "snk1")], llr_by_node)
+        self.assertEqual(meta["chucky_missing_check"]["anomalies_found"], 0)
+        self.assertNotIn("helpers::is_authenticated", meta["merlin_belief_propagation"]["sink_wrapper_symbols"])
+
+
 if __name__ == "__main__":
     unittest.main()
