@@ -359,5 +359,53 @@ class TestV3ModularPipeline(unittest.TestCase):
         self.assertAlmostEqual(noisy_or_probability({"a": 0.5, "b": 0.5}), 0.75, places=6)
         self.assertAlmostEqual(log_odds_to_prob(prob_to_log_odds(0.25)), 0.25, places=6)
 
+    def test_polyglot_subpackage_and_facade(self) -> None:
+        from hnuhound import polyglot_v217 as pg_facade
+        from hnuhound.polyglot import (
+            _SARIF_RULE_CWE_MAP,
+            build_counterfactual_proof_certificate,
+            detect_electron_weak_postmessage,
+            detect_js_code_eval,
+            detect_js_cwe88_argument_injection,
+            detect_js_prototype_pollution,
+            detect_python_k3_violations,
+            export_sarif_v210,
+            link_polyglot_boundaries,
+            pair_poiv_gadgets,
+        )
+        from hnuhound.polyglot import boundary_linker, js_rules, py_rules, sarif_export
+
+        self.assertIs(pg_facade._SARIF_RULE_CWE_MAP, _SARIF_RULE_CWE_MAP)
+        self.assertIs(pg_facade.detect_js_prototype_pollution, detect_js_prototype_pollution)
+        self.assertIs(pg_facade.detect_js_cwe88_argument_injection, detect_js_cwe88_argument_injection)
+        self.assertIs(pg_facade.detect_js_code_eval, detect_js_code_eval)
+        self.assertIs(pg_facade.detect_electron_weak_postmessage, detect_electron_weak_postmessage)
+        self.assertIs(pg_facade.pair_poiv_gadgets, pair_poiv_gadgets)
+        self.assertIs(pg_facade.detect_python_k3_violations, detect_python_k3_violations)
+        self.assertIs(pg_facade.link_polyglot_boundaries, link_polyglot_boundaries)
+        self.assertIs(pg_facade.build_counterfactual_proof_certificate, build_counterfactual_proof_certificate)
+        self.assertIs(pg_facade.export_sarif_v210, export_sarif_v210)
+
+        self.assertTrue(callable(js_rules.detect_js_prototype_pollution))
+        self.assertTrue(callable(py_rules.detect_python_k3_violations))
+        self.assertTrue(callable(boundary_linker.link_polyglot_boundaries))
+        self.assertTrue(callable(sarif_export.export_sarif_v210))
+
+        self.assertTrue(detect_js_code_eval("function f(x) { return eval(x); }"))
+        py_viols = detect_python_k3_violations("import pickle\ndef load(b):\n    return pickle.loads(b)\n", ["deserialization_reflect"])
+        self.assertIn("python_unsafe_deserialization", py_viols)
+
+    def test_rpc_ipc_subpackage_and_facade(self) -> None:
+        from hnuhound import rpc_ipc_bridge as rpc_facade
+        from hnuhound.rpc_ipc import analyze_cross_process_rpc_ipc
+        from hnuhound.rpc_ipc import analyzer, electron_js, helpers, python_rpc
+
+        self.assertIs(rpc_facade.analyze_cross_process_rpc_ipc, analyze_cross_process_rpc_ipc)
+        self.assertTrue(callable(helpers._strip_js_comments_keep_lines))
+        self.assertTrue(callable(electron_js._extract_ipc_handlers_in_js))
+        self.assertTrue(callable(python_rpc._py_dotted))
+        self.assertTrue(callable(analyzer.analyze_cross_process_rpc_ipc))
+        self.assertEqual(helpers._split_top_args("a, fn(b, c), d"), ["a", "fn(b, c)", "d"])
+
 if __name__ == "__main__":
     unittest.main()
