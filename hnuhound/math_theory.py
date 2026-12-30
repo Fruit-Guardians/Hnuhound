@@ -1182,6 +1182,122 @@ _JS_SHELL_SANITIZER_RE = re.compile(
     r"\b(?:sanitizeShellString|shellEscape|escapeshellarg|escapeShell|quote)\s*\(",
     re.IGNORECASE,
 )
+_JS_LOCAL_DECL_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)"
+)
+_JS_REASSIGN_RE = re.compile(r"\b([A-Za-z_$][\w$]*)\s*(?:=|\+=|\-=)\s*(?!=)")
+_JS_SAFE_NUMERIC_CALL_RE = re.compile(
+    r"^(?:parseInt|parseFloat|Number|Boolean|Math\.(?:floor|ceil|round|trunc|abs))\s*\(.*\)$"
+)
+_JS_SAFE_LITERAL_RE = re.compile(
+    r"""^(?:\d+(?:\.\d+)?|true|false|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")$"""
+)
+
+
+def _split_js_top_level_ternary(expr: str) -> tuple[str, str] | None:
+    """Split `cond ? a : b` at the outermost top-level `?` and matching `:`."""
+    depth_paren = 0
+    depth_brack = 0
+    depth_brace = 0
+    quote: str | None = None
+    escape = False
+    q_idx = -1
+    q_nest = 0
+    for i, ch in enumerate(expr):
+        if escape:
+            escape = False
+            continue
+        if quote is not None:
+            if ch == "\\":
+                escape = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_brack += 1
+        elif ch == "]":
+            depth_brack = max(0, depth_brack - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif depth_paren == 0 and depth_brack == 0 and depth_brace == 0:
+            if ch == "?":
+                if q_idx == -1:
+                    q_idx = i
+                else:
+                    q_nest += 1
+            elif ch == ":" and q_idx != -1:
+                if q_nest == 0:
+                    return expr[q_idx + 1 : i].strip(), expr[i + 1 :].strip()
+                q_nest -= 1
+    return None
+
+
+def _is_js_template_exec_provably_safe(code: str, match: re.Match[str]) -> bool:
+    """Return True only when every `${...}` inside `exec(\`...\`)` is provably
+    a numeric coercion, hardcoded literal, literal-only ternary, or template
+    built strictly from those safe expressions (zero shell-injection surface).
+    """
+    matched_text = match.group(0)
+    bt_start = matched_text.find("`")
+    bt_end = matched_text.rfind("`")
+    if bt_start == -1 or bt_end <= bt_start:
+        return False
+    tpl_body = matched_text[bt_start + 1 : bt_end]
+    interps = re.findall(r"\$\{([^}]+)\}", tpl_body)
+    if not interps:
+        return True
+
+    prefix = code[: match.start()]
+    bindings: dict[str, str] = {}
+    assign_counts: dict[str, int] = {}
+    for dm in _JS_LOCAL_DECL_RE.finditer(prefix):
+        var_name = dm.group(1)
+        rhs = dm.group(2).strip()
+        bindings[var_name] = rhs
+        assign_counts[var_name] = assign_counts.get(var_name, 0) + 1
+    for rm in _JS_REASSIGN_RE.finditer(prefix):
+        vn = rm.group(1)
+        if vn in bindings:
+            assign_counts[vn] = assign_counts.get(vn, 0) + 1
+    # Note: a single `const x = ...` matches both _JS_LOCAL_DECL_RE and _JS_REASSIGN_RE (count == 2).
+    const_bindings = {k: v for k, v in bindings.items() if assign_counts.get(k, 0) <= 2}
+
+    def _safe_expr(expr: str, depth: int = 0) -> bool:
+        if depth > 4:
+            return False
+        s = expr.strip()
+        while s.startswith("(") and s.endswith(")"):
+            inner = s[1:-1].strip()
+            if inner.count("(") == inner.count(")"):
+                s = inner
+            else:
+                break
+        if not s:
+            return False
+        if _JS_SAFE_LITERAL_RE.match(s):
+            return True
+        if _JS_SAFE_NUMERIC_CALL_RE.match(s):
+            return True
+        if s.startswith("`") and s.endswith("`") and len(s) >= 2:
+            sub_interps = re.findall(r"\$\{([^}]+)\}", s[1:-1])
+            return all(_safe_expr(si, depth + 1) for si in sub_interps)
+        tern = _split_js_top_level_ternary(s)
+        if tern is not None:
+            return _safe_expr(tern[0], depth + 1) and _safe_expr(tern[1], depth + 1)
+        if re.match(r"^[A-Za-z_$][\w$]*$", s) and s in const_bindings:
+            return _safe_expr(const_bindings[s], depth + 1)
+        return False
+
+    return all(_safe_expr(e) for e in interps)
+
 _PHP_AUTH_ENTITY_RE = re.compile(r"\$([a-zA-Z_]\w*)\s*=\s*\$this->get([A-Z]\w*)\s*\(\s*\)")
 _PHP_FORM_VALUES_RE = re.compile(
     r"\$([a-zA-Z_]\w*)\s*=\s*(?:\$this->request->getValues\s*\(\s*\)|\$request->(?:all|post|input)\s*\(\s*\)|\$_POST\b)"
@@ -1320,7 +1436,12 @@ def evaluate_hoare_k3_logic(
         for jm in _JS_TEMPLATE_EXEC_RE.finditer(code):
             interp_var = jm.group(1)
             prefix = code[: jm.start()]
-            if not _JS_SHELL_SANITIZER_RE.search(prefix) and " Sanitized" not in interp_var and "sanitized" not in interp_var.lower():
+            if (
+                not _JS_SHELL_SANITIZER_RE.search(prefix)
+                and " Sanitized" not in interp_var
+                and "sanitized" not in interp_var.lower()
+                and not _is_js_template_exec_provably_safe(code, jm)
+            ):
                 explicit_violations.append("js_template_cmd_injection")
                 break
 

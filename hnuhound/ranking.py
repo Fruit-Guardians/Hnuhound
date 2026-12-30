@@ -475,6 +475,160 @@ def _deduplicate_vendored_nodes(nodes: list[SurfaceNode]) -> tuple[list[SurfaceN
     return kept, collapsed
 
 
+
+_OPT_IN_JS_DELETE_RE = re.compile(
+    r"\bif\s*\(\s*!\s*([A-Za-z_$][\w$.?]*?(?:config|options|opts|settings|experimental|enable|allow)[\w$.?]*)\s*\)\s*\{?[^{};]{0,180}\.(?:delete|pop)\s*\(\s*['\"]([A-Za-z0-9_.-]+)['\"]\s*\)",
+    re.IGNORECASE,
+)
+_OPT_IN_PY_DELETE_RE = re.compile(
+    r"\bif\s+not\s+([A-Za-z_][\w.]*?(?:config|options|opts|settings|experimental|enable|allow)[\w.]*)\s*:\s*[^\n#]{0,140}(?:\.pop\s*\(\s*['\"]([A-Za-z0-9_.-]+)['\"]|del\s+[A-Za-z_][\w.]*\[\s*['\"]([A-Za-z0-9_.-]+)['\"]\s*\])",
+    re.IGNORECASE,
+)
+
+
+def _demote_opt_in_config_gated_nodes(
+    source_root: Path,
+    rel_files: list[str],
+    nodes: list[SurfaceNode],
+    directed_edges: list[tuple[str, str]],
+    file_texts: dict[str, str],
+    llr_by_node: dict[str, dict[str, float]],
+) -> int:
+    """Demote explicitly opt-in config-gated tool chains from MANIFEST_VIOLATED to LATENT_VIOLATED.
+
+    Positive-evidence only: requires an explicit negative config guard in the repository that
+    removes/unregisters the named tool by default (e.g. `if (!this.config.experimentalX) this.tools.delete('foo')`).
+    Never deletes or hides findings; preserves them as LATENT_VIOLATED with moderate calibrated priority.
+    """
+    scan_texts: dict[str, str] = dict(file_texts)
+    for rf in rel_files:
+        if rf in scan_texts:
+            continue
+        if not rf.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py")):
+            continue
+        fp = source_root / rf
+        try:
+            if fp.is_file() and fp.stat().st_size <= 524_288:
+                scan_texts[rf] = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+    gated_tools: dict[str, str] = {}
+    for text in scan_texts.values():
+        if not text:
+            continue
+        if ".delete(" in text or ".pop(" in text:
+            for m in _OPT_IN_JS_DELETE_RE.finditer(text):
+                gated_tools.setdefault(m.group(2), f"!{m.group(1)}")
+        if "if not " in text and (".pop(" in text or "del " in text):
+            for m in _OPT_IN_PY_DELETE_RE.finditer(text):
+                tname = m.group(2) or m.group(3)
+                if tname:
+                    gated_tools.setdefault(tname, f"not {m.group(1)}")
+    if not gated_tools:
+        return 0
+
+    node_by_id = {n.node_id: n for n in nodes}
+    callers_of: dict[str, set[str]] = {}
+    callees_of: dict[str, set[str]] = {}
+    for src, dst in directed_edges:
+        callers_of.setdefault(dst, set()).add(src)
+        callees_of.setdefault(src, set()).add(dst)
+
+    gated_node_info: dict[str, tuple[str, str]] = {}
+    for n in nodes:
+        snip = n.snippet or ""
+        for tname, guard in gated_tools.items():
+            if tname not in snip:
+                continue
+            if re.search(
+                rf"(?:\.set|registerTool|register_tool|addTool|add_tool)\s*\(\s*['\"]{re.escape(tname)}['\"]|\[\s*['\"]{re.escape(tname)}['\"]\s*\]\s*=",
+                snip,
+            ):
+                gated_node_info[n.node_id] = (tname, guard)
+                break
+
+    # Also locate tool registration blocks directly in file_texts in case the outer
+    # registration call wraps an inner `execute` method node whose snippet starts after `tools.set(...)`
+    gated_callee_methods: dict[str, tuple[str, str]] = {}
+    for rel_path, text in scan_texts.items():
+        if not text:
+            continue
+        for tname, guard in gated_tools.items():
+            if tname not in text:
+                continue
+            for rm in re.finditer(
+                rf"(?:\.set|registerTool|register_tool|addTool|add_tool)\s*\(\s*['\"]{re.escape(tname)}['\"]",
+                text,
+            ):
+                block = text[rm.start() : rm.start() + 900]
+                start_line = text.count("\n", 0, rm.start()) + 1
+                end_line = start_line + block.count("\n")
+                for n in nodes:
+                    if n.file_path == rel_path and start_line <= n.start_line <= end_line:
+                        gated_node_info.setdefault(n.node_id, (tname, guard))
+                for cm in re.finditer(r"\.([A-Za-z_$][\w$]*)\s*\(", block):
+                    mname = cm.group(1)
+                    if mname not in {"set", "get", "object", "string", "throwIfAborted", "log", "error"}:
+                        gated_callee_methods.setdefault(mname, (tname, guard))
+
+    if not gated_node_info and not gated_callee_methods:
+        return 0
+
+    # Propagate 1 hop to exclusive callees of gated tool registrations
+    for reg_id, (tname, guard) in list(gated_node_info.items()):
+        for callee_id in callees_of.get(reg_id, ()):
+            c_callers = callers_of.get(callee_id, set())
+            if c_callers and c_callers.issubset(gated_node_info.keys()):
+                gated_node_info.setdefault(callee_id, (tname, guard))
+
+    # Fallback: match exclusive method callee by short symbol name if no external non-gated caller exists
+    for n in nodes:
+        if n.node_id in gated_node_info:
+            continue
+        short_sym = (n.symbol or "").rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        if short_sym in gated_callee_methods:
+            c_callers = callers_of.get(n.node_id, set())
+            if not c_callers or c_callers.issubset(gated_node_info.keys()):
+                gated_node_info[n.node_id] = gated_callee_methods[short_sym]
+
+    demoted = 0
+    for nid, (tname, guard) in gated_node_info.items():
+        n = node_by_id.get(nid)
+        if n is None:
+            continue
+        lv = n.logic_verdict or {}
+        n.context["opt_in_config_gated"] = {"tool": tname, "guard": guard}
+        if lv.get("status") != "VIOLATED" and lv.get("k4_status") != "MANIFEST_VIOLATED":
+            continue
+        ex_viols = list(lv.get("explicit_violations") or [])
+        lat_viols = list(lv.get("latent_violations") or [])
+        for v in ex_viols:
+            if v not in lat_viols:
+                lat_viols.append(v)
+        lv["status"] = "UNPROVEN"
+        lv["k4_status"] = "LATENT_VIOLATED"
+        lv["explicit_violations"] = []
+        lv["latent_violations"] = lat_viols
+        for ob in lv.get("obligations") or ():
+            if ob.get("k3") == "VIOLATED":
+                ob["k3"] = "UNPROVEN"
+        lv["horn_rules_fired"] = [
+            hr for hr in (lv.get("horn_rules_fired") or ()) if "ExplicitSafetyViolation" not in hr
+        ] + [f"OptInConfigGated({tname}, {guard}) |- LatentViolated(m)"]
+        n.logic_verdict = lv
+
+        re_feats: dict[str, float] = {sig: SIGNAL_PROBS.get(sig, 0.30) for sig in n.signals}
+        for lv_tag in lat_viols:
+            re_feats[f"latent_violation:{lv_tag}"] = 0.42
+        n.prior_probability = round(min(noisy_or_probability(re_feats), 0.78), 6)
+        if nid in llr_by_node:
+            llr_by_node[nid]["hoare_k3"] = 0.85
+            llr_by_node[nid]["opt_in_config_gated"] = -0.15
+        demoted += 1
+    return demoted
+
+
 def rank_and_enrich_nodes(
     source_root: Path,
     nodes: list[SurfaceNode],
@@ -937,6 +1091,10 @@ def rank_and_enrich_nodes(
                 llr_by_node[nid]["hoare_k3"] = v
             else:
                 llr_by_node[nid][k] = v
+
+    _demote_opt_in_config_gated_nodes(
+        source_root, rel_files, nodes, directed_edges, symbol_table.file_texts, llr_by_node
+    )
 
     # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
     forman_rep = compute_forman_ricci_curvature(directed_edges)
