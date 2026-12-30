@@ -1106,7 +1106,7 @@ def rank_and_enrich_nodes(
         nodes.append(_sn)
         llr_by_node.setdefault(_sn.node_id, {})
 
-    merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node)
+    merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files)
 
     # Discrete Differential Geometry (Forman-Ricci Curvature) & Algebraic Topology (H1 Call Cycles)
     forman_rep = compute_forman_ricci_curvature(directed_edges)

@@ -28,6 +28,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
+from pathlib import Path
 from typing import Any
 
 from .models import SurfaceNode
@@ -207,28 +208,512 @@ def _extract_normalized_conditions(node: SurfaceNode) -> set[str]:
 # 2. Stage A: Merlin / Seldon Factor-Graph Loopy Belief Propagation
 # ---------------------------------------------------------------------------
 
+_HELPER_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{3,48})\s*\(")
+
+_COMMON_NON_SANITIZER_CALLS = frozenset({
+    # Control / language keywords & builtins
+    "if", "else", "elif", "for", "while", "switch", "case", "catch", "except",
+    "return", "sizeof", "typeof", "throw", "raise", "assert", "super", "require",
+    "import", "export", "default", "delete", "void", "await", "yield", "async",
+    "function", "class", "struct", "enum", "typedef", "static_cast", "dynamic_cast",
+    "reinterpret_cast", "const_cast", "defined",
+    # C/C++ stdlib, memory, logging, error reporting
+    "malloc", "calloc", "realloc", "free", "memset", "memcpy", "memmove", "memcmp",
+    "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strcpy",
+    "strncpy", "strcat", "strncat", "strchr", "strrchr", "strstr", "strdup", "strndup",
+    "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf",
+    "vsnprintf", "sscanf", "puts", "fputs", "fputc", "fgetc", "fgets", "fread", "fwrite",
+    "fopen", "fclose", "fseek", "ftell", "fflush", "feof", "ferror", "perror", "strerror",
+    "open", "close", "read", "write", "lseek", "stat", "fstat", "lstat", "mkdir", "rmdir",
+    "unlink", "rename", "chmod", "chown", "exit", "abort", "atoi", "atol", "strtol",
+    "strtoul", "qsort", "bsearch", "time", "localtime", "gmtime", "strftime",
+    "archive_set_error", "archive_string_ensure", "archive_strappend_char",
+    "archive_strcat", "archive_strncat", "archive_strcpy", "archive_strncpy",
+    "archive_string_free", "archive_string_empty", "archive_string_concat",
+    "archive_string_sprintf", "archive_string_vsprintf", "archive_mstring_copy",
+    # Java / JS / TS / Python common container / string / logging methods
+    "toString", "valueOf", "equals", "equalsIgnoreCase", "hashCode", "getClass",
+    "isEmpty", "isBlank", "length", "size", "count", "push", "pop", "shift", "unshift",
+    "slice", "splice", "split", "join", "concat", "forEach", "filter", "reduce", "find",
+    "indexOf", "lastIndexOf", "includes", "contains", "startsWith", "endsWith",
+    "substring", "substr", "charAt", "toLowerCase", "toUpperCase", "trim", "strip",
+    "append", "extend", "insert", "remove", "clear", "update", "keys", "values", "items",
+    "entries", "hasOwnProperty", "defineProperty", "stringify", "parse", "assign",
+    "create", "freeze", "resolve", "reject", "then", "finally", "next", "send", "json",
+    "status", "render", "redirect", "format", "print", "println", "debug", "info", "warn",
+    "warning", "error", "fatal", "trace", "log", "getattr", "setattr", "hasattr",
+    "isinstance", "issubclass", "enumerate", "range", "sorted", "reversed", "tuple",
+    "dict", "list", "set", "frozenset", "bool", "float", "bytes", "bytearray", "object",
+    "Exception", "ValueError", "TypeError", "KeyError", "RuntimeError", "OSError",
+    "IllegalArgumentException", "RuntimeException", "NullPointerException",
+})
+
+_NOISE_HELPER_NAME_RE = re.compile(
+    r"^(?:get|set|add|put|new|init|alloc|free|destroy|close|clear|reset|open|read|write|"
+    r"create|build|make|find|fetch|load|save|update|delete|remove|insert|append|push|pop|"
+    r"log|debug|info|warn|error|print|dump|format|to_|from_|as_|copy|clone|merge|concat|"
+    r"next_|prev_|skip_|seek_|tell_|peek_|flush_|emit_|send_|recv_|notify_|emit|render|"
+    r"archive_set_error|archive_string_|archive_entry_set_|archive_entry_copy_)",
+    re.IGNORECASE,
+)
+
+# Strict structural predicates for expanded non-signal helper nodes (anti-P4)
+_HELPER_BRANCH_RE = re.compile(r"\b(?:if|elif|switch|assert)\b")
+_HELPER_REJECT_EXIT_RE = re.compile(
+    r"\b(?:throw|raise|abort|exit)\b|"
+    r"\breturn\s+(?:false|False|null|NULL|nullptr|None|undefined|-1|0|1|"
+    r"ARCHIVE_FAILED|ARCHIVE_FATAL|ARCHIVE_WARN|EINVAL|EPERM|EACCES|ENOENT|ERANGE)\b"
+)
+_HELPER_HARDENING_RE = re.compile(r"\b(?:FD_CLOEXEC|O_NOFOLLOW|F_SETFD|setrlimit|prctl|seccomp)\b")
+_HELPER_SECURITY_SEMANTIC_RE = re.compile(
+    r"(?:\.\./|\.\.\\|\"\.\.\"|'\.\.'|"
+    r"\b(?:realpath|abspath|canonical|normpath|is_relative_to|commonpath|symlink|lstat|O_NOFOLLOW|FD_CLOEXEC|fcntl|"
+    r"sizeof|length|len\(|regex|RegExp|Pattern|isalnum|isalpha|isdigit|isascii|"
+    r"whitelist|allowlist|allowed|forbidden|illegal|invalid|ckd_mul|ckd_add|ckd_sub|"
+    r"isinstance|typeof|isNull|isNotNull|isEmpty|isNotEmpty|isBlank|isNotBlank|isFinite|isInteger)\b|"
+    r"(?:MAX_|_MAX\b|LIMIT|overflow|bounds|Admin|Auth|Perm|Role|Privilege|Owner|Token|Session|Principal|Security|Denied))",
+    re.IGNORECASE,
+)
+_HELPER_TRANSFORM_SANITIZE_RE = re.compile(
+    r"\b(?:replaceAll|preg_replace|escape|escapeHtml|encodeURI|encodeURIComponent|"
+    r"quote|shlex\.quote|normalize|realpath|resolve|abspath|canonical|normpath|basename|sanitize|"
+    r"htmlspecialchars|URLEncoder|strip_tags|bleach|DOMPurify|safejoin|safe_join)\s*\(",
+    re.IGNORECASE,
+)
+_HELPER_THROWS_RE = re.compile(r"\b(?:throw|raise|assert)\b")
+_HELPER_RETURN_RE = re.compile(r"\breturn\b")
+_PY_DEF_HEADER_RE = re.compile(
+    r"^([ \t]*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:->[^:]+)?:",
+    re.MULTILINE,
+)
+
+
+def _strip_strings_and_comments(code: str, language: str) -> str:
+    cleaned = _strip_comments(code, language)
+    cleaned = re.sub(r'''"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*''', '""' , cleaned)
+    return cleaned
+
+
+_DESTRUCTOR_LIKE_NAME_RE = re.compile(
+    r"(?:^|_)(?:free|destroy|close|dispose|release|clear|reset|dealloc|unref|finalize)$",
+    re.IGNORECASE,
+)
+
+
+def _read_method_body(
+    entry: Any,
+    file_texts: dict[str, str],
+    source_root: Path | None,
+    disk_cache: dict[str, list[str]],
+) -> str:
+    body = getattr(entry, "body", "") or ""
+    if body:
+        return body
+    fp = getattr(entry, "file_path", "") or ""
+    start_line = int(getattr(entry, "start_line", 0) or 0)
+    end_line = int(getattr(entry, "end_line", 0) or 0)
+    if not fp or start_line <= 0:
+        return ""
+    lines = disk_cache.get(fp)
+    if lines is None:
+        text = file_texts.get(fp)
+        if text is None and source_root is not None:
+            try:
+                p = source_root / fp
+                if p.is_file() and p.stat().st_size <= 1_500_000:
+                    text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+        lines = (text or "").splitlines()
+        disk_cache[fp] = lines
+    if not lines:
+        return ""
+    s_idx = max(0, start_line - 1)
+    e_idx = min(len(lines), end_line if end_line >= start_line else start_line + 40)
+    e_idx = min(e_idx, s_idx + 80)
+    return "\n".join(lines[s_idx:e_idx])
+
+
+def _extract_python_helper_defs(
+    file_texts: dict[str, str],
+    target_names: set[str],
+    source_root: Path | None = None,
+    rel_files: list[str] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Lazily extract Python `def <name>(...)` bodies ONLY for candidate helper names."""
+    found: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if not target_names:
+        return found
+    py_items: list[tuple[str, str]] = []
+    if file_texts:
+        py_items = [(fp, txt) for fp, txt in file_texts.items() if fp.endswith(".py") and txt]
+    elif source_root is not None and rel_files:
+        for fp in rel_files:
+            if not fp.endswith(".py"):
+                continue
+            try:
+                p = source_root / fp
+                if p.is_file() and p.stat().st_size <= 512_000:
+                    txt = p.read_text(encoding="utf-8", errors="ignore")
+                    if txt:
+                        py_items.append((fp, txt))
+            except OSError:
+                continue
+    for fpath, text in py_items:
+        # Fast pre-check before regex scan
+        if not any(f"def {nm}(" in text or f"def {nm} (" in text for nm in target_names):
+            continue
+        lines = text.splitlines()
+        for m in _PY_DEF_HEADER_RE.finditer(text):
+            mname = m.group(2)
+            if mname not in target_names:
+                continue
+            indent = len(m.group(1))
+            start_line = text.count("\n", 0, m.start()) + 1
+            raw_params = m.group(3) or ""
+            params = [
+                ("", p.split(":")[0].split("=")[0].strip().lstrip("*"))
+                for p in raw_params.split(",")
+                if p.strip()
+            ]
+            # Collect indented body (up to 45 lines)
+            end_idx = min(len(lines), start_line + 45)
+            body_lines = [lines[start_line - 1]]
+            for idx in range(start_line, end_idx):
+                ln = lines[idx]
+                if ln.strip() == "":
+                    body_lines.append(ln)
+                    continue
+                cur_indent = len(ln) - len(ln.lstrip(" \t"))
+                if cur_indent <= indent:
+                    break
+                body_lines.append(ln)
+            stem = fpath.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            found[mname].append({
+                "symbol": f"{stem}::{mname}",
+                "class_name": stem,
+                "method_name": mname,
+                "file_path": fpath,
+                "start_line": start_line,
+                "end_line": start_line + len(body_lines) - 1,
+                "params": params,
+                "body": "\n".join(body_lines),
+                "language": "python",
+            })
+    return found
+
+
+def _lang_from_filepath(fpath: str) -> str:
+    ext = ("." + fpath.rsplit(".", 1)[-1].lower()) if "." in fpath else ""
+    return {
+        ".py": "python", ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp",
+        ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp", ".java": "java", ".kt": "java",
+        ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "js",
+        ".ts": "ts", ".tsx": "ts", ".php": "php",
+    }.get(ext, "")
+
+
+def _is_strict_sanitizer_helper(
+    body: str,
+    language: str,
+    method_name: str,
+    params: list[tuple[str, str]],
+) -> tuple[bool, bool]:
+    """Check whether an expanded non-signal helper has genuine sanitizer/validator structure.
+
+    Returns `(is_valid_sanitizer_candidate, is_throwing_validator)`.
+    """
+    if not body or len(body) < 18:
+        return False, False
+
+    # Must accept at least 1 non-receiver parameter
+    effective_params = [
+        p_name for _, p_name in (params or ())
+        if p_name and p_name not in {"self", "cls", "this", "void"}
+    ]
+    if not effective_params:
+        return False, False
+
+    cleaned = _strip_comments(body, language)
+    lang = (language or "").lower()
+
+    # Must NOT itself contain a dangerous sink family call
+    for fam, pat in _SINK_FAMILY_PATTERNS.items():
+        if fam == "mem_copy" and lang not in _C_CPP_LANGS:
+            continue
+        if pat.search(cleaned):
+            return False, False
+
+    is_throwing = bool(_HELPER_THROWS_RE.search(cleaned))
+    has_transform = bool(_HELPER_TRANSFORM_SANITIZE_RE.search(cleaned) and _HELPER_RETURN_RE.search(cleaned))
+    has_validator = bool(
+        _HELPER_BRANCH_RE.search(cleaned)
+        and _HELPER_REJECT_EXIT_RE.search(cleaned)
+        and _HELPER_SECURITY_SEMANTIC_RE.search(cleaned)
+    )
+
+    if _NOISE_HELPER_NAME_RE.search(method_name):
+        # Noise-prefixed helpers (get_*, set_*, to_*, init_*, archive_set_error, ...) require
+        # explicit transforming sanitizer evidence (not mere TypeError conversion helpers)
+        if not has_transform:
+            return False, False
+
+    has_hardening = bool(_HELPER_BRANCH_RE.search(cleaned) and _HELPER_HARDENING_RE.search(cleaned))
+    if has_validator or has_transform or has_hardening:
+        return True, (is_throwing or has_hardening)
+    return False, False
+
+
+def _caller_uses_helper_as_guard(
+    caller_code: str,
+    caller_lang: str,
+    helper_name: str,
+    is_throwing_helper: bool,
+) -> bool:
+    """Verify the caller invokes the helper in a guard/validation/sanitization position."""
+    if is_throwing_helper:
+        return True
+    cleaned = _strip_comments(caller_code, caller_lang)
+    esc = re.escape(helper_name)
+    # 1. Called inside a branch / assert condition: `if (... helper(...) ...)`
+    if re.search(rf"\b(?:if|elif|while|assert)\s*\([^\n;{{}}]{{0,120}}\b{esc}\s*\(", cleaned):
+        return True
+    if re.search(rf"\b(?:if|elif|assert)\s+[^\n:]{{0,120}}\b{esc}\s*\(", cleaned):
+        return True
+    # 2. Assigned to a variable (sanitized value or checked status): `x = helper(...)`
+    if re.search(rf"=?\s*(?:[A-Za-z_][A-Za-z0-9_.]*\s*=\s*)[^\n;{{}}]{{0,40}}\b{esc}\s*\(", cleaned):
+        if re.search(rf"[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^\n;{{}}]{{0,40}}\b{esc}\s*\(", cleaned):
+            return True
+    # 3. Direct return of validated/sanitized value: `return helper(...)`
+    if re.search(rf"\breturn\s+[^\n;{{}}]{{0,30}}\b{esc}\s*\(", cleaned):
+        return True
+    return False
+
+
+def _expand_merlin_helper_candidates(
+    nodes: list[SurfaceNode],
+    directed_edges: list[tuple[str, str]],
+    symbol_table: Any | None,
+    source_root: Path | None = None,
+    rel_files: list[str] | None = None,
+) -> tuple[list[SurfaceNode], list[tuple[str, str]], set[str], dict[str, bool]]:
+    """Expand the Merlin BP graph with lightweight non-signal helper functions
+    invoked by >= 2 existing SurfaceNodes.
+
+    Returns:
+      - `bp_nodes`: original nodes + virtual helper SurfaceNodes (never added to caller's `nodes`)
+      - `bp_edges`: original edges + inferred caller->helper edges
+      - `virtual_ids`: set of virtual helper node IDs
+      - `virtual_throwing`: `{virtual_nid: is_throwing_validator}`
+    """
+    if symbol_table is None or not nodes:
+        return list(nodes), list(directed_edges), set(), {}
+
+    existing_ids = {n.node_id for n in nodes}
+    existing_by_file_method: dict[tuple[str, str], str] = {}
+    existing_by_method: dict[str, list[str]] = defaultdict(list)
+    for n in nodes:
+        if n.method_name:
+            existing_by_file_method[(n.file_path, n.method_name)] = n.node_id
+            existing_by_method[n.method_name].append(n.node_id)
+
+    callers_by_name: dict[str, set[str]] = defaultdict(set)
+    caller_files_by_name: dict[str, set[str]] = defaultdict(set)
+    for n in nodes:
+        if not n.snippet:
+            continue
+        cleaned = _strip_strings_and_comments(n.snippet, n.language)
+        seen_in_node: set[str] = set()
+        for m in _HELPER_CALL_RE.finditer(cleaned):
+            cname = m.group(1)
+            if cname in _COMMON_NON_SANITIZER_CALLS or cname == n.method_name or cname in seen_in_node:
+                continue
+            seen_in_node.add(cname)
+            callers_by_name[cname].add(n.node_id)
+            caller_files_by_name[cname].add(n.file_path)
+
+    # Only keep helper names invoked by 2..40 distinct SurfaceNodes
+    freq_names = {
+        cname for cname, cset in callers_by_name.items()
+        if 2 <= len(cset) <= 40
+    }
+    if not freq_names:
+        return list(nodes), list(directed_edges), set(), {}
+
+    methods_by_name = getattr(symbol_table, "methods_by_name", None) or {}
+    file_texts = getattr(symbol_table, "file_texts", None) or {}
+
+    bp_nodes: list[SurfaceNode] = list(nodes)
+    edge_set: set[tuple[str, str]] = set(directed_edges)
+    virtual_ids: set[str] = set()
+    virtual_throwing: dict[str, bool] = {}
+
+    unresolved_for_py: set[str] = set()
+    disk_cache: dict[str, list[str]] = {}
+
+    for cname in sorted(freq_names):
+        caller_nids = callers_by_name[cname]
+        caller_files = caller_files_by_name[cname]
+
+        # 1. Link to already-existing SurfaceNode if unambiguous
+        if cname in existing_by_method and len(existing_by_method[cname]) == 1:
+            target_nid = existing_by_method[cname][0]
+            for cid in caller_nids:
+                if cid != target_nid:
+                    edge_set.add((cid, target_nid))
+            continue
+
+        # 2. Look up in symbol_table.methods_by_name (C/C++/Java/JS/TS/PHP)
+        entries = methods_by_name.get(cname) or []
+        if not entries:
+            unresolved_for_py.add(cname)
+            continue
+        if len(entries) > 4:
+            # Too ambiguous / generic method name across repo
+            continue
+
+        # Prefer definition in same file/directory as callers, else unique definition
+        chosen = None
+        if len(entries) == 1:
+            chosen = entries[0]
+        else:
+            same_file = [e for e in entries if e.file_path in caller_files]
+            if len(same_file) == 1:
+                chosen = same_file[0]
+            else:
+                caller_dirs = {fp.rsplit("/", 1)[0] for fp in caller_files if "/" in fp}
+                same_dir = [e for e in entries if "/" in e.file_path and e.file_path.rsplit("/", 1)[0] in caller_dirs]
+                if len(same_dir) == 1:
+                    chosen = same_dir[0]
+        if chosen is None:
+            continue
+
+        # Skip if already represented by an existing SurfaceNode in the same file
+        if (chosen.file_path, chosen.method_name) in existing_by_file_method:
+            target_nid = existing_by_file_method[(chosen.file_path, chosen.method_name)]
+            for cid in caller_nids:
+                if cid != target_nid:
+                    edge_set.add((cid, target_nid))
+            continue
+
+        lang = _lang_from_filepath(chosen.file_path)
+        body_text = _read_method_body(chosen, file_texts, source_root, disk_cache)
+        ok_san, is_throwing = _is_strict_sanitizer_helper(
+            body_text, lang, chosen.method_name, chosen.params
+        )
+        if not ok_san:
+            continue
+
+        vnid = f"__merlin_helper__::{chosen.file_path}::{chosen.symbol}"
+        if vnid in existing_ids or vnid in virtual_ids:
+            continue
+        vnode = SurfaceNode(
+            node_id=vnid,
+            language=lang,
+            file_path=chosen.file_path,
+            module_name=chosen.class_name or chosen.file_path.rsplit("/", 1)[-1],
+            class_name=chosen.class_name or chosen.file_path.rsplit("/", 1)[-1].rsplit(".", 1)[0],
+            method_name=chosen.method_name,
+            start_line=chosen.start_line,
+            end_line=chosen.end_line,
+            line_count=max(1, chosen.end_line - chosen.start_line + 1),
+            signals=[],
+            has_guard_check=False,
+            snippet=body_text,
+            logic_verdict={"status": "UNPROVEN", "k4_status": "UNPROVEN"},
+        )
+        bp_nodes.append(vnode)
+        virtual_ids.add(vnid)
+        virtual_throwing[vnid] = is_throwing
+        for cid in caller_nids:
+            edge_set.add((cid, vnid))
+
+    # 3. Lazy Python helper extraction (symbol_table does not index .py into methods_by_name)
+    has_py_files = any(fp.endswith(".py") for fp in file_texts) or bool(
+        source_root is not None and rel_files and any(fp.endswith(".py") for fp in rel_files)
+    )
+    if unresolved_for_py and has_py_files:
+        py_defs = _extract_python_helper_defs(
+            file_texts, unresolved_for_py, source_root=source_root, rel_files=rel_files
+        )
+        for cname, defs in py_defs.items():
+            if len(defs) != 1:
+                continue
+            d = defs[0]
+            if (d["file_path"], d["method_name"]) in existing_by_file_method:
+                target_nid = existing_by_file_method[(d["file_path"], d["method_name"])]
+                for cid in callers_by_name[cname]:
+                    if cid != target_nid:
+                        edge_set.add((cid, target_nid))
+                continue
+            ok_san, is_throwing = _is_strict_sanitizer_helper(
+                d["body"], "python", d["method_name"], d["params"]
+            )
+            if not ok_san:
+                continue
+            vnid = f"__merlin_helper__::{d['file_path']}::{d['symbol']}"
+            if vnid in existing_ids or vnid in virtual_ids:
+                continue
+            vnode = SurfaceNode(
+                node_id=vnid,
+                language="python",
+                file_path=d["file_path"],
+                module_name=d["class_name"],
+                class_name=d["class_name"],
+                method_name=d["method_name"],
+                start_line=d["start_line"],
+                end_line=d["end_line"],
+                line_count=max(1, d["end_line"] - d["start_line"] + 1),
+                signals=[],
+                has_guard_check=False,
+                snippet=d["body"],
+                logic_verdict={"status": "UNPROVEN", "k4_status": "UNPROVEN"},
+            )
+            bp_nodes.append(vnode)
+            virtual_ids.add(vnid)
+            virtual_throwing[vnid] = is_throwing
+            for cid in callers_by_name[cname]:
+                edge_set.add((cid, vnid))
+
+    return bp_nodes, list(edge_set), virtual_ids, virtual_throwing
+
+
 def _run_merlin_belief_propagation(
     nodes: list[SurfaceNode],
     directed_edges: list[tuple[str, str]],
-) -> tuple[dict[str, float], dict[str, float], dict[str, Any]]:
-    """Run damped loopy belief propagation over the call graph to infer unknown
+    symbol_table: Any | None = None,
+    source_root: Path | None = None,
+    rel_files: list[str] | None = None,
+) -> tuple[dict[str, float], dict[str, float], dict[str, str], dict[str, set[str]], dict[str, Any]]:
+    """Run damped loopy belief propagation over the expanded call graph to infer unknown
     project-specific sanitizers and sink wrappers.
 
     Returns:
       - `inferred_sanitizers`: `{node_id: posterior_prob}` for newly inferred custom guards
       - `inferred_sink_wrappers`: `{node_id: posterior_prob}` for newly inferred sink wrappers
+      - `symbol_by_id`: `{node_id: symbol}` covering both real SurfaceNodes and virtual helpers
+      - `callees_of`: `{caller_nid: set[callee_nid]}` including expanded helper edges
       - `bp_meta`: summary statistics
     """
-    by_id: dict[str, SurfaceNode] = {n.node_id: n for n in nodes}
+    bp_nodes, bp_edges, virtual_ids, virtual_throwing = _expand_merlin_helper_candidates(
+        nodes, directed_edges, symbol_table, source_root=source_root, rel_files=rel_files
+    )
+    by_id: dict[str, SurfaceNode] = {n.node_id: n for n in bp_nodes}
+    symbol_by_id: dict[str, str] = {n.node_id: n.symbol for n in bp_nodes}
     callers_of: dict[str, set[str]] = defaultdict(set)
     callees_of: dict[str, set[str]] = defaultdict(set)
-    for src, dst in directed_edges:
+    for src, dst in bp_edges:
         if src in by_id and dst in by_id and src != dst:
             callees_of[src].add(dst)
             callers_of[dst].add(src)
 
     if not callers_of:
-        return {}, {}, {"iterations": 0, "inferred_sanitizers": 0, "inferred_sink_wrappers": 0}
+        return {}, {}, symbol_by_id, callees_of, {
+            "iterations": 0,
+            "expanded_helper_candidates": len(virtual_ids),
+            "inferred_sanitizers": 0,
+            "inferred_sink_wrappers": 0,
+        }
 
     # Seed known roles from deterministic signals & parser annotations
     p_src: dict[str, float] = {}
@@ -255,21 +740,29 @@ def _run_merlin_belief_propagation(
         "code_eval", "unsafe_mem_copy", "file_inclusion",
     }
 
-    for n in nodes:
+    for n in bp_nodes:
         sigs = set(n.signals or ())
         code = n.snippet or ""
         lv = n.logic_verdict or {}
-        is_entry = bool(sigs & _ENTRY_SIGNALS) or bool(n.context.get("route"))
-        is_sink = bool(sigs & _SINK_SIGNALS) or bool(_extract_sink_families(n))
+        is_virtual = n.node_id in virtual_ids
+        is_entry = (not is_virtual) and (bool(sigs & _ENTRY_SIGNALS) or bool(n.context.get("route")))
+        is_sink = (not is_virtual) and (bool(sigs & _SINK_SIGNALS) or bool(_extract_sink_families(n)))
         is_guard_known = (
-            bool(n.has_guard_check)
-            or lv.get("status") == "SATISFIED"
-            or "access_control_gate" in sigs
-            or bool(_GUARD_HELPER_NAME_RE.search(n.symbol or n.method_name or ""))
+            (not is_virtual) and (
+                bool(n.has_guard_check)
+                or lv.get("status") == "SATISFIED"
+                or "access_control_gate" in sigs
+                or bool(_GUARD_HELPER_NAME_RE.search(n.symbol or n.method_name or ""))
+            )
         )
         if is_guard_known:
             guard_helper_ids.add(n.node_id)
-        has_g_struct = bool(_GUARD_BODY_STRUCTURE_RE.search(code))
+        if is_virtual:
+            has_g_struct = True
+        elif _DESTRUCTOR_LIKE_NAME_RE.search(n.method_name or ""):
+            has_g_struct = False
+        else:
+            has_g_struct = bool(_GUARD_BODY_STRUCTURE_RE.search(code))
         has_guard_structure[n.node_id] = has_g_struct
 
         p_src[n.node_id] = 0.88 if is_entry else 0.10
@@ -280,12 +773,24 @@ def _run_merlin_belief_propagation(
             p_san[n.node_id] = 0.85
             known_san.add(n.node_id)
         else:
-            p_san[n.node_id] = 0.12 if (has_g_struct and not is_sink) else 0.02
+            p_san[n.node_id] = 0.14 if (is_virtual or (has_g_struct and not is_sink)) else 0.02
+
+    # Pre-check guard call-site usage for virtual helpers to avoid redundant regex in BP loop
+    virtual_guard_edges: set[tuple[str, str]] = set()
+    for vnid in virtual_ids:
+        vnode = by_id[vnid]
+        is_throwing = virtual_throwing.get(vnid, False)
+        for pid in callers_of.get(vnid, set()):
+            caller = by_id[pid]
+            if _caller_uses_helper_as_guard(caller.snippet or "", caller.language, vnode.method_name, is_throwing):
+                virtual_guard_edges.add((pid, vnid))
 
     # Damped Loopy BP (Merlin B1/B2/B5 + Seldon soft propagation, 8 iterations)
     damping = 0.5
     max_iters = 8
-    for _ in range(max_iters):
+    iters_run = 0
+    for it in range(1, max_iters + 1):
+        iters_run = it
         next_src = dict(p_src)
         next_snk = dict(p_snk)
         next_san = dict(p_san)
@@ -294,13 +799,12 @@ def _run_merlin_belief_propagation(
         for nid, n in by_id.items():
             c_in = callers_of.get(nid, set())
             c_out = callees_of.get(nid, set())
+            is_virtual = nid in virtual_ids
 
             # Factor 1 (Sink wrapper propagation - Merlin B5):
-            # If a function calls a high-prob sink and does NOT perform strong guard checks,
-            # it acts as a sink wrapper (unless it's a leaf).
-            if c_out and nid not in known_snk:
+            # Never promote virtual helpers to sink wrappers.
+            if not is_virtual and c_out and nid not in known_snk:
                 max_callee_snk = max(p_snk[cid] for cid in c_out)
-                # Attenuate if this node itself is a likely sanitizer
                 snk_msg = 0.72 * max_callee_snk * (1.0 - 0.65 * p_san[nid])
                 target_snk = max(p_snk[nid], min(0.86, snk_msg))
                 updated_snk = damping * target_snk + (1.0 - damping) * p_snk[nid]
@@ -317,25 +821,26 @@ def _run_merlin_belief_propagation(
 
             # Factor 3 (Merlin B1 + B2 Sanitizer inference):
             # A helper node `nid` (not a sink itself, with real guard structure in body)
-            # that is invoked by >= 2 distinct callers which ALSO invoke sinks (or sit on
-            # source->sink paths) accumulates sanitizer belief, penalized if another callee
-            # of the same callers already has higher sanitizer belief (B2 parsimony).
+            # invoked by >= 2 distinct callers which are exposed/sink-bearing or reach a sink
+            # accumulates sanitizer belief, penalized by B2 parsimony if a competing callee
+            # of the same callers already has higher sanitizer belief.
             if nid not in known_snk and has_guard_structure[nid] and len(c_in) >= 2:
                 supporting_callers = 0
                 competing_san_max = 0.0
                 for pid in c_in:
-                    # Caller is exposed/source-like AND also reaches a sink
-                    caller_reaches_sink = any(
-                        p_snk[sib] >= 0.65 for sib in callees_of.get(pid, set()) if sib != nid
+                    if is_virtual and (pid, nid) not in virtual_guard_edges:
+                        continue
+                    caller_reaches_sink = (
+                        p_snk[pid] >= 0.65
+                        or any(p_snk[sib] >= 0.65 for sib in callees_of.get(pid, set()) if sib != nid)
                     )
-                    if p_src[pid] >= 0.45 and caller_reaches_sink:
+                    caller_is_relevant = (p_src[pid] >= 0.45 or p_snk[pid] >= 0.65)
+                    if caller_is_relevant and caller_reaches_sink:
                         supporting_callers += 1
                         for sib in callees_of.get(pid, set()):
                             if sib != nid and sib not in known_snk:
                                 competing_san_max = max(competing_san_max, p_san[sib])
                 if supporting_callers >= 2:
-                    # Log-odds boost scaled by number of independent supporting callers,
-                    # dampened by B2 parsimony if a competing sibling helper is already the sanitizer.
                     raw_san = 1.0 - math.exp(-0.55 * supporting_callers)
                     b2_penalty = 0.70 if competing_san_max >= 0.78 else 1.0
                     target_san = min(0.92, max(p_san[nid], raw_san * b2_penalty))
@@ -352,17 +857,24 @@ def _run_merlin_belief_propagation(
     for nid in by_id:
         if nid not in known_san and nid not in known_snk and p_san[nid] >= 0.62:
             inferred_sanitizers[nid] = round(p_san[nid], 4)
-        elif nid not in known_snk and nid not in guard_helper_ids and p_snk[nid] >= 0.62 and nid not in inferred_sanitizers:
+        elif (
+            nid not in virtual_ids
+            and nid not in known_snk
+            and nid not in guard_helper_ids
+            and p_snk[nid] >= 0.62
+            and nid not in inferred_sanitizers
+        ):
             inferred_sink_wrappers[nid] = round(p_snk[nid], 4)
 
     bp_meta = {
-        "iterations": max_iters,
+        "iterations": iters_run,
+        "expanded_helper_candidates": len(virtual_ids),
         "inferred_sanitizers": len(inferred_sanitizers),
         "inferred_sink_wrappers": len(inferred_sink_wrappers),
-        "sanitizer_symbols": [by_id[k].symbol for k in list(inferred_sanitizers.keys())[:10]],
-        "sink_wrapper_symbols": [by_id[k].symbol for k in list(inferred_sink_wrappers.keys())[:10]],
+        "sanitizer_symbols": [symbol_by_id[k] for k in list(inferred_sanitizers.keys())[:10]],
+        "sink_wrapper_symbols": [symbol_by_id[k] for k in list(inferred_sink_wrappers.keys())[:10]],
     }
-    return inferred_sanitizers, inferred_sink_wrappers, bp_meta
+    return inferred_sanitizers, inferred_sink_wrappers, symbol_by_id, callees_of, bp_meta
 
 
 # ---------------------------------------------------------------------------
@@ -479,19 +991,18 @@ def run_merlin_chucky_inference(
     nodes: list[SurfaceNode],
     directed_edges: list[tuple[str, str]],
     llr_by_node: dict[str, dict[str, float]],
+    symbol_table: Any | None = None,
+    source_root: Path | None = None,
+    rel_files: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run Merlin/Seldon Belief Propagation + Chucky Missing-Check Anomaly Detection.
 
     Enriches `nodes` and `llr_by_node` in-place with explainable, bounded evidence.
     """
-    by_id: dict[str, SurfaceNode] = {n.node_id: n for n in nodes}
-    callees_of: dict[str, set[str]] = defaultdict(set)
-    for src, dst in directed_edges:
-        if src in by_id and dst in by_id and src != dst:
-            callees_of[src].add(dst)
-
-    inferred_sanitizers, inferred_sink_wrappers, bp_meta = _run_merlin_belief_propagation(
-        nodes, directed_edges
+    inferred_sanitizers, inferred_sink_wrappers, symbol_by_id, callees_of, bp_meta = (
+        _run_merlin_belief_propagation(
+            nodes, directed_edges, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files
+        )
     )
 
     # Apply Merlin BP discoveries as calibrated, explainable LLR adjustments
@@ -514,7 +1025,7 @@ def run_merlin_chucky_inference(
             soft_atten = round(-min(0.55, 0.50 * best_prob), 4)
             llr_by_node.setdefault(nid, {})["merlin_inferred_sanitizer"] = soft_atten
             n.context["merlin_inferred_sanitizer"] = {
-                "helper_symbol": by_id[best_cid].symbol,
+                "helper_symbol": symbol_by_id.get(best_cid, best_cid),
                 "posterior_prob": best_prob,
                 "llr_adjustment": soft_atten,
             }

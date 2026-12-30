@@ -163,5 +163,90 @@ class TestMerlinChuckyInference(unittest.TestCase):
         self.assertEqual(meta["chucky_missing_check"]["families_analyzed"], 0)
 
 
+
+    def test_merlin_expands_non_signal_helpers_from_symbol_table_and_filters_noise(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hnuhound.symbol_table import MethodEntry, RepoSymbolTable
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # C custom overflow checker + FD_CLOEXEC helper + noise free helper (body omitted in MethodEntry like Rust backend)
+            (root / "safe_util.c").write_text(
+                "int ckd_mul_sz(size_t *out, size_t a, size_t b) {\n"
+                "    if (b != 0 && a > SIZE_MAX / b) return 1;\n"
+                "    *out = a * b;\n"
+                "    return 0;\n"
+                "}\n"
+                "void buf_free(void *p) {\n"
+                "    if (p != NULL) { /* cleanup */ }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Python custom path sanitizer + noise type converter
+            (root / "fs_util.py").write_text(
+                "import os\n"
+                "def safe_path_join(base, user_p):\n"
+                "    p = os.path.realpath(os.path.join(base, user_p))\n"
+                "    return p\n\n"
+                "def to_bytes(obj):\n"
+                "    if isinstance(obj, str):\n"
+                "        return obj.encode('utf-8')\n"
+                "    raise TypeError('bad')\n",
+                encoding="utf-8",
+            )
+            st = RepoSymbolTable()
+            st.methods_by_name["ckd_mul_sz"] = [
+                MethodEntry(
+                    symbol="safe_util::ckd_mul_sz",
+                    class_name="safe_util",
+                    method_name="ckd_mul_sz",
+                    file_path="safe_util.c",
+                    start_line=1,
+                    end_line=5,
+                    return_type="int",
+                    params=[("size_t", "out"), ("size_t", "a"), ("size_t", "b")],
+                    body="",  # Simulates Rust backend omitting raw body
+                )
+            ]
+            st.methods_by_name["buf_free"] = [
+                MethodEntry(
+                    symbol="safe_util::buf_free",
+                    class_name="safe_util",
+                    method_name="buf_free",
+                    file_path="safe_util.c",
+                    start_line=6,
+                    end_line=8,
+                    return_type="void",
+                    params=[("void", "p")],
+                    body="",
+                )
+            ]
+
+            c1 = _mk_node("c1", "reader", "read_a", "void read_a(size_t n) { size_t sz; if (ckd_mul_sz(&sz, n, 4)) return; memcpy(dst, src, sz); buf_free(dst); }", lang="c", signals=["unsafe_mem_copy"])
+            c2 = _mk_node("c2", "reader", "read_b", "void read_b(size_t n) { size_t sz; if (ckd_mul_sz(&sz, n, 8)) return; memcpy(dst, src, sz); buf_free(dst); }", lang="c", signals=["unsafe_mem_copy"])
+            p1 = _mk_node("p1", "views", "dl_a", "def dl_a(req):\n  p = safe_path_join('/srv', req.args['f'])\n  b = to_bytes(p)\n  return open(p).read()", lang="python", signals=["http_route_entry", "path_fs_io"])
+            p2 = _mk_node("p2", "views", "dl_b", "def dl_b(req):\n  p = safe_path_join('/srv', req.args['g'])\n  b = to_bytes(p)\n  return open(p).read()", lang="python", signals=["http_route_entry", "path_fs_io"])
+
+            nodes = [c1, c2, p1, p2]
+            llr = {n.node_id: {} for n in nodes}
+            meta = run_merlin_chucky_inference(
+                nodes,
+                [],
+                llr,
+                symbol_table=st,
+                source_root=root,
+                rel_files=["safe_util.c", "fs_util.py"],
+            )
+            bp = meta["merlin_belief_propagation"]
+            self.assertGreaterEqual(bp["expanded_helper_candidates"], 2)
+            self.assertIn("safe_util::ckd_mul_sz", bp["sanitizer_symbols"])
+            self.assertIn("fs_util::safe_path_join", bp["sanitizer_symbols"])
+            self.assertNotIn("safe_util::buf_free", bp["sanitizer_symbols"])
+            self.assertNotIn("fs_util::to_bytes", bp["sanitizer_symbols"])
+            self.assertLess(llr["c1"].get("merlin_inferred_sanitizer", 0.0), 0.0)
+            self.assertLess(llr["p1"].get("merlin_inferred_sanitizer", 0.0), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
