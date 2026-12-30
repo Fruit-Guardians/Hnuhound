@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from ..ffi_bridge import analyze_cross_language_ffi
 from ..models import SurfaceNode
 from ..rust_bridge import rust_analyze_ir_ssa
 from .comparator_kernel import verify_solver_result
@@ -111,6 +112,11 @@ def run_ir_ssa_multihop_analysis(
     exp_list = sorted(exported_classes or ())
     unexp_list = sorted(unexported_classes or ())
 
+    ffi_res = analyze_cross_language_ffi(root, rel_files, nodes)
+    eff_ext_summaries: dict[str, dict[str, Any]] = dict(ffi_res.get("py_js_ext_summaries") or {})
+    if external_summaries:
+        eff_ext_summaries.update(external_summaries)
+
     if cand_rels:
         res = rust_analyze_ir_ssa(
             root,
@@ -147,13 +153,34 @@ def run_ir_ssa_multihop_analysis(
         }
         backend = "py_js_ir_ssa"
 
+    # Discharge intra-C JNI `memcpy` findings whose Java callers ALL enforce verified range guards
+    discharged_jni_syms: set[str] = set(ffi_res.get("discharged_jni_c_symbols") or ())
+    if discharged_jni_syms:
+        kept_fnds = []
+        for f_j in (res.get("findings") or ()):
+            if (
+                f_j.get("violation_kind") == "ir_ssa_jni_native_taint_to_sink"
+                and (f_j.get("sink_method") in discharged_jni_syms or f_j.get("entry_method") in discharged_jni_syms)
+            ):
+                continue
+            kept_fnds.append(f_j)
+        res["findings"] = kept_fnds
+        for n_d in nodes:
+            if n_d.method_name in discharged_jni_syms:
+                vg_d = n_d.context.setdefault("ir_ssa_verified_guards", [])
+                if "caller_guarded_jni_bounds" not in vg_d:
+                    vg_d.append("caller_guarded_jni_bounds")
+                n_d.has_guard_check = True
+                n_d.context["ffi_smt_proven_safe"] = True
+
     if py_js_rels:
         pj_res = analyze_py_js_ir_ssa(
             root,
             py_js_rels,
             max_hops=max_hops,
-            external_summaries=external_summaries,
+            external_summaries=eff_ext_summaries,
             auto_eig_second_pass=auto_eig_second_pass,
+            ffi_native_targets=ffi_res.get("ffi_native_targets"),
         )
         res["findings"] = list(res.get("findings") or []) + list(pj_res.get("findings") or [])
         res["verified_guards"] = list(res.get("verified_guards") or []) + list(pj_res.get("verified_guards") or [])
@@ -168,8 +195,28 @@ def run_ir_ssa_multihop_analysis(
         st_merged["functions_lowered"] = int(st_merged.get("functions_lowered", 0)) + int(pj_stats.get("py_js_functions_lowered", 0))
         res["stats"] = st_merged
 
+    if ffi_res.get("findings"):
+        res["findings"] = list(res.get("findings") or []) + list(ffi_res["findings"])
+    if ffi_res.get("contracts"):
+        res["boundary_contracts"] = list(res.get("boundary_contracts") or []) + [
+            {
+                "contract_kind": f"ffi_{c['protocol']}",
+                "source_symbol": c["caller_symbol"],
+                "target_symbol": c["callee_symbol"],
+                "channel_keys": [c["uri"]],
+                "taint_profile": c["marshalling"],
+                "guards_applied": [],
+                "status": "linked",
+            }
+            for c in ffi_res["contracts"]
+        ]
+    if ffi_res.get("stats"):
+        st_f = dict(res.get("stats") or {})
+        st_f.update(ffi_res["stats"])
+        res["stats"] = st_f
+
     # Trusted Comparator Kernel boundary: independently verify solver findings & auto summaries
-    user_ext_syms = set((external_summaries or {}).keys())
+    user_ext_syms = set(eff_ext_summaries.keys())
     res, comparator_audit = verify_solver_result(res, user_supplied_symbols=user_ext_syms)
 
     by_file_and_line: dict[tuple[str, int], SurfaceNode] = {}
@@ -213,8 +260,8 @@ def run_ir_ssa_multihop_analysis(
                 target.context["ir_ssa_const_overwritten"] = list(disp.get("overwritten_vars") or [])
 
     # 2. Materialize & enrich multi-hop findings, directed call-graph edges, and witness chain bundles
-    extra_edges: list[tuple[str, str]] = []
-    seen_edges: set[tuple[str, str]] = set()
+    extra_edges: list[tuple[str, str]] = list(ffi_res.get("extra_edges") or [])
+    seen_edges: set[tuple[str, str]] = set(extra_edges)
     chain_bundles: list[dict[str, Any]] = []
     pierced_unexported_classes: set[str] = set()
 

@@ -23,7 +23,7 @@ CPP_FUNC_DEF_RE = re.compile(
     r"(?:[A-Z_][A-Z0-9_]{2,}\s*\([^()\r\n]{1,64}\)[ \t]*|"
     r"(?:[A-Z_][A-Z0-9_]{2,}[ \t]+)?[\w:<>&*,][ \t\w:<>&*,]{0,120}?(?:[ \t]+|\*[ \t]*))"
     r"(?:(?:JNICALL|__fastcall|__cdecl|__stdcall|__thiscall|__usercall|__userpurge|[A-Z_][A-Z0-9_]{2,})[ \t]+)?"
-    r"((?:[A-Za-z_]\w*(?:<[^<>;{}\r\n]{1,80}>)?::)*~?[A-Za-z_]\w*)[ \t]*(?:@<[A-Za-z0-9_:]+>[ \t]*)?"
+    r"((?:[A-Za-z_]\w*(?:<[^<>;{}\r\n]{1,80}>)?::)*~?[A-Za-z_]\w*)[ \t]*(?:@<[A-Za-z0-9_:]+>[ \t]*)?(?:\r?\n[ \t]*)?"
     r"\(([^;{}]{0,600})\)[ \t]*(?:const[ \t]*)?(?:override[ \t]*)?(?:final[ \t]*)?"
     r"(?:noexcept(?:\([^)]*\))?[ \t]*)?(?:\r?\n[ \t]*)?\{",
     re.MULTILINE,
@@ -93,6 +93,15 @@ CPP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:JNIEXPORT|JNICALL|JNI_OnLoad|Java_[A-Za-z0-9_]+|GetStringUTFChars|GetStringUTFRegion|GetStringChars|"
             r"GetByteArrayElements|GetByteArrayRegion|GetDirectBufferAddress|GetPrimitiveArrayCritical|RegisterNatives)\b|\(\*\s*\(\s*_(?:QWORD|DWORD)\s*\*\s*\)\s*[A-Za-z_]\w*\s*\+\s*\d+"
+        ),
+    ),
+    (
+        "ffi_native_bridge",
+        18.0,
+        re.compile(
+            r"\b(?:PyArg_ParseTuple(?:AndKeywords)?|PyMethodDef|PyModuleDef|PyBytes_AsStringAndSize|PyUnicode_AsUTF8(?:AndSize)?|"
+            r"napi_get_cb_info|napi_get_value_string_(?:utf8|latin1|utf16)|napi_get_buffer_info|napi_get_typedarray_info|"
+            r"napi_create_function|napi_set_named_property|Napi::CallbackInfo|Napi::ObjectWrap|DefineClass)\b"
         ),
     ),
     (

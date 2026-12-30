@@ -84,6 +84,18 @@ class _IrCall:
     line: int
     kw_args: dict[str, tuple[set[str], bool]] = field(default_factory=dict)  # kw_name -> (vars, is_const)
     arg0_is_self: bool = False
+    arg_inline_guards: list[set[str]] = field(default_factory=list)
+    kw_inline_guards: dict[str, set[str]] = field(default_factory=dict)
+
+
+def _align_call_arg_inline_guards(call: _IrCall, callee_params: list[str], param_idx: int) -> set[str]:
+    if param_idx < len(call.arg_vars):
+        return call.arg_inline_guards[param_idx] if param_idx < len(call.arg_inline_guards) else set()
+    if param_idx < len(callee_params):
+        pname = callee_params[param_idx]
+        if pname in call.kw_inline_guards:
+            return call.kw_inline_guards[pname]
+    return set()
 
 
 def _align_call_arg(
@@ -379,6 +391,7 @@ class _ParamSinkFlow:
     sink_func_id: str
     sink_line: int
     witness_tail: list[dict[str, Any]]
+    ffi_sink_meta: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -726,14 +739,18 @@ def _py_extract_calls(node: ast.AST | None) -> list[_IrCall]:
             recv, bare = "", raw
         arg_vars = [_py_collect_names(a) for a in sub.args]
         arg_const = [_py_is_const_node(a) for a in sub.args]
+        arg_ig = [set(_py_expr_effective_inline_guards(a) or ()) for a in sub.args]
         kw_map: dict[str, tuple[set[str], bool]] = {}
+        kw_ig: dict[str, set[str]] = {}
         for kw in sub.keywords:
             if kw.value is not None:
                 if kw.arg:
                     kw_map[kw.arg] = (_py_collect_names(kw.value), _py_is_const_node(kw.value))
+                    kw_ig[kw.arg] = set(_py_expr_effective_inline_guards(kw.value) or ())
                 else:
                     arg_vars.append(_py_collect_names(kw.value))
                     arg_const.append(_py_is_const_node(kw.value))
+                    arg_ig.append(set(_py_expr_effective_inline_guards(kw.value) or ()))
         a0_self = bool(sub.args and isinstance(sub.args[0], ast.Name) and sub.args[0].id in {"self", "cls"})
         calls.append(
             _IrCall(
@@ -745,6 +762,8 @@ def _py_extract_calls(node: ast.AST | None) -> list[_IrCall]:
                 line=getattr(sub, "lineno", 1),
                 kw_args=kw_map,
                 arg0_is_self=a0_self,
+                arg_inline_guards=arg_ig,
+                kw_inline_guards=kw_ig,
             )
         )
     return calls
@@ -2924,6 +2943,7 @@ def _js_extract_calls(expr: str, line_no: int) -> list[_IrCall]:
                 arg_vars=[_js_collect_vars(a) for a in args],
                 arg_is_const=[bool(_JS_CONST_LIT_RE.match(a)) for a in args],
                 line=line_no,
+                arg_inline_guards=[set(_js_effective_inline_guards(a) or ()) for a in args],
             )
         )
     return out
@@ -4791,6 +4811,7 @@ def _solve_single_func_summary(
     ext_summaries: dict[str, dict[str, Any]],
     *,
     max_hops: int,
+    ffi_native_targets: dict[str, dict[str, Any]] | None = None,
 ) -> _FuncSummary:
     """Compute intraprocedural symbolic taint & guard state transfer for `fn` with `_BranchStmt` phi-joins."""
     init_defined: set[str] = set(fn.params)
@@ -4908,6 +4929,56 @@ def _solve_single_func_summary(
                             dom_param_guards.setdefault(pidx, set()).update(inter_g)
 
         def _check_callee_param_sinks(call: _IrCall) -> None:
+            ffi_meta = (ffi_native_targets or {}).get(call.raw_callee) or (ffi_native_targets or {}).get(call.bare_name)
+            if ffi_meta is not None:
+                for se in ffi_meta.get("sink_effects") or ():
+                    s_arg = int(se["host_arg_idx"])
+                    sk = str(se["sink_kind"])
+                    ssig = str(se["sink_signal"])
+                    req_g = str(se["required_guard"])
+                    if s_arg < len(call.arg_vars):
+                        if s_arg < len(call.arg_is_const) and call.arg_is_const[s_arg]:
+                            continue
+                        if s_arg < len(call.arg_inline_guards) and req_g in call.arg_inline_guards[s_arg]:
+                            continue
+                        for av in call.arg_vars[s_arg]:
+                            _seed(av)
+                            if av in const_vars or req_g in var_guards.get(av, set()):
+                                continue
+                            for pidx in param_origins.get(av, ()):
+                                key = (pidx, sk, str(se["native_symbol"]))
+                                if key not in seen_psink_keys:
+                                    seen_psink_keys.add(key)
+                                    param_sinks.append(
+                                        _ParamSinkFlow(
+                                            param_idx=pidx,
+                                            sink_kind=sk,
+                                            sink_signal=ssig,
+                                            required_guard=req_g,
+                                            hop_count=1,
+                                            sink_func_id=fn.func_id,
+                                            sink_line=int(se["sink_line"]),
+                                            witness_tail=[
+                                                {
+                                                    "symbol": fn.symbol,
+                                                    "role": "ffi_boundary_call",
+                                                    "rel_path": fn.rel_path,
+                                                    "line": call.line,
+                                                    "detail": f"crosses FFI `{ffi_meta['uri']}` (arg {s_arg})",
+                                                },
+                                                {
+                                                    "symbol": str(se["native_symbol"]),
+                                                    "role": "sink",
+                                                    "rel_path": str(se["native_rel_path"]),
+                                                    "line": int(se["sink_line"]),
+                                                    "detail": f"native_sink:{se['sink_api']}",
+                                                },
+                                            ],
+                                            ffi_sink_meta=dict(se),
+                                        )
+                                    )
+                return
+
             ext = _lookup_ext(call)
             if ext is not None and ext.get("role") == "sink":
                 sk = str(ext.get("sink_kind") or "command_exec")
@@ -4954,6 +5025,8 @@ def _solve_single_func_summary(
                     avs, is_c, provided = _align_call_arg(call, cal.params, ps.param_idx)
                     if not provided or is_c:
                         continue
+                    if ps.required_guard in _align_call_arg_inline_guards(call, cal.params, ps.param_idx):
+                        continue
                     for av in avs:
                         _seed(av)
                         if av in const_vars or ps.required_guard in var_guards.get(av, set()):
@@ -4979,6 +5052,7 @@ def _solve_single_func_summary(
                                         sink_func_id=ps.sink_func_id,
                                         sink_line=ps.sink_line,
                                         witness_tail=[step, *ps.witness_tail],
+                                        ffi_sink_meta=ps.ffi_sink_meta,
                                     )
                                 )
 
@@ -5375,6 +5449,7 @@ def _evaluate_entry_and_disproofs(
     *,
     max_hops: int,
     js_spawn_args_guarded: bool = False,
+    ffi_native_targets: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
     """Evaluate active entry/source -> multi-hop sink findings, verified guards, and SSA constant disproofs."""
     findings: list[dict[str, Any]] = []
@@ -5519,6 +5594,71 @@ def _evaluate_entry_and_disproofs(
             return ext_summaries.get(call.raw_callee) or ext_summaries.get(call.bare_name)
 
         def _record_call_to_callees(call: _IrCall) -> tuple[bool, set[str]]:
+            ffi_meta = (ffi_native_targets or {}).get(call.raw_callee) or (ffi_native_targets or {}).get(call.bare_name)
+            if ffi_meta is not None:
+                if fn.func_id in public_reachable and (fn.is_entry or fn.is_exported):
+                    for se in ffi_meta.get("sink_effects") or ():
+                        s_arg = int(se["host_arg_idx"])
+                        sk = str(se["sink_kind"])
+                        ssig = str(se["sink_signal"])
+                        req_g = str(se["required_guard"])
+                        if s_arg < len(call.arg_vars):
+                            if s_arg < len(call.arg_is_const) and call.arg_is_const[s_arg]:
+                                continue
+                            if s_arg < len(call.arg_inline_guards) and req_g in call.arg_inline_guards[s_arg]:
+                                fn_verified_guards.add(req_g)
+                                continue
+                            for tav in (call.arg_vars[s_arg] & tainted_vars):
+                                if tav in var_const_overwritten or req_g in var_guards.get(tav, set()):
+                                    fn_verified_guards.add(req_g)
+                                    continue
+                                fkey = (fn.func_id, str(se["native_symbol"]), sk, int(se["sink_line"]))
+                                if fkey in seen_finding_keys:
+                                    continue
+                                seen_finding_keys.add(fkey)
+                                findings.append(
+                                    {
+                                        "violation_kind": "ir_ssa_ffi_taint_to_sink",
+                                        "sink_kind": sk,
+                                        "sink_signal": ssig,
+                                        "hop_count": 1,
+                                        "crosses_jni": False,
+                                        "entry_rel_path": fn.rel_path,
+                                        "entry_symbol": fn.symbol,
+                                        "entry_class": fn.class_name,
+                                        "entry_method": fn.method_name,
+                                        "entry_start_line": fn.start_line,
+                                        "entry_end_line": fn.end_line,
+                                        "entry_language": fn.language,
+                                        "sink_rel_path": str(se["native_rel_path"]),
+                                        "sink_symbol": str(se["native_symbol"]),
+                                        "sink_class": str(se["native_class"]),
+                                        "sink_method": str(se["native_method"]),
+                                        "sink_start_line": int(se["native_start_line"]),
+                                        "sink_end_line": int(se["native_end_line"]),
+                                        "sink_line": int(se["sink_line"]),
+                                        "sink_language": str(se["native_language"]),
+                                        "guard_note": f"unguarded_ffi_{ffi_meta['protocol']}_{req_g}_1hop",
+                                        "witness_chain": [
+                                            {
+                                                "symbol": fn.symbol,
+                                                "role": "entry_source",
+                                                "rel_path": fn.rel_path,
+                                                "line": call.line,
+                                                "detail": f"tainted '{tav}' crosses FFI `{ffi_meta['uri']}` (arg {s_arg})",
+                                            },
+                                            {
+                                                "symbol": str(se["native_symbol"]),
+                                                "role": "sink",
+                                                "rel_path": str(se["native_rel_path"]),
+                                                "line": int(se["sink_line"]),
+                                                "detail": f"native_sink:{se['sink_api']}",
+                                            },
+                                        ],
+                                    }
+                                )
+                return False, set()
+
             ext = _lookup_ext(call)
             if ext is not None:
                 role = ext.get("role")
@@ -5588,14 +5728,20 @@ def _evaluate_entry_and_disproofs(
                     avs, is_c, provided = _align_call_arg(call, cal.params, ps.param_idx)
                     if not provided or is_c:
                         continue
+                    if ps.required_guard in _align_call_arg_inline_guards(call, cal.params, ps.param_idx):
+                        continue
                     tainted_args_here = avs & tainted_vars
                     for tav in tainted_args_here:
                         if ps.required_guard in var_guards.get(tav, set()):
                             fn_verified_guards.add(ps.required_guard)
                             continue
+                        if not (fn.is_entry or fn.is_exported) or fn.func_id not in public_reachable:
+                            continue
                         sink_fn = resolver.by_id.get(ps.sink_func_id, cal)
                         total_hops = ps.hop_count + 1
-                        fkey = (fn.func_id, sink_fn.func_id, ps.sink_kind, ps.sink_line)
+                        fmeta = ps.ffi_sink_meta
+                        s_id_key = str(fmeta["native_symbol"]) if fmeta else sink_fn.func_id
+                        fkey = (fn.func_id, s_id_key, ps.sink_kind, ps.sink_line)
                         if fkey in seen_finding_keys:
                             continue
                         seen_finding_keys.add(fkey)
@@ -5608,7 +5754,7 @@ def _evaluate_entry_and_disproofs(
                         }
                         findings.append(
                             {
-                                "violation_kind": "ir_ssa_multihop_taint_to_sink",
+                                "violation_kind": "ir_ssa_ffi_taint_to_sink" if fmeta else "ir_ssa_multihop_taint_to_sink",
                                 "sink_kind": ps.sink_kind,
                                 "sink_signal": ps.sink_signal,
                                 "hop_count": total_hops,
@@ -5620,14 +5766,14 @@ def _evaluate_entry_and_disproofs(
                                 "entry_start_line": fn.start_line,
                                 "entry_end_line": fn.end_line,
                                 "entry_language": fn.language,
-                                "sink_rel_path": sink_fn.rel_path,
-                                "sink_symbol": sink_fn.symbol,
-                                "sink_class": sink_fn.class_name,
-                                "sink_method": sink_fn.method_name,
-                                "sink_start_line": sink_fn.start_line,
-                                "sink_end_line": sink_fn.end_line,
+                                "sink_rel_path": str(fmeta["native_rel_path"]) if fmeta else sink_fn.rel_path,
+                                "sink_symbol": str(fmeta["native_symbol"]) if fmeta else sink_fn.symbol,
+                                "sink_class": str(fmeta["native_class"]) if fmeta else sink_fn.class_name,
+                                "sink_method": str(fmeta["native_method"]) if fmeta else sink_fn.method_name,
+                                "sink_start_line": int(fmeta["native_start_line"]) if fmeta else sink_fn.start_line,
+                                "sink_end_line": int(fmeta["native_end_line"]) if fmeta else sink_fn.end_line,
                                 "sink_line": ps.sink_line,
-                                "sink_language": sink_fn.language,
+                                "sink_language": str(fmeta["native_language"]) if fmeta else sink_fn.language,
                                 "guard_note": f"unguarded_{ps.required_guard}_{total_hops}hop",
                                 "witness_chain": [entry_step, *ps.witness_tail],
                             }
@@ -6049,6 +6195,60 @@ def _evaluate_entry_and_disproofs(
                 }
             )
 
+    if ffi_native_targets:
+        for fn in funcs:
+            if not fn.is_exported or fn.func_id not in public_reachable or incoming_calls_count[fn.func_id] > 0:
+                continue
+            fsum = summaries.get(fn.func_id)
+            if fsum is None or not fsum.param_sinks:
+                continue
+            c_params_here = const_params_by_fn.get(fn.func_id, set())
+            for ps in fsum.param_sinks:
+                fmeta = ps.ffi_sink_meta
+                if fmeta is None or ps.param_idx in c_params_here or ps.param_idx >= len(fn.params):
+                    continue
+                if ps.hop_count > max_hops:
+                    continue
+                pname = fn.params[ps.param_idx]
+                s_id_key = str(fmeta["native_symbol"])
+                fkey = (fn.func_id, s_id_key, ps.sink_kind, ps.sink_line)
+                if fkey in seen_finding_keys:
+                    continue
+                seen_finding_keys.add(fkey)
+                entry_step = {
+                    "symbol": fn.symbol,
+                    "role": "entry_source",
+                    "rel_path": fn.rel_path,
+                    "line": fn.start_line,
+                    "detail": f"public exported parameter '{pname}' (arg {ps.param_idx}) flows unguarded across FFI",
+                }
+                findings.append(
+                    {
+                        "violation_kind": "ir_ssa_ffi_taint_to_sink",
+                        "sink_kind": ps.sink_kind,
+                        "sink_signal": ps.sink_signal,
+                        "hop_count": ps.hop_count,
+                        "crosses_jni": False,
+                        "entry_rel_path": fn.rel_path,
+                        "entry_symbol": fn.symbol,
+                        "entry_class": fn.class_name,
+                        "entry_method": fn.method_name,
+                        "entry_start_line": fn.start_line,
+                        "entry_end_line": fn.end_line,
+                        "entry_language": fn.language,
+                        "sink_rel_path": str(fmeta["native_rel_path"]),
+                        "sink_symbol": s_id_key,
+                        "sink_class": str(fmeta["native_class"]),
+                        "sink_method": str(fmeta["native_method"]),
+                        "sink_start_line": int(fmeta["native_start_line"]),
+                        "sink_end_line": int(fmeta["native_end_line"]),
+                        "sink_line": ps.sink_line,
+                        "sink_language": str(fmeta["native_language"]),
+                        "guard_note": f"unguarded_ffi_{ps.required_guard}_{ps.hop_count}hop",
+                        "witness_chain": [entry_step, *ps.witness_tail],
+                    }
+                )
+
     vg_by_key: dict[tuple[str, int, str], set[str]] = {
         (v["rel_path"], v["start_line"], v["method_name"]): set(v["guards"])
         for v in verified_guards_out
@@ -6154,6 +6354,7 @@ def analyze_py_js_ir_ssa(
     max_hops: int = 12,
     external_summaries: dict[str, dict[str, Any]] | None = None,
     auto_eig_second_pass: bool = True,
+    ffi_native_targets: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run multi-hop Tarjan SCC IR/SSA taint, guard & constant-disproof analysis across Python and JS/TS."""
     funcs: list[_IrFunc] = []
@@ -6162,6 +6363,17 @@ def analyze_py_js_ir_ssa(
     py_only = [r for r in py_js_rel_files if Path(r).suffix.lower() == ".py"]
     js_only = [r for r in py_js_rel_files if Path(r).suffix.lower() in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}]
     active_py = set(_select_active_py_files(source_root, py_only))
+    if ffi_native_targets or external_summaries:
+        ext_keys = set((ffi_native_targets or {}).keys()) | set((external_summaries or {}).keys())
+        for prel in py_only:
+            if prel in active_py:
+                continue
+            try:
+                ptxt = (source_root / prel).read_text(encoding="utf-8", errors="ignore")
+                if any(ek in ptxt for ek in ext_keys):
+                    active_py.add(prel)
+            except OSError:
+                pass
 
     for rel in py_only:
         if rel not in active_py:
@@ -6215,7 +6427,7 @@ def analyze_py_js_ir_ssa(
                 for f_idx in comp:
                     fn = funcs[f_idx]
                     old_s = sums[fn.func_id]
-                    new_s = _solve_single_func_summary(fn, resolver, sums, active_ext, max_hops=max_hops)
+                    new_s = _solve_single_func_summary(fn, resolver, sums, active_ext, max_hops=max_hops, ffi_native_targets=ffi_native_targets)
                     if (
                         new_s.validator_param_guards != old_s.validator_param_guards
                         or new_s.bool_pred_param_guards != old_s.bool_pred_param_guards
@@ -6232,7 +6444,7 @@ def analyze_py_js_ir_ssa(
     active_ext: dict[str, dict[str, Any]] = dict(external_summaries or {})
     summaries = _run_scc_pass(active_ext)
     findings, verified_guards, const_disproofs, unresolved_hits = _evaluate_entry_and_disproofs(
-        funcs, resolver, summaries, active_ext, max_hops=max_hops, js_spawn_args_guarded=js_spawn_args_guarded
+        funcs, resolver, summaries, active_ext, max_hops=max_hops, js_spawn_args_guarded=js_spawn_args_guarded, ffi_native_targets=ffi_native_targets
     )
 
     auto_verified: dict[str, dict[str, Any]] = {}
@@ -6252,7 +6464,7 @@ def analyze_py_js_ir_ssa(
         merged_ext = {**active_ext, **auto_verified}
         summaries = _run_scc_pass(merged_ext)
         findings, verified_guards, const_disproofs, _ = _evaluate_entry_and_disproofs(
-            funcs, resolver, summaries, merged_ext, max_hops=max_hops, js_spawn_args_guarded=js_spawn_args_guarded
+            funcs, resolver, summaries, merged_ext, max_hops=max_hops, js_spawn_args_guarded=js_spawn_args_guarded, ffi_native_targets=ffi_native_targets
         )
 
     return {

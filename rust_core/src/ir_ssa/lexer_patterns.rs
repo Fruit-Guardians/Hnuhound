@@ -146,7 +146,7 @@ pub(super) fn ir_patterns() -> &'static IrPatterns {
         pkg_decl: Regex::new(r"(?m)^\s*package\s+([A-Za-z_][\w.]*)(?:\s*;|\s*$)").unwrap(),
         import_decl: Regex::new(r"(?m)^\s*import\s+(?:static\s+)?([A-Za-z_][\w.]*\.[A-Za-z_$][\w$]*)\s*;?").unwrap(),
         java_native_decl: Regex::new(
-            r"(?m)^[ \t]*(?:(?:public|protected|private|static|final|synchronized)\s+)*native\s+[\w$.<>\[\]]+\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)\s*;|^[ \t]*(?:(?:public|protected|private|internal|override)\s+)*external\s+fun\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,360})\)",
+            r"(?m)^[ \t]*(?:@[A-Za-z_][\w.]*(?:\([^)\n]{0,120}\))?\s+)*(?:(?:public|protected|private|static|final|synchronized)\s+)*native\s+[\w$.<>\[\]]+\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,420})\)\s*(?:throws\s+[\w$.\s,]+)?\s*;|^[ \t]*(?:@[A-Za-z_][\w.]*(?:\([^)\n]{0,120}\))?\s+)*(?:(?:public|protected|private|internal|override)\s+)*external\s+fun\s+([A-Za-z_$][\w$]*)\s*\(([^;{}]{0,420})\)",
         )
         .unwrap(),
         kt_fun_decl: Regex::new(

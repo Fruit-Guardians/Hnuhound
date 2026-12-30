@@ -255,7 +255,7 @@ def _python_analyze_ir_ssa(
                 f = funcs[fid]
                 is_entry = bool(
                     set(f["annotations"]) & {"JavascriptInterface", "RequestMapping", "GetMapping", "PostMapping"}
-                    or (f["lang"] != "java" and (f["is_jni_export"] or fid in jni_reg_c) and not has_java)
+                    or (f["lang"] != "java" and (f["is_jni_export"] or fid in jni_reg_c) and (not has_java or not exp_short))
                     or (
                         f["lang"] == "java"
                         and f["method_name"] in {"onCreate", "onNewIntent", "onResume", "onReceive", "handleIntent", "query", "openFile"}

@@ -284,6 +284,7 @@ SIGNAL_PROBS: dict[str, float] = {
     "kernel_driver_io": 0.54,
     "ipc_deserialization": 0.52,
     "unsafe_mem_copy": 0.50,
+    "ffi_native_bridge": 0.44,
     "integer_arith_alloc": 0.52,
     "unbounded_loop_growth": 0.50,
     "stream_archive_decode": 0.44,
@@ -401,6 +402,11 @@ VIOLATION_IMPACT: dict[str, float] = {
     "python_dynamic_attr_pollution": 88.0,
     "python_code_eval": 95.0,
     "js_code_eval": 95.0,
+    "ir_ssa_ffi_taint_to_sink": 95.0,
+    "smt_ffi_buffer_bounds": 92.0,
+    "smt_napi_utf16_unit_overflow": 93.0,
+    "smt_jni_arg_int_overflow": 91.0,
+    "smt_jni_truncated_array_alloc": 92.0,
     "cwe88_argument_option_injection": 93.0,
     "quantifier_mismatch_forall_implements_exists": 92.0,
     "fail_open_auth_return_true": 92.0,
@@ -1029,6 +1035,8 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "dynamic_attr_pollution": ("ATTRIBUTE_ALLOWLIST_OR_PRIVATE_GUARD", re.compile(r"(?:ALLOWED_ATTRS|allowlist|startswith\s*\(\s*['\"]_['\"]\s*\))", re.I)),
     "code_eval": ("DYNAMIC_CODE_EVAL_GUARD", re.compile(r"\b(?:JSON\.parse|Number|parseInt|parseFloat|ast\.literal_eval)\b")),
     "argument_injection": ("END_OF_OPTIONS_DELIMITER_AND_FLAG_GUARD", re.compile(r"""(?:['\"]--['\"]|check_unsafe_options|preventProtocolOverride)""")),
+    "ffi_native_bridge": ("FFI_MARSHALLING_AND_BOUNDS_CHECK", re.compile(r"\b(?:PyErr_SetString|napi_throw_\w*|ThrowAsJavaScriptException|checkArrayRange|checkElementAlignment)\b")),
+    "jni_bridge": ("JNI_BOUNDARY_RANGE_AND_NULL_CHECK", re.compile(r"(?:nullptr|NULL|throw_exception|ThrowNew|checkArrayRange|checkOutputSpace)")),
 }
 
 
@@ -1677,6 +1685,12 @@ def evaluate_hoare_k3_logic(
             val = "SATISFIED"
         elif sig == "intent_redirection" and ("uri_grant_cleared" in ssa_verified_guards or "intent_grant_benign_picker" in ssa_verified_guards):
             val = "SATISFIED"
+        elif (
+            ctx.get("ffi_smt_proven_safe")
+            or "ffi_bounds_safe" in ssa_verified_guards
+            or "caller_guarded_jni_bounds" in ssa_verified_guards
+        ) and sig in {"ffi_native_bridge", "jni_bridge", "unsafe_mem_copy", "integer_arith_alloc", "alloc_lifecycle", "raw_pointer_cast"}:
+            val = "SATISFIED"
         elif ctx.get("py_js_ssa_verified") and (
             "infeasible_path" in ssa_verified_guards
             or (sig in {"path_file_zip", "path_fs_io", "path_file_upload"} and "path" in ssa_verified_guards)
@@ -1741,6 +1755,9 @@ def evaluate_hoare_k3_logic(
     else:
         status = "SATISFIED"
         k4_status = "SATISFIED"
+        if ctx.get("ffi_smt_proven_safe") or "caller_guarded_jni_bounds" in ssa_verified_guards or "ffi_bounds_safe" in ssa_verified_guards:
+            causal.mediator_blocked = True
+            causal.ace = min(float(causal.ace), 0.0)
 
     return LogicVerdict(
         status=status,

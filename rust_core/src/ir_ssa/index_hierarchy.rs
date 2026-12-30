@@ -746,16 +746,17 @@ pub(super) fn build_project_ir_graph(
         for (um, cfid) in &unmangled_exports {
             if um == &target_full || um.ends_with(&target_suffix) {
                 jni_map.insert((short_cls.clone(), jmeth.clone()), (*cfid, "static_mangled".to_string()));
-                jni_links.push(JniLinkRecord {
-                    java_class: fqcn.clone(),
-                    java_method: jmeth.clone(),
-                    java_rel_path: jrel.clone(),
-                    native_func: funcs[*cfid].method_name.clone(),
-                    native_rel_path: funcs[*cfid].rel_path.clone(),
-                    native_line: funcs[*cfid].start_line,
-                    binding_kind: "static_mangled".to_string(),
-                });
-                break;
+                if !jni_links.iter().any(|l| l.java_class == *fqcn && l.java_method == *jmeth && l.native_func == funcs[*cfid].method_name) {
+                    jni_links.push(JniLinkRecord {
+                        java_class: fqcn.clone(),
+                        java_method: jmeth.clone(),
+                        java_rel_path: jrel.clone(),
+                        native_func: funcs[*cfid].method_name.clone(),
+                        native_rel_path: funcs[*cfid].rel_path.clone(),
+                        native_line: funcs[*cfid].start_line,
+                        binding_kind: "static_mangled".to_string(),
+                    });
+                }
             }
         }
     }

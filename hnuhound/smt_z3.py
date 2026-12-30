@@ -2374,7 +2374,7 @@ def refine_nodes_with_z3(
     # Boost custom-alloc-wrapper callers into candidate window even if initial base score was modest
     candidates.sort(
         key=lambda x: (
-            0 if (x.context or {}).get("custom_alloc_wrapper_callee") else 1,
+            0 if ((x.context or {}).get("custom_alloc_wrapper_callee") or (x.context or {}).get("smt_z3")) else 1,
             -float(x.priority_score),
             x.file_path,
             x.start_line,
@@ -2386,7 +2386,7 @@ def refine_nodes_with_z3(
         if not code:
             continue
 
-        smt_results: list[dict[str, Any]] = []
+        smt_results: list[dict[str, Any]] = list((n.context or {}).get("smt_z3") or [])
         if n.language in {"c", "cpp"}:
             r_buf = verify_buffer_bounds_z3(code, timeout_ms=timeout_ms, node=n, interproc=interproc)
             if r_buf is not None:
@@ -2417,6 +2417,7 @@ def refine_nodes_with_z3(
                 r.get("alloc_wrapper")
                 or r.get("interproc_validators_applied")
                 or r.get("caller_sites_modeled")
+                or str(r.get("check", "")).startswith(("smt_ffi_", "smt_napi_", "smt_jni_"))
             ):
                 used_interproc = True
             if r["result"] == "SAT" and r["verdict"] == "VIOLATED":
@@ -2452,6 +2453,10 @@ def refine_nodes_with_z3(
                     "smt_bv_alloc_overflow",
                     "smt_buffer_bounds",
                     "smt_signed_int_accum_overflow",
+                    "smt_ffi_buffer_bounds",
+                    "smt_napi_utf16_unit_overflow",
+                    "smt_jni_arg_int_overflow",
+                    "smt_jni_truncated_array_alloc",
                 }
             ]
             if not non_arith_viols:

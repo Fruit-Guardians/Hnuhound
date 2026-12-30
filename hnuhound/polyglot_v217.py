@@ -1376,9 +1376,18 @@ def link_polyglot_boundaries(
                 if exp["node_id"] in node_map:
                     node_map[exp["node_id"]].context.setdefault("boundary_links", []).append(contract)
 
+    seen_uris = {(c["uri"], c["caller_symbol"], c["callee_symbol"]) for c in contracts}
+    for n in nodes:
+        for bl in (n.context or {}).get("boundary_links", ()):
+            if isinstance(bl, dict) and bl.get("uri"):
+                bkey = (bl["uri"], bl.get("caller_symbol", ""), bl.get("callee_symbol", ""))
+                if bkey not in seen_uris:
+                    seen_uris.add(bkey)
+                    contracts.append(bl)
+
     return {
-        "exported_endpoints": sum(len(v) for v in exports.values()),
-        "imported_endpoints": sum(len(v) for v in imports.values()),
+        "exported_endpoints": max(sum(len(v) for v in exports.values()), len({c["uri"] for c in contracts})),
+        "imported_endpoints": max(sum(len(v) for v in imports.values()), len(contracts)),
         "linked_contracts_count": len(contracts),
         "linked_contracts": contracts[:50],
     }

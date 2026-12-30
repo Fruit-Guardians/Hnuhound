@@ -1853,7 +1853,7 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory|
                     SQLiteQueryBuilder|appendWhere|ChannelExec|executeShellCommand|execShellCommand\w*|
                     fromResource|fromResources|SCHEME_FILE|DISPLAY_NAME|getFileNameFromContentProvider|
-                    isEntryPathValid\w*|isValidEntry\w*|WebResourceResponse|callbackScript|retrieveExternalAuthentication
+                    isEntryPathValid\w*|isValidEntry\w*|WebResourceResponse|callbackScript|retrieveExternalAuthentication|native
                 )\b|(?:new\s+)?File\s*\(|\.resolve\s*\(|\.exec\s*\(|\.endsWith\s*\(|Access-Control-Allow-Origin|startsWith\s*\(\s*\x22\.\.|/data/data|\bshell[,:]|\b(?:query|delete|update)\s*\(|\bRequest\.Builder\b|@Path\b
                 "
             ).unwrap()
@@ -1877,7 +1877,7 @@ fn prefilter_signal_re(language: &str) -> &'static Regex {
                     kmalloc|kzalloc|vmalloc|kvmalloc|OsalMemAlloc|OsalMemCalloc|
                     inflate|inflateInit\w*|unzReadCurrentFile|unzOpenCurrentFile|ZipFile|ZipEntry|Unzip\w*|
                     avcodec_\w*|png_read_\w*|jpeg_read_\w*|avifDecoder\w*|Decompress\w*|
-                    JNIEXPORT|JNICALL|JNI_OnLoad|Java_\w*|napi_get_value_\w*|napi_create_\w*|GetStringUTFChars|GetStringUTFRegion|GetStringChars|
+                    JNIEXPORT|JNICALL|JNI_OnLoad|Java_\w*|PyArg_ParseTuple\w*|PyMethodDef|PyModuleDef|PyBytes_AsStringAndSize|PyUnicode_AsUTF8\w*|napi_get_cb_info|napi_get_buffer_info|napi_get_typedarray_info|napi_set_named_property|napi_get_value_\w*|napi_create_\w*|CallbackInfo|ObjectWrap|DefineClass|InstanceMethod|GetStringUTFChars|GetStringUTFRegion|GetStringChars|
                     GetByteArrayElements|GetByteArrayRegion|GetDirectBufferAddress|GetPrimitiveArrayCritical|RegisterNatives|JNIEnv|__fastcall|__usercall|
                     VerifyPermission|VerifyCallingPermission|VerifySystemApp|VerifyCallingBundleSdkVersion|
                     CheckCallingPermission|CheckPermission|VerifyAccessToken|CheckAccessToken|IsSystemApp|
