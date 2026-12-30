@@ -1807,7 +1807,7 @@ def _build_caller_disjunction_constraint(
 def verify_bv_alloc_overflow_z3(
     code: str,
     *,
-    timeout_ms: int = 150,
+    timeout_ms: int = 300,
     node: SurfaceNode | None = None,
     interproc: InterprocZ3Context | None = None,
 ) -> dict[str, Any] | None:
@@ -1984,7 +1984,7 @@ def verify_bv_alloc_overflow_z3(
 def verify_buffer_bounds_z3(
     code: str,
     *,
-    timeout_ms: int = 150,
+    timeout_ms: int = 300,
     node: SurfaceNode | None = None,
     interproc: InterprocZ3Context | None = None,
 ) -> dict[str, Any] | None:
@@ -2189,7 +2189,7 @@ _C_SIGNED_INT_ACCUM_RE = re.compile(
 def verify_signed_int_accum_overflow_z3(
     code: str,
     *,
-    timeout_ms: int = 150,
+    timeout_ms: int = 300,
     node: SurfaceNode | None = None,
     interproc: InterprocZ3Context | None = None,
 ) -> dict[str, Any] | None:
@@ -2334,7 +2334,7 @@ def refine_nodes_with_z3(
     *,
     enabled: bool = True,
     max_nodes: int = 48,
-    timeout_ms: int = 150,
+    timeout_ms: int = 300,
     source_root: Path | None = None,
     rel_files: list[str] | None = None,
     entry_node_ids: set[str] | None = None,

@@ -162,5 +162,60 @@ class TestV3ModularPipeline(unittest.TestCase):
                 self.assertTrue((out_dir / fname).is_file())
             self.assertTrue((out_dir / "score_trace.jsonl").is_file())
 
+    def test_ir_ssa_core_subpackage_and_solver_facade(self) -> None:
+        from hnuhound.ir_ssa import solver as solver_facade
+        from hnuhound.ir_ssa.core import (
+            FunctionEvalState,
+            SINK_MAP,
+            SolverSharedState,
+            analyze_ir_ssa,
+            finalize_function_summary,
+            init_empty_summary,
+            init_function_state,
+            join_logical_lines,
+            new_vstate,
+            step_call_dispatch,
+            step_control_flow,
+            step_stores_and_assignments,
+        )
+
+        self.assertIs(solver_facade._python_analyze_ir_ssa, analyze_ir_ssa)
+        self.assertTrue(callable(step_control_flow))
+        self.assertTrue(callable(step_stores_and_assignments))
+        self.assertTrue(callable(step_call_dispatch))
+        self.assertTrue(callable(finalize_function_summary))
+        self.assertTrue(callable(init_function_state))
+        self.assertIn("system", SINK_MAP)
+        self.assertEqual(SINK_MAP["system"][0], "command_exec")
+        self.assertIsNotNone(SolverSharedState)
+        self.assertIsNotNone(FunctionEvalState)
+
+        raw_lines, logical_lines = join_logical_lines("foo(\n  a,\n  b);")
+        self.assertEqual(len(raw_lines), 3)
+        self.assertEqual(len(logical_lines), 1)
+        self.assertEqual(logical_lines[0][1], "foo( a, b);")
+
+        vs = new_vstate(origins={("param", 0)}, guards={"path_guard"}, const=False)
+        self.assertFalse(vs["const"])
+        self.assertIn(("param", 0), vs["origins"])
+        self.assertIn("path_guard", vs["guards"])
+
+        sm = init_empty_summary()
+        for key in ("param_to_sinks", "param_to_ret", "field_to_sinks", "param_guards"):
+            self.assertIn(key, sm)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "vuln.c").write_text(
+                "#include <string.h>\n"
+                "void sink_copy(char *dst, const char *src, int n) { memcpy(dst, src, n); }\n"
+                "void entry_fn(char *dst, const char *src, int n) { sink_copy(dst, src, n); }\n",
+                encoding="utf-8",
+            )
+            out = analyze_ir_ssa(root, ["vuln.c"], set(), set())
+            self.assertIn("findings", out)
+            self.assertIn("ssa_const_disproofs", out)
+            self.assertEqual(out["stats"]["functions_lowered"], 2)
+
 if __name__ == "__main__":
     unittest.main()
