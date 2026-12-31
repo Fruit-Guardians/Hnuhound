@@ -518,6 +518,7 @@ struct CausalRegexes {
     sink_call: Regex,
     const_arg: Regex,
     sanitizer_line: Regex,
+    macro_const_ident: Regex,
     stopwords: HashSet<&'static str>,
 }
 
@@ -532,6 +533,15 @@ fn causal_regexes() -> &'static CausalRegexes {
             "FILE", "var", "let", "true", "false", "null", "nullptr", "NULL", "this", "self",
             "return", "if", "else", "for", "while", "new", "typeof", "async", "await",
             "reinterpret_cast", "static_cast", "const_cast", "sizeof",
+            "Any", "Dict", "List", "Tuple", "Set", "Optional", "Union", "Callable", "Sequence",
+            "Mapping", "Iterable", "Type", "None", "True", "False", "undefined", "NaN", "Infinity",
+            "RequestInit", "Promise", "Record", "Partial", "Readonly", "Date", "Error", "Array",
+            "Map", "RegExp", "JSON", "Math", "Number", "Boolean", "Integer", "Long", "Double",
+            "Float", "Byte", "Short", "Character", "Class", "System", "fmt", "os", "sys", "re",
+            "io", "json", "math", "time", "typing", "strcmp", "strncmp", "strlen", "strnlen",
+            "strchr", "strstr", "getattr", "setattr", "hasattr", "isinstance", "len", "str",
+            "bytes", "dict", "list", "tuple", "set", "range", "enumerate", "printf", "fprintf",
+            "snprintf", "vsnprintf", "malloc", "calloc", "realloc", "free",
         ]
         .into_iter()
         .collect();
@@ -555,27 +565,33 @@ fn causal_regexes() -> &'static CausalRegexes {
             sanitizer_line: Regex::new(
                 r"(?i)(?:@(?:PreAuthorize|Secured|RolesAllowed)\b|\b(?:getCanonicalPath|PathToRealPath|CanonicalizePath|RealPath|startsWith|equalsIgnoreCase|getHost|getScheme|disallow-doctype-decl|FEATURE_SECURE_PROCESSING|ObjectInputFilter|SimpleEvaluationContext|FLAG_IMMUTABLE|DOMPurify|sanitize|escapeHtml|htmlspecialchars|htmlentities|intval|basename|realpath|filter_var|filter_input|prepare|bindParam|bindValue|escapeshellarg|allowed_classes|checkCallingPermission|VerifyPermission|VerifyCallingPermission\w*|CheckPermission|VerifySystemApp|IsSystemApp|GetCallingUid|GetCallingTokenId|event\.origin|allowedOrigins|jwt\.verify|lock_guard|unique_lock|shared_lock|CHECK_AND_RETURN|CHECK_NULL|SafeMul|CheckOverflow|__builtin_mul_overflow)\b|(?:==|!=)\s*(?:nullptr|NULL)\b|(?:>=?|<=?)\s*(?:MAX_[A-Z0-9_]+|INT_MAX|UINT32_MAX|SIZE_MAX|sizeof\s*\())"
             ).unwrap(),
+            macro_const_ident: Regex::new(r"^_{0,2}[A-Z][A-Z0-9_]{2,}$").unwrap(),
             stopwords,
         }
     })
+}
+
+fn is_non_var_token_rs(tok: &str, re: &CausalRegexes) -> bool {
+    tok.len() < 2 || re.stopwords.contains(tok) || re.macro_const_ident.is_match(tok)
 }
 
 fn extract_vars_and_fields_rs(expr: &str, re: &CausalRegexes) -> HashSet<String> {
     let mut out = HashSet::new();
     for m in re.ident_token.find_iter(expr) {
         let tok = m.as_str();
-        if tok.len() >= 2 && !re.stopwords.contains(tok) {
+        if !is_non_var_token_rs(tok, re) {
             out.insert(tok.to_string());
         }
     }
     for m in re.field_access.find_iter(expr) {
         let norm = m.as_str().replace("->", ".");
         if let Some(root) = norm.split('.').next() {
-            if root.len() >= 2 && !re.stopwords.contains(root) {
-                out.insert(root.to_string());
+            if is_non_var_token_rs(root, re) {
+                continue;
             }
+            out.insert(root.to_string());
+            out.insert(norm);
         }
-        out.insert(norm);
     }
     out
 }
@@ -591,11 +607,14 @@ fn analyze_causality_single_rs(code: &str, has_external_entry: bool) -> CausalRe
     if let Some(caps) = re.param_list.captures(&header_text) {
         if let Some(m) = caps.get(1) {
             for seg in m.as_str().split(',') {
-                let seg_clean = seg.split('=').next().unwrap_or("").trim();
+                let mut seg_clean = seg.split('=').next().unwrap_or("").trim();
+                if seg_clean.contains(':') && !seg_clean.contains("::") {
+                    seg_clean = seg_clean.split(':').next().unwrap_or("").trim();
+                }
                 let mut last_tok: Option<&str> = None;
                 for tm in re.ident_token.find_iter(seg_clean) {
                     let t = tm.as_str();
-                    if !re.stopwords.contains(t) {
+                    if !is_non_var_token_rs(t, re) {
                         last_tok = Some(t);
                     }
                 }

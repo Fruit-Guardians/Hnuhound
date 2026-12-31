@@ -43,6 +43,7 @@ from ..cybernetics import (
     recommend_next_probes,
     run_internal_fixed_point_refinement,
 )
+from ..feedback_store import fit_online_channel_calibration, has_any_feedback
 from ..data_pipeline import (
     apply_feedback_rerank,
     build_paired_fix_dataset,
@@ -315,13 +316,23 @@ def stage_local_metrics(ctx: PipelineContext) -> None:
             if go_lv.get("status") == "VIOLATED" and not go_viols and go_lv.get("reason"):
                 go_viols = [str(go_lv["reason"])]
                 go_lv["explicit_violations"] = go_viols
+            # Merge any framework/K3 explicit violations discovered by evaluate_hoare_k3_logic
+            for ev in logic.explicit_violations:
+                if ev not in go_viols:
+                    go_viols.append(ev)
+            merged_status = "VIOLATED" if go_viols else str(go_lv.get("status", "UNPROVEN"))
+            merged_k4 = (
+                "MANIFEST_VIOLATED"
+                if go_viols and str(go_lv.get("k4_status") or "") != "LATENT_VIOLATED"
+                else str(go_lv.get("k4_status") or "")
+            )
             logic = LogicVerdict(
-                status=str(go_lv.get("status", "UNPROVEN")),
-                obligations=list(go_lv.get("obligations") or ()),
-                horn_rules_fired=list(go_lv.get("horn_rules_fired") or ()),
+                status=merged_status,
+                obligations=list(go_lv.get("obligations") or logic.obligations or ()),
+                horn_rules_fired=list(go_lv.get("horn_rules_fired") or logic.horn_rules_fired or ()),
                 explicit_violations=go_viols,
-                k4_status=str(go_lv.get("k4_status") or ""),
-                latent_violations=list(go_lv.get("latent_violations") or ()),
+                k4_status=merged_k4,
+                latent_violations=list(go_lv.get("latent_violations") or logic.latent_violations or ()),
             )
             n.logic_verdict = logic.to_dict()
         else:
@@ -489,6 +500,16 @@ def stage_global_graph_and_disproof(ctx: PipelineContext) -> None:
                 n.guard_inconsistency_bits = bits
                 n.context["eb_sibling_guard_posterior"] = p_post
                 llr_by_node[n.node_id]["eb_guard_anomaly"] = round(min(0.75, 0.22 * bits), 4)
+
+    # Sink-independent AuthZ & Resource-Ownership Consistency Matrix LLR
+    for n in nodes:
+        az_info = n.context.get("authz_matrix_anomaly")
+        if isinstance(az_info, dict):
+            az_bits = float(az_info.get("surprisal_bits", 0.0))
+            az_mut = bool(az_info.get("mutating", False))
+            llr_by_node[n.node_id]["authz_matrix_consistency"] = round(
+                min(1.35, 0.35 * az_bits + (0.25 if az_mut else 0.0)), 4
+            )
 
     # RoleCast consistency (record LLR instead of raw double-counted addition)
     rolecast_stats = analyze_rolecast_consistency(nodes, alpha0=alpha0, beta0=beta0)
@@ -735,7 +756,16 @@ def stage_global_graph_and_disproof(ctx: PipelineContext) -> None:
         merlin_eig_candidates, merlin_candidate_summaries = [], {}
         merlin_closed_loop_meta = {"enabled": False, "promoted_to_satisfied": 0, "sanitizers_applied": []}
     else:
-        merlin_chucky_meta = run_merlin_chucky_inference(nodes, directed_edges, llr_by_node, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files)
+        merlin_chucky_meta = run_merlin_chucky_inference(
+            nodes,
+            directed_edges,
+            llr_by_node,
+            symbol_table=symbol_table,
+            source_root=source_root,
+            rel_files=rel_files,
+            feedback=cfg.feedback,
+            enable_clamping=cfg.al_merlin_clamping,
+        )
         merlin_eig_candidates, merlin_candidate_summaries = build_merlin_eig_guard_candidates(merlin_chucky_meta)
         merlin_closed_loop_meta = apply_merlin_closed_loop_refinement(nodes, merlin_chucky_meta)
 
@@ -849,6 +879,14 @@ def stage_bayesian_calibration(ctx: PipelineContext) -> None:
     llr_by_node = ctx.llr_by_node
     directed_edges = ctx.directed_edges
     mined_guards = ctx.state.get("mined_guards", [])
+    # Active Learning Stage: Laplace/Ridge-regularized Online Bayesian LLR Channel Calibration
+    al_calibration_meta: dict[str, Any] = {"enabled": False}
+    al_learned_weights: dict[str, float] = {}
+    if feedback and cfg.al_online_calibration and has_any_feedback(feedback):
+        al_learned_weights, al_calibration_meta = fit_online_channel_calibration(
+            nodes, llr_by_node, feedback
+        )
+
     # Unified Bayesian Log-Odds Calibration with v3 correlated-LLR deduplication
     llr_dedup_dropped = 0
     for n in nodes:
@@ -899,7 +937,7 @@ def stage_bayesian_calibration(ctx: PipelineContext) -> None:
         root_cause_clusters, cluster_meta = cluster_root_causes(nodes)
 
     feedback_meta: dict[str, Any] = {"enabled": False}
-    if feedback:
+    if feedback and cfg.al_posthoc_rerank:
         pre_fb_scores = score_ledger.snapshot_scores(nodes)
         nodes, feedback_meta = apply_feedback_rerank(
             nodes, feedback, base_rate_intercept=base_rate_intercept
@@ -928,6 +966,8 @@ def stage_bayesian_calibration(ctx: PipelineContext) -> None:
         "cluster_meta": cluster_meta,
         "internal_fp_meta": internal_fp_meta,
         "feedback_meta": feedback_meta,
+        "al_calibration_meta": al_calibration_meta,
+        "al_learned_weights": al_learned_weights,
     })
 
 
@@ -1188,7 +1228,15 @@ def stage_cybernetic_cegar_and_smt(ctx: PipelineContext) -> None:
 
     # Active Exploration Controller: rank next highest-EIG targets (excluding already CEGAR-probed nodes when possible)
     unprobed_active = [n for n in nodes if n.node_id not in cegar_probed_ids]
-    next_probes = recommend_next_probes(unprobed_active if len(unprobed_active) >= 10 else nodes, max_probes=20)
+    next_probes = recommend_next_probes(
+        unprobed_active if len(unprobed_active) >= 10 else nodes,
+        max_probes=20,
+        root_cause_clusters=root_cause_clusters,
+        directed_edges=directed_edges,
+        merlin_chucky_meta=merlin_chucky_meta,
+        feedback=feedback,
+        use_cluster_voi=cfg.al_cluster_voi,
+    )
 
     ctx.nodes = nodes
     ctx.state.update({
@@ -1554,6 +1602,14 @@ def stage_chains_stratification_and_finalize(ctx: PipelineContext) -> None:
         "cybernetic_state": next_belief_state,
         "sort_by": sort_by,
         "feedback_rerank": feedback_meta,
+        "active_learning": {
+            "merlin_clamping_enabled": bool(cfg.al_merlin_clamping),
+            "online_calibration_enabled": bool(cfg.al_online_calibration),
+            "cluster_voi_enabled": bool(cfg.al_cluster_voi),
+            "posthoc_rerank_enabled": bool(cfg.al_posthoc_rerank),
+            "online_calibration": st.get("al_calibration_meta", {"enabled": False}),
+            "learned_channel_weights": st.get("al_learned_weights", {}),
+        },
         "excluded_findings": excluded_meta,
         "paired_dataset": paired_dataset_meta,
         "pairwise_ltr": pairwise_ltr_meta,

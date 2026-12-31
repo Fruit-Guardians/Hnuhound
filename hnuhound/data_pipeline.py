@@ -821,6 +821,16 @@ def apply_feedback_rerank(
     for n in nodes:
         if n in tp_nodes:
             n.context["feedback_status"] = "confirmed_tp"
+            llrs = dict(n.context.get("llr_breakdown") or {})
+            llrs["analyst_feedback"] = 2.4
+            post_p, score_100 = bayesian_log_odds_update(
+                n.prior_probability if n.prior_probability > 0 else max(0.05, n.priority_score / 100.0),
+                llrs,
+                base_rate_intercept=base_rate_intercept,
+            )
+            n.posterior_probability = post_p
+            n.priority_score = score_100
+            n.context["llr_breakdown"] = llrs
             continue
         if n in fp_nodes:
             n.context["feedback_status"] = "confirmed_fp"

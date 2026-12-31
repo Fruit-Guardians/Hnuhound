@@ -15,14 +15,14 @@ from .ast_backend import parse_ast_tree
 from .models import SurfaceNode
 
 _GO_HTTP_HANDLER_PARAMS_RE = re.compile(
-    r"(?:http\.ResponseWriter|\*gin\.Context|echo\.Context|\*fiber\.Ctx|\*fasthttp\.RequestCtx)"
+    r"(?:http\.ResponseWriter|\*gin\.Context|echo\.Context|\*fiber\.Ctx|\*fasthttp\.RequestCtx|\*connect\.Request)"
 )
 _GO_ROUTE_REG_RE = re.compile(
     r"\b(?:http\.HandleFunc|http\.Handle|\w+\.(?:HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH|Any))\s*\(\s*[\"`]([^\"`]+)[\"`]\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)"
 )
 
 _GO_SQL_SINK_RE = re.compile(
-    r"\b(?:Query|QueryRow|QueryContext|QueryRowContext|Exec|ExecContext|Raw)\s*\("
+    r"\b(?:Query|QueryRow|QueryContext|QueryRowContext|Exec|ExecContext|Raw|Where)\s*\("
 )
 _GO_SQL_DYNAMIC_RE = re.compile(
     r"(?:fmt\.Sprintf\s*\([^)]*(?:SELECT|INSERT|UPDATE|DELETE|WHERE)|(?:SELECT|INSERT|UPDATE|DELETE|WHERE)[^;\n]*\+)"
@@ -76,11 +76,21 @@ def _has_dynamic_go_ssrf(body_text: str) -> bool:
 _GO_XSS_SINK_RE = re.compile(
     r"\b(?:template\.HTML|template\.JS|template\.URL)\s*\(|text/template"
 )
+_GO_SSTI_SINK_RE = re.compile(
+    r"\btemplate\.New\s*\([^)\n]*\)\s*(?:\.[A-Za-z_]\w*\([^)\n]*\)\s*)*\.Parse\s*\("
+)
+_GO_ZIP_SINK_RE = re.compile(
+    r"\b(?:zip\.OpenReader|zip\.NewReader|tar\.NewReader)\s*\("
+)
+_GO_REDIRECT_SINK_RE = re.compile(
+    r"\b(?:http\.Redirect|c\.Redirect)\s*\("
+)
 _GO_UNSAFE_SINK_RE = re.compile(r"\bunsafe\.Pointer\b|import\s+\"C\"")
 
 _GO_INPUT_SOURCE_RE = re.compile(
     r"\b(?:r\.URL\.Query|r\.FormValue|r\.PostFormValue|r\.Header\.Get|r\.Body|"
-    r"c\.Query|c\.Param|c\.PostForm|c\.ShouldBind|c\.BindJSON|c\.QueryParam|c\.FormValue|"
+    r"c\.Query|c\.Param|c\.Params|c\.PostForm|c\.ShouldBind|c\.BindJSON|c\.QueryParam|c\.FormValue|"
+    r"req\.Get[A-Z]\w*|request\.Get[A-Z]\w*|req\.Msg\.|"
     r"io\.ReadAll|json\.NewDecoder|os\.Args|os\.Getenv)\b"
 )
 
@@ -97,6 +107,9 @@ _GO_SIGNAL_WEIGHTS: dict[str, float] = {
     "go_path_traversal": 0.76,
     "go_ssrf": 0.74,
     "go_template_xss": 0.65,
+    "go_ssti": 0.80,
+    "go_zip_slip": 0.78,
+    "go_open_redirect": 0.64,
     "go_unsafe_pointer": 0.55,
     "http_route_handler": 0.35,
 }
@@ -201,6 +214,15 @@ def parse_go_file(
             if _GO_XSS_SINK_RE.search(body_text) and has_user_input:
                 signals.append("go_template_xss")
 
+            if _GO_SSTI_SINK_RE.search(body_text) and has_user_input:
+                signals.append("go_ssti")
+
+            if _GO_ZIP_SINK_RE.search(body_text):
+                signals.append("go_zip_slip")
+
+            if _GO_REDIRECT_SINK_RE.search(body_text) and has_user_input:
+                signals.append("go_open_redirect")
+
             if _GO_UNSAFE_SINK_RE.search(body_text):
                 signals.append("go_unsafe_pointer")
 
@@ -257,7 +279,7 @@ def parse_go_file(
                     "explicit_violations": [f"go_ast_direct_http_to_{sink_signals[0]}"],
                     "reason": f"go_ast_direct_http_to_{sink_signals[0]}",
                 }
-            elif has_guard and not any(s in sink_signals for s in ("go_sql_injection", "go_command_injection")):
+            elif has_guard and not any(s in sink_signals for s in ("go_sql_injection", "go_command_injection", "go_ssti", "go_zip_slip")):
                 logic_verdict = {
                     "status": "SATISFIED",
                     "k4_status": "SATISFIED",

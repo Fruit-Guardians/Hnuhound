@@ -754,6 +754,19 @@ def detect_python_k3_violations(
     # 4. CWE-89 SQL / ORM Injection (f-string / % / + / .format concatenation with non-constant terms)
     if "sql_query" in signals and not has_numeric_narrowing:
         if tree is not None:
+            # Collect local variables that only hold SQL bind-placeholder templates
+            # (e.g., `placeholders = self._placeholders(ids)` or `",".join(["?"] * len(ids))`)
+            placeholder_vars: set[str] = set()
+            for sub in ast.walk(tree):
+                if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                    vname = sub.targets[0].id
+                    vsrc = ast.unparse(sub.value) if hasattr(ast, "unparse") else ""
+                    if (
+                        re.search(r"\b_?placeholders?\s*\(|\bqmarks?\s*\(", vsrc, re.IGNORECASE)
+                        or re.search(r"['\"],\s*['\"]\.join\s*\(.*(?:['\"]\?['\"]|['\"]%s['\"])", vsrc)
+                        or re.search(r"['\"](?:\?,|%s,)['\"]\s*\*", vsrc)
+                    ):
+                        placeholder_vars.add(vname)
             has_unsafe_sql = False
             for sub in ast.walk(tree):
                 if not isinstance(sub, ast.Call):
@@ -762,7 +775,9 @@ def detect_python_k3_violations(
                 bare = fn_dn.rsplit(".", 1)[-1]
                 if bare in {"execute", "executemany", "raw", "extra"} and isinstance(sub.func, ast.Attribute):
                     sql_arg = sub.args[0] if sub.args else None
-                    if _sql_expr_has_non_const_interpolation(sql_arg, const_vars, const_self_fields):
+                    has_bind_params = len(sub.args) >= 2 or any(kw.arg in {"params", "parameters"} for kw in sub.keywords)
+                    eff_const_vars = (const_vars | placeholder_vars) if has_bind_params else const_vars
+                    if _sql_expr_has_non_const_interpolation(sql_arg, eff_const_vars, const_self_fields):
                         has_unsafe_sql = True
                         break
                 elif bare in {"RawSQL", "text"} and (fn_dn in {"RawSQL", "text", "sqlalchemy.text"}):
@@ -786,10 +801,40 @@ def detect_python_k3_violations(
         )
         if not has_meta_guard:
             if tree is not None:
+                # Track function parameters, getattr-based method aliases, and internal non-param dict iterators
+                fn_params: set[str] = set()
+                getattr_alias_vars: set[str] = set()
+                internal_iter_vars: set[str] = set()
+                _ext_names = {"request", "req", "data", "payload", "body", "json", "params", "query", "form", "args", "kwargs", "user", "input"}
+                for sub in ast.walk(tree):
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for a in [*sub.args.posonlyargs, *sub.args.args, *sub.args.kwonlyargs]:
+                            if a.arg not in {"self", "cls"}:
+                                fn_params.add(a.arg)
+                        if sub.args.vararg:
+                            fn_params.add(sub.args.vararg.arg)
+                        if sub.args.kwarg:
+                            fn_params.add(sub.args.kwarg.arg)
+                    elif isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                        if isinstance(sub.value, ast.Call) and _py_ast_dotted(sub.value.func) in {"getattr", "builtins.getattr"}:
+                            getattr_alias_vars.add(sub.targets[0].id)
+                for sub in ast.walk(tree):
+                    if isinstance(sub, ast.For):
+                        iter_root = _py_ast_dotted(sub.iter.func if isinstance(sub.iter, ast.Call) else sub.iter).split(".", 1)[0]
+                        if iter_root and iter_root not in fn_params and iter_root.lower() not in _ext_names:
+                            for tnode in ast.walk(sub.target):
+                                if isinstance(tnode, ast.Name):
+                                    internal_iter_vars.add(tnode.id)
                 has_unsafe_attr = False
                 for sub in ast.walk(tree):
                     if isinstance(sub, ast.Call) and _py_ast_dotted(sub.func) in {"setattr", "builtins.setattr"}:
                         if len(sub.args) >= 2 and not _py_ast_is_const_in_env(sub.args[1], const_vars, const_self_fields):
+                            # Skip internal method aliasing (`setattr(obj, alias, getattr(obj, orig))`)
+                            # and module-level static registry iteration (`for k, alias in legacy_map.items():`)
+                            val_is_getattr_alias = len(sub.args) >= 3 and isinstance(sub.args[2], ast.Name) and sub.args[2].id in getattr_alias_vars
+                            key_is_internal_iter = isinstance(sub.args[1], ast.Name) and sub.args[1].id in internal_iter_vars and sub.args[1].id not in fn_params
+                            if val_is_getattr_alias or key_is_internal_iter:
+                                continue
                             has_unsafe_attr = True
                             break
                     elif isinstance(sub, ast.Assign):

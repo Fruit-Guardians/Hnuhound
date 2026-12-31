@@ -32,7 +32,7 @@ def rank_and_enrich_nodes(
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
     mine_git_features: bool = False,
-    feedback: dict[str, list[str]] | None = None,
+    feedback: dict[str, Any] | None = None,
     exclude_patterns: list[str] | None = None,
     exclude_feedback: bool = False,
     runtime_observations: list[RuntimeObservation] | None = None,
@@ -55,6 +55,10 @@ def rank_and_enrich_nodes(
     scoring_hooks: list[ScoringHook] | None = None,
     disabled_stages: set[str] | frozenset[str] | None = None,
     pipeline_runner: PipelineRunner | None = None,
+    al_merlin_clamping: bool = True,
+    al_online_calibration: bool = True,
+    al_cluster_voi: bool = True,
+    al_posthoc_rerank: bool = True,
 ) -> tuple[list[SurfaceNode], dict[str, ModuleShard], dict[str, Any]]:
     """Enrich, prove, stratify, and rank vulnerability candidates via the modular v3 PipelineRunner."""
     cfg = PipelineConfig(
@@ -87,6 +91,10 @@ def rank_and_enrich_nodes(
         legacy_v2_math=legacy_v2_math,
         disabled_stages=frozenset(disabled_stages or ()),
         scoring_hooks=list(scoring_hooks or ()),
+        al_merlin_clamping=al_merlin_clamping,
+        al_online_calibration=al_online_calibration,
+        al_cluster_voi=al_cluster_voi,
+        al_posthoc_rerank=al_posthoc_rerank,
     )
     ctx = PipelineContext(
         source_root=source_root,

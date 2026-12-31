@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from .feedback_store import normalize_feedback
 from .models import SurfaceNode
 
 # ---------------------------------------------------------------------------
@@ -770,12 +771,28 @@ def build_merlin_eig_guard_candidates(
     return eig_records, candidate_map
 
 
+def _matches_feedback_name(node: SurfaceNode, names: set[str]) -> bool:
+    if not names:
+        return False
+    sym = node.symbol or ""
+    sym_dot = sym.replace("::", ".")
+    if node.node_id in names or sym in names or sym_dot in names or node.method_name in names:
+        return True
+    for k in names:
+        k_dot = k.replace("::", ".")
+        if sym_dot == k_dot or sym_dot.endswith("." + k_dot) or sym.endswith("::" + k):
+            return True
+    return False
+
+
 def _run_merlin_belief_propagation(
     nodes: list[SurfaceNode],
     directed_edges: list[tuple[str, str]],
     symbol_table: Any | None = None,
     source_root: Path | None = None,
     rel_files: list[str] | None = None,
+    feedback: dict[str, Any] | None = None,
+    enable_clamping: bool = True,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, str], dict[str, set[str]], dict[str, Any]]:
     """Run damped loopy belief propagation over the expanded call graph to infer unknown
     project-specific sanitizers and sink wrappers.
@@ -790,6 +807,52 @@ def _run_merlin_belief_propagation(
     bp_nodes, bp_edges, virtual_ids, virtual_throwing = _expand_merlin_helper_candidates(
         nodes, directed_edges, symbol_table, source_root=source_root, rel_files=rel_files
     )
+    fb_norm = normalize_feedback(feedback) if (feedback and enable_clamping) else None
+    clamped_san_names: set[str] = set(fb_norm["custom_sanitizers"]) if fb_norm else set()
+    clamped_src_names: set[str] = set(fb_norm["custom_sources"]) if fb_norm else set()
+    clamped_snk_names: set[str] = set(fb_norm["custom_sinks"]) if fb_norm else set()
+
+    # Ensure every analyst-marked custom sanitizer is represented in the BP graph
+    # even if it was below automatic helper-expansion thresholds.
+    if clamped_san_names:
+        existing_bp_names = {
+            n.node_id for n in bp_nodes
+        } | {n.symbol for n in bp_nodes} | {n.method_name for n in bp_nodes}
+        for san_name in sorted(clamped_san_names):
+            bare = san_name.split(".")[-1].split("::")[-1].strip()
+            if not bare:
+                continue
+            # Match callers invoking this helper in source snippets
+            call_re = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(bare)}\s*\(")
+            matched_existing = [
+                n.node_id for n in bp_nodes if _matches_feedback_name(n, {san_name, bare})
+            ]
+            if matched_existing:
+                target_vid = matched_existing[0]
+            else:
+                target_vid = f"clamped_san:{san_name}"
+                owner_cls = san_name.rsplit(".", 1)[0] if "." in san_name else ""
+                vnode = SurfaceNode(
+                    node_id=target_vid,
+                    language="generic",
+                    file_path="<feedback_clamped>",
+                    module_name="",
+                    class_name=owner_cls,
+                    method_name=bare,
+                    start_line=0,
+                    end_line=0,
+                    line_count=0,
+                    snippet="",
+                )
+                bp_nodes.append(vnode)
+                virtual_ids.add(target_vid)
+                existing_bp_names.add(san_name)
+            for caller in nodes:
+                if caller.node_id == target_vid:
+                    continue
+                if call_re.search(caller.snippet or ""):
+                    bp_edges.append((caller.node_id, target_vid))
+
     by_id: dict[str, SurfaceNode] = {n.node_id: n for n in bp_nodes}
     symbol_by_id: dict[str, str] = {n.node_id: n.symbol for n in bp_nodes}
     callers_of: dict[str, set[str]] = defaultdict(set)
@@ -799,12 +862,15 @@ def _run_merlin_belief_propagation(
             callees_of[src].add(dst)
             callers_of[dst].add(src)
 
-    if not callers_of:
+    if not callers_of and not (clamped_san_names or clamped_src_names or clamped_snk_names):
         return {}, {}, symbol_by_id, callees_of, {
             "iterations": 0,
             "expanded_helper_candidates": len(virtual_ids),
             "inferred_sanitizers": 0,
             "inferred_sink_wrappers": 0,
+            "clamped_sanitizers": 0,
+            "clamped_sources": 0,
+            "clamped_sinks": 0,
         }
 
     # Seed known roles from deterministic signals & parser annotations
@@ -866,6 +932,27 @@ def _run_merlin_belief_propagation(
             known_san.add(n.node_id)
         else:
             p_san[n.node_id] = 0.14 if (is_virtual or (has_g_struct and not is_sink)) else 0.02
+
+    # Active Learning Clamped Factor-Graph Priors (human-verified sanitizers/sources/sinks)
+    clamped_san_ids: set[str] = set()
+    clamped_src_ids: set[str] = set()
+    clamped_snk_ids: set[str] = set()
+    if clamped_san_names or clamped_src_names or clamped_snk_names:
+        for n in bp_nodes:
+            nid = n.node_id
+            if _matches_feedback_name(n, clamped_san_names):
+                clamped_san_ids.add(nid)
+                p_san[nid] = 1.0
+                p_snk[nid] = 0.0
+                known_snk.discard(nid)
+                has_guard_structure[nid] = True
+            if _matches_feedback_name(n, clamped_src_names):
+                clamped_src_ids.add(nid)
+                p_src[nid] = 1.0
+            if _matches_feedback_name(n, clamped_snk_names):
+                clamped_snk_ids.add(nid)
+                p_snk[nid] = 1.0
+                known_snk.add(nid)
 
     # Pre-check guard call-site usage for virtual helpers to avoid redundant regex in BP loop
     virtual_guard_edges: set[tuple[str, str]] = set()
@@ -942,6 +1029,14 @@ def _run_merlin_belief_propagation(
                     max_delta = max(max_delta, abs(updated_san - p_san[nid]))
                     next_san[nid] = updated_san
 
+        # Re-clamp analyst-verified factor-graph nodes every iteration so BP cannot dilute them
+        for cid in clamped_san_ids:
+            next_san[cid] = 1.0
+            next_snk[cid] = 0.0
+        for cid in clamped_src_ids:
+            next_src[cid] = 1.0
+        for cid in clamped_snk_ids:
+            next_snk[cid] = 1.0
         p_src, p_snk, p_san = next_src, next_snk, next_san
         if max_delta < 1e-3:
             break
@@ -949,7 +1044,9 @@ def _run_merlin_belief_propagation(
     inferred_sanitizers: dict[str, float] = {}
     inferred_sink_wrappers: dict[str, float] = {}
     for nid in by_id:
-        if nid not in known_san and nid not in known_snk and p_san[nid] >= 0.62:
+        if nid in clamped_san_ids:
+            inferred_sanitizers[nid] = 1.0
+        elif nid not in known_san and nid not in known_snk and p_san[nid] >= 0.62:
             inferred_sanitizers[nid] = round(p_san[nid], 4)
         elif (
             nid not in virtual_ids
@@ -976,6 +1073,7 @@ def _run_merlin_belief_propagation(
             "arity": 1,
             "inferred_guards": guards,
             "suggested_contract": contract,
+            "clamped_by_feedback": k in clamped_san_ids,
         })
 
     bp_meta = {
@@ -983,9 +1081,14 @@ def _run_merlin_belief_propagation(
         "expanded_helper_candidates": len(virtual_ids),
         "inferred_sanitizers": len(inferred_sanitizers),
         "inferred_sink_wrappers": len(inferred_sink_wrappers),
+        "clamped_sanitizers": len(clamped_san_ids),
+        "clamped_sources": len(clamped_src_ids),
+        "clamped_sinks": len(clamped_snk_ids),
+        "clamped_sanitizer_symbols": [symbol_by_id[k] for k in sorted(clamped_san_ids)],
         "sanitizer_symbols": [d["symbol"] for d in sanitizer_details[:10]],
         "sanitizer_details": sanitizer_details,
         "sink_wrapper_symbols": [symbol_by_id[k] for k in list(inferred_sink_wrappers.keys())[:10]],
+        "_clamped_san_ids": clamped_san_ids,
     }
     return inferred_sanitizers, inferred_sink_wrappers, symbol_by_id, callees_of, bp_meta
 
@@ -997,6 +1100,8 @@ def _run_merlin_belief_propagation(
 def _run_chucky_missing_check_anomaly(
     nodes: list[SurfaceNode],
     llr_by_node: dict[str, dict[str, float]],
+    *,
+    feedback: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Identify functions missing a security check enforced by >=70% of their
     structural neighbors (same sink family + H=1 WL Jaccard similarity >= 0.35).
@@ -1017,6 +1122,10 @@ def _run_chucky_missing_check_anomaly(
         for fam in fams:
             by_family[fam].append(n)
 
+    fb_norm = normalize_feedback(feedback) if feedback else None
+    fb_tp_keys = set(fb_norm["tp"]) if fb_norm else set()
+    fb_fp_keys = set(fb_norm["fp"]) if fb_norm else set()
+
     anomalies: list[dict[str, Any]] = []
     seen_nodes: set[str] = set()
 
@@ -1026,6 +1135,10 @@ def _run_chucky_missing_check_anomaly(
 
         for target in fam_nodes:
             if target.node_id in seen_nodes:
+                continue
+            if _matches_feedback_name(target, fb_fp_keys):
+                continue
+            if target.context.get("merlin_clamped_sanitizer"):
                 continue
             lv = target.logic_verdict or {}
             # Respect formally proved SATISFIED nodes (never override formal proof)
@@ -1043,9 +1156,15 @@ def _run_chucky_missing_check_anomaly(
                 continue
 
             # Compute Chucky normality centroid mu over neighbor normalized conditions
+            # Weight analyst-confirmed TP neighbors higher (1.5x) and FP neighbors lower (0.5x)
+            pred_weights: dict[str, float] = defaultdict(float)
             pred_counts: Counter[str] = Counter()
+            total_nb_weight = 0.0
             for nb in neighbors:
+                w = 1.5 if _matches_feedback_name(nb, fb_tp_keys) else (0.5 if _matches_feedback_name(nb, fb_fp_keys) else 1.0)
+                total_nb_weight += w
                 for p in cond_cache[nb.node_id]:
+                    pred_weights[p] += w
                     pred_counts[p] += 1
 
             n_nb = len(neighbors)
@@ -1054,7 +1173,7 @@ def _run_chucky_missing_check_anomaly(
             for pred, cnt in pred_counts.items():
                 if pred == "cond:generic_cmp":
                     continue
-                mu_j = cnt / n_nb
+                mu_j = pred_weights[pred] / max(1e-6, total_nb_weight)
                 # Chucky distance d_j = mu_j - phi_j(target); since phi_j == 0 when missing, d_j = mu_j
                 if mu_j >= 0.70 and cnt >= 2 and pred not in t_preds:
                     missing.append((pred, mu_j, cnt))
@@ -1107,42 +1226,71 @@ def run_merlin_chucky_inference(
     symbol_table: Any | None = None,
     source_root: Path | None = None,
     rel_files: list[str] | None = None,
+    feedback: dict[str, Any] | None = None,
+    enable_clamping: bool = True,
 ) -> dict[str, Any]:
     """Run Merlin/Seldon Belief Propagation + Chucky Missing-Check Anomaly Detection.
 
     Enriches `nodes` and `llr_by_node` in-place with explainable, bounded evidence.
+    When `feedback` provides `custom_sanitizers` / `custom_sources` / `custom_sinks`
+    and `enable_clamping=True`, clamps those nodes in the Merlin factor graph before BP.
     """
     inferred_sanitizers, inferred_sink_wrappers, symbol_by_id, callees_of, bp_meta = (
         _run_merlin_belief_propagation(
-            nodes, directed_edges, symbol_table=symbol_table, source_root=source_root, rel_files=rel_files
+            nodes,
+            directed_edges,
+            symbol_table=symbol_table,
+            source_root=source_root,
+            rel_files=rel_files,
+            feedback=feedback,
+            enable_clamping=enable_clamping,
         )
     )
+    clamped_san_ids: set[str] = set(bp_meta.pop("_clamped_san_ids", set()) or set())
 
     # Apply Merlin BP discoveries as calibrated, explainable LLR adjustments
     attenuated_by_inferred_san = 0
+    attenuated_by_clamped_san = 0
     boosted_sink_wrappers = 0
     for n in nodes:
         nid = n.node_id
         lv = n.logic_verdict or {}
         k4 = lv.get("k4_status") or lv.get("status")
 
-        # 1. If node calls a Merlin-inferred custom sanitizer, emit bounded soft attenuation
-        #    ONLY for UNPROVEN/LATENT nodes (never override formal MANIFEST_VIOLATED proofs!)
-        called_inferred_sans = [
-            (cid, inferred_sanitizers[cid])
-            for cid in callees_of.get(nid, set())
-            if cid in inferred_sanitizers
+        # 1a. If node calls an analyst-clamped sanitizer, emit stronger bounded attenuation
+        #     (still respects formal MANIFEST_VIOLATED/VIOLATED/SATISFIED proofs).
+        called_clamped_sans = [
+            cid for cid in callees_of.get(nid, set()) if cid in clamped_san_ids
         ]
-        if called_inferred_sans and k4 not in {"MANIFEST_VIOLATED", "VIOLATED", "SATISFIED"}:
-            best_cid, best_prob = max(called_inferred_sans, key=lambda x: x[1])
-            soft_atten = round(-min(0.55, 0.50 * best_prob), 4)
-            llr_by_node.setdefault(nid, {})["merlin_inferred_sanitizer"] = soft_atten
-            n.context["merlin_inferred_sanitizer"] = {
+        if called_clamped_sans and k4 not in {"MANIFEST_VIOLATED", "LATENT_VIOLATED", "VIOLATED", "SATISFIED"}:
+            best_cid = sorted(called_clamped_sans)[0]
+            clamped_atten = -1.35
+            llr_by_node.setdefault(nid, {})["merlin_clamped_sanitizer"] = clamped_atten
+            n.context["merlin_clamped_sanitizer"] = {
                 "helper_symbol": symbol_by_id.get(best_cid, best_cid),
-                "posterior_prob": best_prob,
-                "llr_adjustment": soft_atten,
+                "posterior_prob": 1.0,
+                "clamped_by_feedback": True,
+                "llr_adjustment": clamped_atten,
             }
-            attenuated_by_inferred_san += 1
+            attenuated_by_clamped_san += 1
+        else:
+            # 1b. If node calls a Merlin-inferred custom sanitizer, emit bounded soft attenuation
+            #     ONLY for UNPROVEN/LATENT nodes (never override formal MANIFEST_VIOLATED proofs!)
+            called_inferred_sans = [
+                (cid, inferred_sanitizers[cid])
+                for cid in callees_of.get(nid, set())
+                if cid in inferred_sanitizers
+            ]
+            if called_inferred_sans and k4 not in {"MANIFEST_VIOLATED", "LATENT_VIOLATED", "VIOLATED", "SATISFIED"}:
+                best_cid, best_prob = max(called_inferred_sans, key=lambda x: x[1])
+                soft_atten = round(-min(0.55, 0.50 * best_prob), 4)
+                llr_by_node.setdefault(nid, {})["merlin_inferred_sanitizer"] = soft_atten
+                n.context["merlin_inferred_sanitizer"] = {
+                    "helper_symbol": symbol_by_id.get(best_cid, best_cid),
+                    "posterior_prob": best_prob,
+                    "llr_adjustment": soft_atten,
+                }
+                attenuated_by_inferred_san += 1
 
         # 2. If node is inferred as a custom sink wrapper, attach mild upstream risk LLR
         if nid in inferred_sink_wrappers and k4 != "SATISFIED":
@@ -1156,9 +1304,12 @@ def run_merlin_chucky_inference(
             boosted_sink_wrappers += 1
 
     # Stage B: Chucky missing-check anomaly detection
-    chucky_meta = _run_chucky_missing_check_anomaly(nodes, llr_by_node)
+    chucky_meta = _run_chucky_missing_check_anomaly(
+        nodes, llr_by_node, feedback=feedback if enable_clamping else None
+    )
 
     bp_meta["nodes_attenuated_by_inferred_sanitizer"] = attenuated_by_inferred_san
+    bp_meta["nodes_attenuated_by_clamped_sanitizer"] = attenuated_by_clamped_san
     bp_meta["nodes_boosted_as_sink_wrapper"] = boosted_sink_wrappers
     return {
         "merlin_belief_propagation": bp_meta,

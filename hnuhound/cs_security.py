@@ -843,9 +843,11 @@ def compute_git_churn_prior(
     touch_counts: Counter[str] = Counter()
     fix_counts: Counter[str] = Counter()
     cur_is_fix = False
+    total_commits = 0
 
     for line in proc.stdout.splitlines():
         if line.startswith("@@@"):
+            total_commits += 1
             cur_is_fix = bool(_FIX_SUBJECT_RE.search(line[3:]))
             continue
         fp = line.strip().replace("\\", "/")
@@ -861,7 +863,8 @@ def compute_git_churn_prior(
         if cur_is_fix:
             fix_counts[rel] += 1
 
-    if not touch_counts:
+    # Shallow clones (--depth 1) or single-commit repos carry zero churn discrimination
+    if total_commits <= 1 or not touch_counts:
         return {}
 
     max_touches = max(touch_counts.values())

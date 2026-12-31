@@ -143,6 +143,14 @@ def write_outputs(
         )
         written_files.append("api_surface.json")
 
+    authz_mat = result.get("authz_matrix") or {}
+    if authz_mat.get("total_endpoints", 0) > 0 or authz_mat.get("anomaly_count", 0) > 0:
+        (out_dir / "authz_matrix.json").write_text(
+            json.dumps(authz_mat, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        written_files.append("authz_matrix.json")
+
     if result.get("sarif_triage") is not None:
         (out_dir / "sarif_triage.json").write_text(
             json.dumps(result["sarif_triage"], indent=2, ensure_ascii=False),
@@ -163,7 +171,8 @@ def write_outputs(
     )
     written_files.append("report.md")
 
-    write_score_trace_artifact(out_dir, result.get("nodes") or [])
+    if write_score_trace_artifact(out_dir, result.get("nodes") or []) is not None:
+        written_files.append("score_trace.jsonl")
 
     if export_sarif:
         write_sarif_report(result, out_dir, baseline_nodes=baseline_nodes)

@@ -109,8 +109,9 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "ssrf_network",
         16.0,
         re.compile(
-            r"\b(?:fetch\s*\(|axios(?:\.(?:get|post|put|delete|request))?\s*\(|"
-            r"https?\.request\s*\(|got(?:\.(?:get|post))?\s*\(|urllib\.request\s*\()"
+            r"\b(?:fetch\s*\(|axios(?:\.(?:get|post|put|delete|patch|head|request))?\s*\(|"
+            r"https?\.(?:get|request)\s*\(|got(?:\.(?:get|post|put|delete))?\s*\(|"
+            r"page\.goto\s*\(|res\.redirect\s*\(|urllib\.request\s*\()"
         ),
     ),
     (
@@ -119,14 +120,16 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:fs\.(?:readFile|readFileSync|writeFile|writeFileSync|createReadStream|"
             r"createWriteStream|unlink|unlinkSync|open|openSync|rm|rmSync)\s*\(|"
-            r"res\.(?:sendFile|download)\s*\(|fileIo\.open\s*\(|path\.join\s*\()"
+            r"res\.(?:sendFile|download)\s*\(|extractAllTo\s*\(|unzipper\.Extract\s*\(|"
+            r"fileIo\.open\s*\(|path\.join\s*\()"
         ),
     ),
     (
         "sql_nosql_query",
         19.0,
         re.compile(
-            r"\b(?:sequelize\.query\s*\(|\$where\b|\$regex\b|"
+            r"\b(?:sequelize\.query\s*\(|prisma\.\$(?:query|execute)RawUnsafe\s*\(|"
+            r"createQueryBuilder\s*\(|\$where\b|\$regex\b|"
             r"(?:db|pool|conn|connection|client|knex|mysql|pg)\.(?:query|execute|raw)\s*\()"
         ),
     ),
@@ -135,7 +138,7 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         20.0,
         re.compile(
             r"\b(?:__proto__|constructor\.prototype|lodash\.merge|_\.merge|deepmerge|"
-            r"node-serialize|serialize-javascript|yaml\.load\s*\(|JSON\.parse\s*\()"
+            r"node-serialize|serialize-javascript|\.unserialize\s*\(|yaml\.load\s*\(|JSON\.parse\s*\()"
         ),
     ),
     (
@@ -161,6 +164,14 @@ JS_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"\b(?:requireAuth|isAuthenticated|isAdmin|checkPermission|hasPermission|"
             r"checkRole|authorize|verifyRole|isFileServingAllowed|ensureServingAccess|"
             r"isParentDirectory)\s*\(|\bserver\.(?:config\.)?server\.fs\.(?:deny|allow)\b"
+        ),
+    ),
+    (
+        "template_ssti",
+        23.0,
+        re.compile(
+            r"\b(?:ejs\.(?:render|compile)|pug\.(?:render|compile)|"
+            r"nunjucks\.renderString|Handlebars\.compile|eta\.renderString|dot\.template)\s*\("
         ),
     ),
     (

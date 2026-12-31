@@ -174,48 +174,66 @@ def run_internal_fixed_point_refinement(
     converged = False
     iters_run = 0
 
+    last_fp_causes: dict[str, list[str]] = {}
     for it in range(1, max_iters + 1):
         iters_run = it
         next_theta: dict[str, float] = {}
         max_diff = 0.0
+        iter_causes: dict[str, list[str]] = {}
 
         for n in nodes:
             nid = n.node_id
             k3 = n.logic_verdict.get("status", "UNPROVEN")
+            causes: list[str] = []
+            if abs(spec_delta.get(nid, 0.0)) > 1e-6:
+                causes.append("mined_guard_spec_refined")
+            if abs(withdrawal_delta.get(nid, 0.0)) > 1e-6:
+                causes.append("stale_callee_risk_withdrawn")
             # Anchor at Pass-0 + spec/withdrawal base so beliefs stay grounded (no runaway drift)
             base_t = theta0[nid] + spec_delta.get(nid, 0.0) + withdrawal_delta.get(nid, 0.0)
 
             # Never pull a proven VIOLATED node downward via neighbor smoothing
             if k3 == "VIOLATED":
                 next_theta[nid] = theta[nid]
+                if causes:
+                    iter_causes[nid] = causes
                 continue
 
             msg = 0.0
             # Multi-hop upward propagation from high-confidence VIOLATED / very-high-risk callees
             c_ids = callees_of.get(nid)
             if c_ids:
-                viol_excess = [
-                    max(0.0, theta[cid] - 1.4)
+                risky_pairs = [
+                    (max(0.0, theta[cid] - 1.4), by_id[cid].symbol)
                     for cid in c_ids
                     if by_id[cid].logic_verdict.get("status") == "VIOLATED" or theta[cid] >= 2.2
                 ]
-                if viol_excess:
-                    # Bounded upward pull proportional to strongest risky callee
-                    msg += min(0.55, 0.24 * max(viol_excess))
+                if risky_pairs:
+                    top_ex, top_callee_sym = max(risky_pairs, key=lambda kv: kv[0])
+                    if top_ex > 1e-6:
+                        msg += min(0.55, 0.24 * top_ex)
+                        causes.append(f"risky_callee_pull({top_callee_sym})")
 
             # Structural cluster co-belief from high-certainty VIOLATED/SATISFIED peers
             cid_str = str(n.context.get("cluster_id") or "")
             if cid_str and k3 == "UNPROVEN":
                 peers = [p for p in cluster_members.get(cid_str, ()) if p != nid]
                 if peers:
-                    certain_vals = [
-                        theta[p]
+                    certain_peers = [
+                        (theta[p], by_id[p].logic_verdict.get("status", ""))
                         for p in peers
                         if by_id[p].logic_verdict.get("status") in {"VIOLATED", "SATISFIED"}
                     ]
-                    if certain_vals:
-                        peer_mean = sum(certain_vals) / float(len(certain_vals))
-                        msg += max(-0.45, min(0.45, 0.22 * (peer_mean - base_t)))
+                    if certain_peers:
+                        peer_mean = sum(v for v, _ in certain_peers) / float(len(certain_peers))
+                        peer_delta = max(-0.45, min(0.45, 0.22 * (peer_mean - base_t)))
+                        if abs(peer_delta) > 1e-4:
+                            msg += peer_delta
+                            v_cnt = sum(1 for _, st in certain_peers if st == "VIOLATED")
+                            s_cnt = sum(1 for _, st in certain_peers if st == "SATISFIED")
+                            causes.append(f"cluster_peer_pull({cid_str}: {v_cnt}V/{s_cnt}S)")
+            if causes:
+                iter_causes[nid] = causes
 
             target_t = max(-6.0, min(6.0, base_t + msg))
             updated_t = (1.0 - damping) * theta[nid] + damping * target_t
@@ -225,6 +243,7 @@ def run_internal_fixed_point_refinement(
             next_theta[nid] = updated_t
 
         theta = next_theta
+        last_fp_causes = iter_causes
         max_delta_trace.append(round(max_diff, 5))
         if max_diff < tol:
             converged = True
@@ -255,6 +274,7 @@ def run_internal_fixed_point_refinement(
                 "pass0_score": s_pass0,
                 "refined_score": s_fp,
                 "delta": d_sc,
+                "reasons": last_fp_causes.get(nid, []),
             }
 
     return {
@@ -846,44 +866,208 @@ def recommend_next_probes(
     nodes: list[SurfaceNode],
     *,
     max_probes: int = 20,
+    root_cause_clusters: list[dict[str, Any]] | None = None,
+    directed_edges: list[tuple[str, str]] | None = None,
+    merlin_chucky_meta: dict[str, Any] | None = None,
+    feedback: dict[str, Any] | None = None,
+    use_cluster_voi: bool = True,
 ) -> list[dict[str, Any]]:
-    """Rank nodes by Expected Information Gain (EIG) to guide the next dynamic test/hook round.
+    """Rank nodes by Cluster-Weighted Value of Information (VOI) + EIG to guide human/dynamic probes.
 
-        EIG(i) = σ_i(t) * (Impact_i / 100) * (0.35 + 0.65 * 4 * P_i(t) * (1 - P_i(t)))
+        VOI(i) = EIG(i) * ClusterGain(C_i) * BoundaryMargin(i) * GraphLeverage(i)
 
-    Prioritizes high-impact UNPROVEN nodes near the decision boundary with high epistemic
-    uncertainty σ_i, rather than wasting dynamic probes on already-proven VIOLATED/SATISFIED nodes.
+    where:
+      - EIG(i) = σ_i(t) * (Impact_i / 100) * (0.35 + 0.65 * 4 * P_i(t) * (1 - P_i(t)))
+      - ClusterGain(C_i) = 1 + 0.45 * ln(|C_i|): favors cluster representatives whose label
+        propagates to multiple structurally homologous siblings.
+      - BoundaryMargin(i): boosts UNPROVEN nodes near the Tier A/B decision boundary
+        (score 40..75) while de-prioritizing already-certain extremes.
+      - GraphLeverage(i): boosts nodes connected to shared helpers or multi-caller hubs.
+      - Greedy diversity selection penalizes selecting multiple probes from the same cluster.
     """
-    scored: list[tuple[float, SurfaceNode]] = []
+    # Build cluster size lookup from root_cause_clusters or node.context['cluster_id']
+    cluster_size_by_id: dict[str, int] = {}
+    if root_cause_clusters:
+        for cl in root_cause_clusters:
+            cid = str(cl.get("cluster_id") or "")
+            if cid:
+                cluster_size_by_id[cid] = max(
+                    cluster_size_by_id.get(cid, 0),
+                    int(cl.get("cluster_size") or cl.get("member_count") or len(cl.get("members") or []) or 1),
+                )
+    if not cluster_size_by_id:
+        cid_counts: dict[str, int] = {}
+        for n in nodes:
+            cid = str((n.context or {}).get("cluster_id") or "")
+            if cid:
+                cid_counts[cid] = cid_counts.get(cid, 0) + 1
+        cluster_size_by_id = cid_counts
+
+    # Build call-graph leverage map (shared callees / neighbor degree)
+    callees_of: dict[str, set[str]] = {}
+    callers_of: dict[str, set[str]] = {}
+    for src, dst in (directed_edges or ()):
+        if src != dst:
+            callees_of.setdefault(src, set()).add(dst)
+            callers_of.setdefault(dst, set()).add(src)
+
+    # Known labeled keys to avoid re-querying already-labeled nodes
+    labeled_keys: set[str] = set()
+    if isinstance(feedback, dict):
+        for bucket in ("tp", "fp"):
+            for item in (feedback.get(bucket) or ()):
+                s = str(item).strip()
+                if s:
+                    labeled_keys.add(s)
+
+    # Merlin unresolved/borderline sanitizer symbols (0.55 <= posterior < 0.95)
+    merlin_borderline_syms: set[str] = set()
+    if isinstance(merlin_chucky_meta, dict):
+        bp = merlin_chucky_meta.get("merlin_belief_propagation") or {}
+        for d in (bp.get("sanitizer_details") or ()):
+            if not d.get("clamped_by_feedback") and 0.55 <= float(d.get("posterior_prob", 0.0)) < 0.95:
+                sym = str(d.get("symbol") or "").strip()
+                if sym:
+                    merlin_borderline_syms.add(sym)
+
+    candidates: list[dict[str, Any]] = []
     for n in nodes:
         if n.logic_verdict.get("status") == "SATISFIED":
             continue
+        fb_status = (n.context or {}).get("feedback_status")
+        if fb_status in {"confirmed_tp", "confirmed_fp"}:
+            continue
+        if labeled_keys and (n.node_id in labeled_keys or n.symbol in labeled_keys or n.method_name in labeled_keys):
+            continue
+
         cyb = n.context.get("cybernetics") or {}
         sigma = float(cyb.get("uncertainty_sigma", 1.2))
         p = max(0.01, min(0.99, n.priority_score / 100.0))
         impact = max(10.0, float(n.impact_score or 60.0))
         # Bernoulli variance 4*P*(1-P) peaks at P=0.5 (maximum decision uncertainty)
         boundary_var = 4.0 * p * (1.0 - p)
-        eig = sigma * (impact / 100.0) * (0.35 + 0.65 * boundary_var)
+        base_eig = sigma * (impact / 100.0) * (0.35 + 0.65 * boundary_var)
         # Two-Graph Clipped-Score Energy Gap trigger: prioritize local-vs-global conflict nodes
         tge = (n.context or {}).get("two_graph_energy") or {}
         tge_gap = float(tge.get("energy_gap", 0.0))
         if tge_gap > 0.0:
-            eig *= 1.0 + min(0.85, 1.6 * tge_gap)
+            base_eig *= 1.0 + min(0.85, 1.6 * tge_gap)
         # Mild boost for nodes not yet observed dynamically
         if int(cyb.get("rounds_observed", 0)) == 0:
-            eig *= 1.15
-        scored.append((round(eig, 4), n))
+            base_eig *= 1.15
 
-    scored.sort(key=lambda pair: (-pair[0], -pair[1].impact_score, -pair[1].priority_score))
+        cid = str((n.context or {}).get("cluster_id") or "")
+        c_size = max(1, int(cluster_size_by_id.get(cid, 1))) if cid else 1
+
+        # Shared-helper peer count via directed call graph
+        shared_peers: set[str] = set()
+        for callee in callees_of.get(n.node_id, ()):
+            peers = callers_of.get(callee, set())
+            if len(peers) >= 2:
+                shared_peers.update(peers)
+        shared_peers.discard(n.node_id)
+        helper_peer_cnt = len(shared_peers)
+
+        # Check if node invokes a Merlin borderline inferred sanitizer (high-leverage human query)
+        merlin_san_ctx = (n.context or {}).get("merlin_inferred_sanitizer") or {}
+        calls_borderline_helper = bool(
+            merlin_san_ctx.get("helper_symbol") in merlin_borderline_syms
+        )
+
+        if use_cluster_voi:
+            cluster_mult = 1.0 + 0.45 * math.log(float(c_size))
+            k3_status = (n.logic_verdict or {}).get("status", "UNPROVEN")
+            tier = str((n.context or {}).get("evidence_tier") or "")
+            if k3_status == "UNPROVEN" and 40.0 <= float(n.priority_score) <= 78.0:
+                margin_mult = 1.22
+            elif tier == "TIER_A_PROVEN" and float(n.priority_score) >= 90.0:
+                margin_mult = 0.78
+            elif float(n.priority_score) <= 15.0:
+                margin_mult = 0.72
+            else:
+                margin_mult = 1.0
+
+            graph_mult = 1.0 + min(0.40, 0.12 * math.log1p(helper_peer_cnt))
+            if calls_borderline_helper:
+                graph_mult = min(1.55, graph_mult + 0.18)
+
+            voi = round(base_eig * cluster_mult * margin_mult * graph_mult, 4)
+        else:
+            cluster_mult = 1.0
+            margin_mult = 1.0
+            graph_mult = 1.0
+            voi = round(base_eig, 4)
+
+        candidates.append({
+            "node": n,
+            "base_eig": round(base_eig, 4),
+            "voi": voi,
+            "cluster_id": cid,
+            "cluster_size": c_size,
+            "estimated_impacted_nodes": max(1, c_size + helper_peer_cnt),
+            "voi_components": {
+                "base_eig": round(base_eig, 4),
+                "cluster_mult": round(cluster_mult, 3),
+                "margin_mult": round(margin_mult, 3),
+                "graph_mult": round(graph_mult, 3),
+            },
+        })
+
+    # Greedy diversity-aware selection when use_cluster_voi=True so top probes cover distinct clusters
+    selected: list[dict[str, Any]] = []
+    if use_cluster_voi and len(candidates) > 1:
+        remaining = list(candidates)
+        picked_clusters: dict[str, int] = {}
+        while remaining and len(selected) < max_probes:
+            best_idx = 0
+            best_eff = -1.0
+            for idx, cand in enumerate(remaining):
+                cid = cand["cluster_id"]
+                seen_cnt = picked_clusters.get(cid, 0) if cid else 0
+                div_pen = 0.35 ** seen_cnt if seen_cnt > 0 else 1.0
+                eff = cand["voi"] * div_pen
+                if eff > best_eff + 1e-9 or (
+                    abs(eff - best_eff) <= 1e-9
+                    and (
+                        cand["node"].impact_score,
+                        cand["node"].priority_score,
+                    )
+                    > (
+                        remaining[best_idx]["node"].impact_score,
+                        remaining[best_idx]["node"].priority_score,
+                    )
+                ):
+                    best_eff = eff
+                    best_idx = idx
+            chosen = remaining.pop(best_idx)
+            chosen["effective_voi"] = round(best_eff, 4)
+            selected.append(chosen)
+            if chosen["cluster_id"]:
+                picked_clusters[chosen["cluster_id"]] = picked_clusters.get(chosen["cluster_id"], 0) + 1
+    else:
+        candidates.sort(
+            key=lambda c: (-c["voi"], -c["node"].impact_score, -c["node"].priority_score)
+        )
+        for c in candidates[:max_probes]:
+            c["effective_voi"] = c["voi"]
+            selected.append(c)
+
     out: list[dict[str, Any]] = []
-    for idx, (eig, n) in enumerate(scored[:max_probes], start=1):
+    for idx, cand in enumerate(selected, start=1):
+        n = cand["node"]
         cyb = n.context.get("cybernetics") or {}
         tge = (n.context or {}).get("two_graph_energy") or {}
         out.append(
             {
                 "probe_rank": idx,
-                "eig_score": eig,
+                "eig_score": cand["effective_voi"],
+                "voi_score": cand["effective_voi"],
+                "base_eig": cand["base_eig"],
+                "query_strategy": "cluster_weighted_voi" if use_cluster_voi else "naive_eig",
+                "cluster_id": cand["cluster_id"],
+                "cluster_size": cand["cluster_size"],
+                "estimated_impacted_nodes": cand["estimated_impacted_nodes"],
+                "voi_components": cand["voi_components"],
                 "node_id": n.node_id,
                 "symbol": n.symbol,
                 "file_path": n.file_path,

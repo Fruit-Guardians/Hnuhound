@@ -90,7 +90,22 @@ hnuhound --sources /path/to/repo \
   --out-dir out_round2
 ```
 
-### 5. 补丁修复回归验证
+### 5. 查看单个函数的逐项加减分原因（评分归因溯源）
+
+扫描时直接打印 Top-N 或指定函数的逐评分器加减分明细、输入特征与源码行证据：
+
+```bash
+hnuhound --sources /path/to/repo --explain-top 5 --out-dir out
+hnuhound --sources /path/to/repo --explain-node run_cmd --out-dir out
+```
+
+也可以直接离线查询已有扫描产物（无需重新扫描）：
+
+```bash
+hnuhound --explain-from out --explain-node run_cmd
+```
+
+### 6. 补丁修复回归验证
 
 对比旧版扫描结果，验证新版本中目标漏洞是否已修复或引入回归：
 
@@ -113,6 +128,8 @@ hnuhound --sources /path/to/patched_repo \
 | `--reachable-only` | 仅保留从已知入口可达的节点 |
 | `--include-tests` / `--include-minified` | 默认跳过测试目录与压缩 JS，指定后纳入扫描 |
 | `--no-smt` | 关闭 Z3 SMT 求解以换取更快扫描速度 |
+| `--explain-node` / `--explain-top` | 打印指定函数或 Top-N 的逐评分器加减分、输入特征与源码证据 |
+| `--explain-from` | 离线读取已有输出目录、`score_trace.jsonl` 或 `nodes.json` 查询评分归因 |
 | `--export-sarif` | 导出标准 SARIF 2.1.0 文件（适用于 GitHub Code Scanning / IDE） |
 
 运行 `hnuhound --help` 查看全部参数。
@@ -125,6 +142,7 @@ hnuhound --sources /path/to/patched_repo \
 - `nodes.json`：全量分析节点的详细评分、标签与位置信息。
 - `chains.json`：跨过程污点/调用链数据。
 - `clusters.json`：按根因与调用邻近度聚合的漏洞簇。
+- `score_trace.jsonl`：每个函数的完整评分归因流水（各评分器加减分、输入特征、源码行证据与被压制通道）。
 - `summary.json`：本次扫描的统计摘要与各阶段耗时。
 - `report.sarif.json`：开启 `--export-sarif` 时生成的 SARIF 报告。
 

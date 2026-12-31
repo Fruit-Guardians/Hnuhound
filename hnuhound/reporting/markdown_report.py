@@ -6,6 +6,7 @@ from typing import Any
 
 from ..chain_explain import render_scored_chains_markdown
 from ..models import SurfaceNode
+from ..score_trace import format_node_score_breakdown_markdown
 
 
 def render_exploitability_markdown(theory_meta: dict[str, Any], *, max_rows: int = 15) -> list[str]:
@@ -87,8 +88,14 @@ def render_score_attribution_markdown(
                     "| :--- | ---: | :--- |",
                     *explained_rows,
                     "",
+                    "#### Detailed Per-Scorer Attribution (Click to Expand)",
+                    "",
                 ]
             )
+            for n in nodes[:max_explain_nodes]:
+                st_trace = (n.context or {}).get("score_trace") or {}
+                if st_trace.get("events"):
+                    lines.extend(format_node_score_breakdown_markdown(n))
     return lines
 
 
@@ -225,6 +232,37 @@ def render_markdown_report(
             f"promoted=`{cyb.get('nodes_promoted', 0)}` / attenuated=`{cyb.get('nodes_attenuated', 0)}` | "
             f"events=`{cyb.get('event_type_counts', {})}` | avg_σ=`{cyb.get('avg_epistemic_sigma', 0.0)}`",
         )
+
+    azm = result.get("authz_matrix") or th.get("authz_matrix") or {}
+    if azm.get("total_endpoints", 0) > 0 or azm.get("anomaly_count", 0) > 0:
+        lines.append("## AuthZ & Resource-Ownership Consistency Matrix (CWE-862 / CWE-863 / CWE-639)")
+        lines.append(
+            f"- **Endpoints inventoried (sink-independent)**: `{azm.get('total_endpoints', 0)}` | "
+            f"**Auth-guarded**: `{azm.get('auth_guarded_endpoints', 0)}` | "
+            f"**Role-guarded**: `{azm.get('role_guarded_endpoints', 0)}` | "
+            f"**Ownership-guarded**: `{azm.get('ownership_guarded_endpoints', 0)}` | "
+            f"**Public-exempt**: `{azm.get('public_exempt_endpoints', 0)}`"
+        )
+        lines.append(
+            f"- **Sibling consistency anomalies**: `{azm.get('anomaly_count', 0)}` "
+            f"(promoted=`{azm.get('promoted_nodes_count', 0)}`, "
+            f"enriched=`{azm.get('enriched_existing_nodes_count', 0)}`, "
+            f"types=`{azm.get('anomalies_by_type', {})}`)"
+        )
+        az_anoms = azm.get("anomalies") or []
+        if az_anoms:
+            lines.append("| CWE | Anomaly Type | Endpoint | Location | Peers Guarded | Conf | Mutating |")
+            lines.append("| :--- | :--- | :--- | :--- | ---: | ---: | :---: |")
+            for a in az_anoms[:15]:
+                hname = str(a.get("handler_name", "")).replace("|", "/")
+                loc = f"{a.get('file_path', '')}:{a.get('start_line', 0)}"
+                peers = f"{a.get('peer_guarded', 0)}/{a.get('peer_total', 0)}"
+                lines.append(
+                    f"| `{a.get('cwe', '')}` | `{a.get('anomaly_type', '')}` | `{hname}` | "
+                    f"`{loc}` | {peers} | {float(a.get('confidence', 0.0)):.2f} | "
+                    f"{'yes' if a.get('mutating') else 'no'} |"
+                )
+        lines.append("")
 
     if mf.get("package_name") or mf.get("exported_components_count"):
         lines.extend(

@@ -206,7 +206,7 @@ def apply_merlin_closed_loop_refinement(
             continue
 
         # Support both live Merlin key ("merlin_inferred_sanitizer") and legacy alias
-        merlin_att = ctx.get("merlin_inferred_sanitizer") or ctx.get("merlin_sanitizer_attenuated")
+        merlin_att = ctx.get("merlin_clamped_sanitizer") or ctx.get("merlin_inferred_sanitizer") or ctx.get("merlin_sanitizer_attenuated")
         if not merlin_att:
             continue
 

@@ -22,6 +22,7 @@ from .smali_parser import parse_smali_batch
 from .js_parser import is_js_bundle_file, parse_js_file
 from .manifest_parser import ManifestInfo, parse_android_manifest
 from .chain_explain import build_scored_vulnerability_chains
+from .authz_matrix import analyze_authz_consistency_matrix
 from .models import SurfaceNode
 from .php_parser import parse_php_file
 from .go_parser import parse_go_file
@@ -37,7 +38,15 @@ from .reporting import (
     write_score_trace_artifact,
 )
 from .python_parser import parse_python_file
+from .feedback_store import (
+    has_any_feedback,
+    load_feedback_store,
+    merge_feedback_updates,
+    normalize_feedback,
+    save_feedback_store,
+)
 from .ranking import rank_and_enrich_nodes
+from .score_trace import explain_score_trace
 from .security_audit_v216 import (
     generate_default_threat_model,
     load_threat_model,
@@ -109,7 +118,7 @@ def run_preprocess(
     use_submodular_selection: bool = True,
     use_git_churn: bool = True,
     mine_git_features: bool = False,
-    feedback: dict[str, list[str]] | None = None,
+    feedback: dict[str, Any] | None = None,
     exclude_nodes: list[str] | None = None,
     exclude_file: Path | None = None,
     exclude_feedback: bool = False,
@@ -129,6 +138,10 @@ def run_preprocess(
     use_smt: bool = True,
     legacy_v2_math: bool = False,
     disabled_stages: set[str] | frozenset[str] | None = None,
+    al_merlin_clamping: bool = True,
+    al_online_calibration: bool = True,
+    al_cluster_voi: bool = True,
+    al_posthoc_rerank: bool = True,
 ) -> dict[str, Any]:
     """Run the six-pillar zero-token Java + C/C++ + JS/TS + PHP preprocessing pipeline.
 
@@ -473,6 +486,13 @@ def run_preprocess(
 
     promote_unsanitized_sink_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
     promote_custom_alloc_wrapper_callers(all_nodes, indexed_file_entries, source_root=common_root)
+    authz_matrix_summary, promoted_authz_nodes = analyze_authz_consistency_matrix(
+        common_root,
+        rel_files,
+        existing_nodes=all_nodes,
+        promote_to_nodes=True,
+    )
+    all_nodes.extend(promoted_authz_nodes)
     total_before_selection = len(all_nodes)
     exclude_patterns = load_exclude_patterns(exclude_file=exclude_file, inline_patterns=exclude_nodes)
     runtime_obs = load_runtime_observations(runtime_traces)
@@ -508,7 +528,14 @@ def run_preprocess(
         use_smt=use_smt,
         legacy_v2_math=legacy_v2_math,
         disabled_stages=disabled_stages,
+        al_merlin_clamping=al_merlin_clamping,
+        al_online_calibration=al_online_calibration,
+        al_cluster_voi=al_cluster_voi,
+        al_posthoc_rerank=al_posthoc_rerank,
     )
+    theory_meta["authz_matrix"] = {
+        k: v for k, v in authz_matrix_summary.items() if k != "endpoints_preview"
+    }
     total_before_selection = max(total_before_selection, len(all_nodes))
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -592,6 +619,8 @@ def run_preprocess(
             "exported_nodes": len(ranked_nodes),
             "nodes_by_language": dict(lang_counts.most_common()),
             "elapsed_ms": elapsed_ms,
+            "authz_endpoints_total": int(authz_matrix_summary.get("total_endpoints", 0)),
+            "authz_anomalies_count": int(authz_matrix_summary.get("anomaly_count", 0)),
             "signal_counts": dict(signal_counts.most_common()),
         },
         "theory": {
@@ -605,6 +634,7 @@ def run_preprocess(
         "paired_samples": theory_meta.get("paired_samples", []),
         "fp_diagnosis_full": theory_meta.get("fp_diagnosis_full", {}),
         "api_surface": theory_meta.get("api_surface_full", {}),
+        "authz_matrix": authz_matrix_summary,
         "next_probes": theory_meta.get("next_probes", []),
         "cybernetic_state": theory_meta.get("cybernetic_state", {}),
         "manifest": manifest.to_dict(),
@@ -634,10 +664,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--sources",
-        required=True,
+        required=False,
+        default=None,
         nargs="+",
         type=Path,
-        help="Path(s) to one or more source directories OR a single source file",
+        help="Path(s) to one or more source directories OR a single source file (optional when using --explain-from)",
     )
     p.add_argument(
         "--languages",
@@ -700,7 +731,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--feedback",
         type=Path,
         default=None,
-        help="Optional JSON file with analyst labels {'tp': [...], 'fp': [...]} for Z-Ranking & Variant Hunting",
+        help="Optional JSON file with analyst labels {'tp': [...], 'fp': [...], 'custom_sanitizers': [...]} for Active Learning & Z-Ranking",
+    )
+    p.add_argument(
+        "--feedback-store",
+        type=Path,
+        default=None,
+        help="Persistent project-level Active Learning feedback store JSON (loaded, updated via --mark-*, and saved with calibrated channel weights)",
+    )
+    p.add_argument(
+        "--mark-tp",
+        nargs="+",
+        default=None,
+        help="Mark one or more node_ids/symbols as confirmed True Positives (persisted when --feedback-store is set)",
+    )
+    p.add_argument(
+        "--mark-fp",
+        nargs="+",
+        default=None,
+        help="Mark one or more node_ids/symbols as confirmed False Positives (persisted when --feedback-store is set)",
+    )
+    p.add_argument(
+        "--mark-sanitizer",
+        nargs="+",
+        default=None,
+        help="Mark one or more project-specific helper functions as confirmed Sanitizers (clamped in Merlin factor graph)",
+    )
+    p.add_argument(
+        "--mark-source",
+        nargs="+",
+        default=None,
+        help="Mark one or more functions as confirmed untrusted Sources (clamped in Merlin factor graph)",
+    )
+    p.add_argument(
+        "--mark-sink",
+        nargs="+",
+        default=None,
+        help="Mark one or more functions as confirmed dangerous Sinks (clamped in Merlin factor graph)",
     )
     p.add_argument(
         "--exclude-nodes",
@@ -851,28 +918,90 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=8,
         help="Max top vulnerability chains with per-step scores printed to stdout (default: 8, 0 = none)",
     )
+    p.add_argument(
+        "--explain-node",
+        default=None,
+        help="Print detailed per-scorer +/- score attribution, input evidence, and source lines for matching functions (symbol, node_id, file_path, or file:line)",
+    )
+    p.add_argument(
+        "--explain-top",
+        type=int,
+        default=0,
+        help="Print detailed per-scorer +/- score attribution for the top-N ranked functions to stdout (default: 0)",
+    )
+    p.add_argument(
+        "--explain-from",
+        type=Path,
+        default=None,
+        help="Offline mode: load an existing scan output dir, score_trace.jsonl, or nodes.json and explain scores without re-scanning",
+    )
     p.add_argument("--out-dir", type=Path, default=Path("./preprocess_out"), help="Output directory")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+
+    if args.explain_from is not None and not args.sources:
+        if not args.explain_from.exists():
+            print(f"[ERROR] Score trace path not found: {args.explain_from}", file=sys.stderr)
+            return 2
+        explain_k = args.explain_top if args.explain_top > 0 else (5 if not args.explain_node else 10)
+        try:
+            print(explain_score_trace(args.explain_from, query=args.explain_node, top_k=explain_k))
+        except (OSError, ValueError) as exc:
+            print(f"[ERROR] Failed to read score trace: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    if not args.sources:
+        print("[ERROR] --sources is required unless --explain-from is provided.", file=sys.stderr)
+        return 2
+
     source_paths: list[Path] = list(args.sources)
     for sp in source_paths:
         if not sp.exists():
             print(f"[ERROR] Source path not found: {sp}", file=sys.stderr)
             return 2
 
-    feedback_payload: dict[str, list[str]] | None = None
+    feedback_payload: dict[str, Any] | None = None
+    if args.feedback_store is not None:
+        try:
+            feedback_payload = load_feedback_store(args.feedback_store)
+        except (OSError, ValueError) as exc:
+            print(f"[ERROR] Failed to parse feedback store JSON: {exc}", file=sys.stderr)
+            return 2
     if args.feedback is not None:
         if not args.feedback.is_file():
             print(f"[ERROR] Feedback file not found: {args.feedback}", file=sys.stderr)
             return 2
         try:
-            feedback_payload = json.loads(args.feedback.read_text(encoding="utf-8"))
+            loaded_fb = normalize_feedback(json.loads(args.feedback.read_text(encoding="utf-8")))
+            if feedback_payload is None:
+                feedback_payload = loaded_fb
+            else:
+                feedback_payload = merge_feedback_updates(
+                    feedback_payload,
+                    tp=loaded_fb["tp"],
+                    fp=loaded_fb["fp"],
+                    custom_sanitizers=loaded_fb["custom_sanitizers"],
+                    custom_sources=loaded_fb["custom_sources"],
+                    custom_sinks=loaded_fb["custom_sinks"],
+                )
         except (OSError, ValueError) as exc:
             print(f"[ERROR] Failed to parse feedback JSON: {exc}", file=sys.stderr)
             return 2
+    if any([args.mark_tp, args.mark_fp, args.mark_sanitizer, args.mark_source, args.mark_sink]):
+        feedback_payload = merge_feedback_updates(
+            feedback_payload,
+            tp=args.mark_tp,
+            fp=args.mark_fp,
+            custom_sanitizers=args.mark_sanitizer,
+            custom_sources=args.mark_source,
+            custom_sinks=args.mark_sink,
+        )
+    if feedback_payload is not None and not has_any_feedback(feedback_payload):
+        feedback_payload = None
 
     if args.exclude_file is not None and not args.exclude_file.is_file():
         print(f"[ERROR] Exclude file not found: {args.exclude_file}", file=sys.stderr)
@@ -949,6 +1078,13 @@ def main(argv: list[str] | None = None) -> int:
         legacy_v2_math=bool(getattr(args, 'legacy_v2_math', False)),
         disabled_stages=frozenset(_split_csv(getattr(args, 'disable_stage', ''))),
     )
+    if args.feedback_store is not None:
+        store_to_save = normalize_feedback(feedback_payload)
+        al_meta = (res.get("theory") or {}).get("active_learning") or {}
+        learned_cw = al_meta.get("learned_channel_weights") or {}
+        if isinstance(learned_cw, dict) and learned_cw:
+            store_to_save["channel_weights"] = dict(learned_cw)
+        save_feedback_store(args.feedback_store, store_to_save)
     if args.init_threat_model is not None:
         tm_init = generate_default_threat_model(res['nodes'], project_name=source_paths[0].name)
         args.init_threat_model.parent.mkdir(parents=True, exist_ok=True)
@@ -988,6 +1124,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         if chain_txt:
             print(chain_txt)
+    if getattr(args, "explain_node", None) or getattr(args, "explain_top", 0) > 0:
+        explain_k = args.explain_top if args.explain_top > 0 else 10
+        print()
+        print(
+            explain_score_trace(
+                res.get("nodes") or [],
+                query=getattr(args, "explain_node", None),
+                top_k=explain_k,
+            )
+        )
     return 0
 
 

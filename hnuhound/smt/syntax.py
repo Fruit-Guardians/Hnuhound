@@ -428,8 +428,17 @@ def _extract_top_level_aliases(prefix_code: str) -> dict[str, str]:
         assign_depth = depths[m.start(1)]
         if var in CPP_KEYWORDS or min(depths[m.start(1) :]) < assign_depth:
             continue
-        if all_assign_counts.get(var, 0) != 1:
-            continue
+        cnt = all_assign_counts.get(var, 0)
+        if cnt != 1:
+            # Allow `var = expr; if (var < SMALL_CONST) var = SMALL_CONST;` floor-clamp idiom
+            # (never increases overflow upper bound above max(expr, SMALL_CONST)).
+            tail_after = body_prefix[m.end() :]
+            fc_m = re.search(
+                rf"\bif\s*\(\s*{re.escape(var)}\s*<=?\s*(\d+)\s*\)\s*(?:\{{\s*)?{re.escape(var)}\s*=\s*(\d+)\s*;",
+                tail_after,
+            )
+            if not (cnt == 2 and fc_m and int(fc_m.group(2)) <= 65536):
+                continue
         if re.search(_MUTATION_RE_FMT.format(var=re.escape(var)), body_prefix):
             continue
         if not _is_pure_arith_expr(rhs):

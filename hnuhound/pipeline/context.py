@@ -22,7 +22,7 @@ class PipelineConfig:
     use_submodular_selection: bool = True
     use_git_churn: bool = True
     mine_git_features: bool = False
-    feedback: dict[str, list[str]] | None = None
+    feedback: dict[str, Any] | None = None
     exclude_patterns: list[str] | None = None
     exclude_feedback: bool = False
     runtime_observations: list[Any] | None = None
@@ -44,6 +44,10 @@ class PipelineConfig:
     legacy_v2_math: bool = False
     disabled_stages: frozenset[str] = field(default_factory=frozenset)
     scoring_hooks: list[ScoringHook] = field(default_factory=list)
+    al_merlin_clamping: bool = True
+    al_online_calibration: bool = True
+    al_cluster_voi: bool = True
+    al_posthoc_rerank: bool = True
 
 
 @dataclass

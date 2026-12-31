@@ -47,7 +47,14 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
     (
         "deserialization",
         24.0,
-        re.compile(r"\b(?:unserialize\s*\(|__wakeup\s*\(|__destruct\s*\()|phar://"),
+        re.compile(r"(?<!->)(?<!::)(?<!function\s)(?<!function\s&)\b@?unserialize\s*\(|\b(?:__wakeup|__destruct)\s*\(|phar://"),
+    ),
+    (
+        "template_ssti",
+        23.0,
+        re.compile(
+            r"->\s*createTemplate\s*\(|->\s*(?:fetch|display)\s*\(\s*['\"]string:['\"]|\bBlade::render\s*\("
+        ),
     ),
     (
         "file_inclusion",
@@ -68,8 +75,8 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "sql_query",
         20.0,
         re.compile(
-            r"\b(?:mysqli?_query|pg_query|sqlite_query|DB::(?:select|raw|statement))\s*\(|"
-            r"->\s*(?:query|exec)\s*\(|"
+            r"\b(?:mysqli?_query|pg_query|sqlite_query|DB::(?:select|raw|statement|unprepared))\s*\(|"
+            r"(?:->|::)\s*(?:query|exec|whereRaw|orderByRaw|selectRaw|havingRaw)\s*\(|"
             r"\$this->db->table\s*\([^)]*\)\s*->\s*eq\s*\(\s*['\"]id['\"]\s*,\s*\$session"
         ),
     ),
@@ -77,7 +84,7 @@ PHP_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "ssrf_xxe_network",
         18.0,
         re.compile(
-            r"\b(?:curl_exec|curl_setopt|fsockopen|get_headers|"
+            r"\b(?:curl_init|curl_exec|curl_setopt|fsockopen|get_headers|Http::(?:get|post|put|delete|head)|"
             r"simplexml_load_string|simplexml_load_file|DOMDocument)\b|LIBXML_NOENT"
         ),
     ),

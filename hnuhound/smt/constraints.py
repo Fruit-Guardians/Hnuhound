@@ -196,6 +196,25 @@ def _parse_cmp_atom(
                 cond = _z3.If(den32 == _z3.BitVecVal(0, 32), fb_c, fast_c)
                 return _z3.Not(cond) if negate else cond
 
+    # Preserve 64-bit widening casts like `(uint64_t)currlen + len >= INT_MAX - sizeof(...) / 2`
+    # so 32-bit BV wrap-around cannot bypass an explicit 64-bit overflow guard.
+    if bv_bits == 32 and op in {"<", "<=", ">", ">="} and re.search(
+        r"\(\s*(?:u?int64_t|unsigned\s+long\s+long|size_t)\s*\)", lhs_s
+    ):
+        widened_map = {k: _z3.ZeroExt(32, v) for k, v in vars_map.items()}
+        lhs64 = _parse_linear_or_mul_int_expr(lhs_s, widened_map, bv_bits=64, var_prefix=var_prefix)
+        rhs64 = _z3.ZeroExt(32, rhs)
+        if lhs64 is not None:
+            if op == "<":
+                cond = _z3.ULT(lhs64, rhs64)
+            elif op == "<=":
+                cond = _z3.ULE(lhs64, rhs64)
+            elif op == ">":
+                cond = _z3.UGT(lhs64, rhs64)
+            else:
+                cond = _z3.UGE(lhs64, rhs64)
+            return _z3.Not(cond) if negate else cond
+
     if op == "==":
         cond = lhs == rhs
     elif op == "!=":

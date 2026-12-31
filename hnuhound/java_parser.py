@@ -133,7 +133,8 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         17.0,
         re.compile(
             r"\b(?:rawQuery\s*\(|execSQL\s*\(|executeQuery\s*\(|createStatement\s*\(|"
-            r"createNativeQuery\s*\(|jdbcTemplate\.(?:query|execute|update)\s*\(|"
+            r"create(?:Native|SQL)?Query\s*\(|jdbcTemplate\.(?:query|queryForObject|queryForList|execute|update)\s*\(|"
+            r"@(?:Select|Update|Delete|Insert)\s*\([^)]*\$\{|"
             r"SQLiteQueryBuilder\b|appendWhere\s*\(|"
             r"(?:\b(?:db|mDb|database|writableDatabase|readableDatabase|sDb)\s*\.\s*)?"
             r"(?:query|delete|update)\s*\([^;]{0,320}\+)"
@@ -157,9 +158,10 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
             r"Class\.forName\s*\(|Runtime\.getRuntime\s*\(\s*\)\.exec\s*\(|"
             r"ProcessBuilder\s*\(|SpelExpressionParser|parseExpression\s*\(|"
             r"Ognl\.getValue\s*\(|ScriptEngineManager|InitialContext|(?:\w+Context|ctx)\.lookup\s*\(|"
-            r"JSON\.parseObject\s*\(|new\s+Yaml\s*\(|XMLDecoder|XStream|"
+            r"JSON\.parseObject\s*\(|new\s+Yaml\s*\(|XMLDecoder|XStream|Hessian2?Input|readClassAndObject\s*\(|"
+            r"Velocity\.evaluate\s*\(|MVEL\.eval\s*\(|GroovyShell\b|createValueExpression\s*\(|"
             r"Fragment\.instantiate\s*\(|getFragmentFactory\s*\(\s*\)\s*\.instantiate\s*\(|"
-            r"enableDefaultTyping\s*\(|activateDefaultTyping\s*\()"
+            r"enableDefaultTyping\s*\(|activateDefaultTyping\s*\(|setAutoTypeSupport\s*\()"
         ),
     ),
     (
@@ -175,7 +177,8 @@ JAVA_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         18.0,
         re.compile(
             r"\b(?:openConnection\s*\(|HttpURLConnection|Request\.Builder\s*\(\s*\)\s*\.url\s*\(|"
-            r"RestTemplate\b|\.(?:getForObject|postForObject|exchange)\s*\(|WebClient\b)"
+            r"RestTemplate\b|\.(?:getForObject|getForEntity|postForObject|exchange)\s*\(|WebClient\b|"
+            r"HttpRequest\.newBuilder\s*\(|\.sendRedirect\s*\()"
         ),
     ),
     (

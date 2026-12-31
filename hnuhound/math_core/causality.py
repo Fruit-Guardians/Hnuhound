@@ -64,22 +64,42 @@ _IDENT_STOPWORDS = frozenset(
         "FILE", "var", "let", "true", "false", "null", "nullptr", "NULL", "this", "self",
         "return", "if", "else", "for", "while", "new", "typeof", "async", "await", "reinterpret_cast",
         "static_cast", "const_cast", "sizeof",
+        # Common type annotations, built-in constructors, stdlib modules & pure helper names
+        "Any", "Dict", "List", "Tuple", "Set", "Optional", "Union", "Callable", "Sequence",
+        "Mapping", "Iterable", "Type", "None", "True", "False", "undefined", "NaN", "Infinity",
+        "RequestInit", "Promise", "Record", "Partial", "Readonly", "Date", "Error", "Array",
+        "Map", "RegExp", "JSON", "Math", "Number", "Boolean", "Integer", "Long", "Double",
+        "Float", "Byte", "Short", "Character", "Class", "System", "fmt", "os", "sys", "re",
+        "io", "json", "math", "time", "typing", "strcmp", "strncmp", "strlen", "strnlen",
+        "strchr", "strstr", "getattr", "setattr", "hasattr", "isinstance", "len", "str",
+        "bytes", "dict", "list", "tuple", "set", "range", "enumerate", "printf", "fprintf",
+        "snprintf", "vsnprintf", "malloc", "calloc", "realloc", "free",
     }
 )
+_MACRO_CONST_IDENT_RE = re.compile(r"^_{0,2}[A-Z][A-Z0-9_]{2,}$")
+
+
+def _is_non_var_token(tok: str) -> bool:
+    return (
+        len(tok) < 2
+        or tok in _IDENT_STOPWORDS
+        or bool(_MACRO_CONST_IDENT_RE.match(tok))
+    )
 
 
 def _extract_vars_and_fields(expr: str) -> set[str]:
     """Extract both base identifiers and field-sensitive access paths (`obj.field`, `ptr->field`)."""
     out: set[str] = set()
     for tok in _IDENT_TOKEN_RE.findall(expr):
-        if tok not in _IDENT_STOPWORDS and len(tok) >= 2:
+        if not _is_non_var_token(tok):
             out.add(tok)
     for fpath in _FIELD_ACCESS_RE.findall(expr):
         norm = fpath.replace("->", ".")
-        out.add(norm)
         root = norm.split(".", 1)[0]
-        if root not in _IDENT_STOPWORDS and len(root) >= 2:
-            out.add(root)
+        if _is_non_var_token(root):
+            continue
+        out.add(norm)
+        out.add(root)
     return out
 
 
@@ -117,7 +137,10 @@ def analyze_intra_procedural_causality(code: str, has_external_entry: bool = Fal
     if pm:
         for seg in pm.group(1).split(","):
             seg_clean = seg.split("=")[0].strip()
-            toks = [t for t in _IDENT_TOKEN_RE.findall(seg_clean) if t not in _IDENT_STOPWORDS]
+            # Python / TypeScript `param: Type` annotations: keep parameter name on the left of `:`
+            if ":" in seg_clean and "::" not in seg_clean:
+                seg_clean = seg_clean.split(":", 1)[0].strip()
+            toks = [t for t in _IDENT_TOKEN_RE.findall(seg_clean) if not _is_non_var_token(t)]
             if toks:
                 param_vars.add(toks[-1])
 

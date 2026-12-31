@@ -62,6 +62,9 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:pickle|cPickle|dill|cloudpickle|shelve|marshal)\.(?:loads?|Unpickler)\s*\(|"
             r"\btorch\.load\s*\(|"
+            r"\bjoblib\.load\s*\(|"
+            r"\b(?:numpy|np)\.load\s*\(|"
+            r"\bjsonpickle\.decode\s*\(|"
             r"\byaml\.(?:unsafe_load|full_load|load)\s*\("
         ),
     ),
@@ -82,7 +85,9 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "template_ssti",
         24.0,
         re.compile(
-            r"\b(?:render_template_string|jinja2\.Template|Template)\s*\(|\.from_string\s*\("
+            r"\b(?:render_template_string|jinja2\.Template|mako\.template\.Template|"
+            r"tornado\.template\.Template|django\.template\.Template|PageTemplate|Template)\s*\(|"
+            r"\.from_string\s*\("
         ),
     ),
     (
@@ -113,8 +118,9 @@ PYTHON_SIGNAL_RULES: tuple[tuple[str, float, re.Pattern[str]], ...] = (
         "ssrf_xxe_network",
         19.0,
         re.compile(
-            r"\b(?:requests\.(?:get|post|put|delete|head|request)|urllib\.request\.urlopen|"
-            r"httpx\.(?:get|post|request|AsyncClient)|aiohttp\.ClientSession|"
+            r"\b(?:requests\.(?:get|post|put|delete|head|patch|request)|urllib\.request\.urlopen|"
+            r"httpx\.(?:get|post|put|delete|request|AsyncClient)|aiohttp\.ClientSession|"
+            r"flask\.redirect|HttpResponseRedirect|RedirectResponse|"
             r"xml\.etree\.ElementTree\.(?:parse|fromstring)|lxml\.etree\.(?:parse|fromstring))\b"
         ),
     ),

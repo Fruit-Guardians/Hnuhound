@@ -221,7 +221,10 @@ _HOARE_OBLIGATIONS: dict[str, tuple[str, re.Pattern[str]]] = {
     "deserialization_reflect": ("CLASS_ALLOWLIST_PRECONDITION", re.compile(r"\b(?:ObjectInputFilter|resolveClass|allowlist|whitelist)\b", re.I)),
     "postmessage_webview": ("MESSAGE_ORIGIN_VERIFICATION", re.compile(r"\b(?:event\.origin|allowedOrigins?|origin\s*===)\b", re.I)),
     "dom_xss": ("OUTPUT_SANITIZATION", re.compile(r"\b(?:DOMPurify|sanitize|escapeHtml|textContent)\b", re.I)),
-    "template_ssti": ("SANDBOXED_OR_STATIC_TEMPLATE", re.compile(r"\b(?:ImmutableSandboxedEnvironment|SandboxedEnvironment)\b")),
+    "template_ssti": ("SANDBOXED_OR_STATIC_TEMPLATE", re.compile(r"\b(?:ImmutableSandboxedEnvironment|SandboxedEnvironment|SandboxExtension|SecureASTCustomizer|ALLOWS_NOTHING_RESOLVER)\b")),
+    "go_ssti": ("STATIC_GO_TEMPLATE_SOURCE", re.compile(r"\b(?:template\.Must|ParseFS|ParseFiles)\b")),
+    "go_zip_slip": ("CANONICAL_PATH_CONFINEMENT", re.compile(r"\bfilepath\.Clean\b[\s\S]{0,160}\bstrings\.HasPrefix\b")),
+    "go_open_redirect": ("REDIRECT_HOST_ALLOWLIST", re.compile(r"\b(?:allowedHosts|isSafeRedirect|url\.Parse)\b", re.I)),
     "prototype_pollution": ("PROTOTYPE_KEY_AND_NULL_PROTO_GUARD", re.compile(r"(?:Object\.create\s*\(\s*null\s*\)|Object\.hasOwn\s*\(|\.hasOwnProperty\s*\(|\bnew\s+Map\s*\(|getOwnPropertyNames\s*\(\s*Object\.prototype\s*\))")),
     "dynamic_attr_pollution": ("ATTRIBUTE_ALLOWLIST_OR_PRIVATE_GUARD", re.compile(r"(?:ALLOWED_ATTRS|allowlist|startswith\s*\(\s*['\"]_['\"]\s*\))", re.I)),
     "code_eval": ("DYNAMIC_CODE_EVAL_GUARD", re.compile(r"\b(?:JSON\.parse|Number|parseInt|parseFloat|ast\.literal_eval)\b")),
@@ -587,6 +590,35 @@ def _is_bounded_total_alloc_segmented_memcpy(code: str) -> bool:
     return has_alloc and has_reset and has_seg_copy
 
 
+def _is_matched_alloc_len_memcpy(code: str) -> bool:
+    """Detect safe C idiom: `dst = *alloc*(len [+ const]); if (dst == NULL) return; memcpy(dst, src, len)`.
+
+    Every memcpy/memmove in the function must copy at most the exact variable `len` allocated
+    for `dst` (without multiplicative overflow in the alloc expression) and guard `dst` against NULL.
+    """
+    copies = list(
+        re.finditer(
+            r"\b(?:memcpy|memmove)\s*\(\s*([A-Za-z_]\w*)\s*,\s*[^,;\n]+?,\s*([A-Za-z_]\w*)\s*\)",
+            code,
+        )
+    )
+    if not copies:
+        return False
+    for cm in copies:
+        dst_v, len_v = cm.group(1), cm.group(2)
+        ed, el = re.escape(dst_v), re.escape(len_v)
+        alloc_m = re.search(
+            rf"\b{ed}\s*=\s*(?:\([^;\n]{{1,40}}\)\s*)?[A-Za-z_]\w*alloc\w*\s*\(\s*{el}(?:\s*\+\s*\d+)?\s*\)",
+            code,
+        )
+        if not alloc_m or alloc_m.start() >= cm.start():
+            return False
+        between = code[alloc_m.end() : cm.start()]
+        if not re.search(rf"\b(?:if\s*\(\s*!\s*{ed}\b|{ed}\s*(?:==|!=)\s*(?:NULL|nullptr|0)\b)", between):
+            return False
+    return True
+
+
 def _has_php_mvc_idor_param_mismatch(code: str) -> bool:
     """Detect Controller actions loading `$entity = $this->getEntity()` but mutating `$values['entity_id']`."""
     em = _PHP_AUTH_ENTITY_RE.search(code)
@@ -629,7 +661,7 @@ def evaluate_hoare_k3_logic(
                 name == "sql_string_concat"
                 and (
                     method_name in _SCHEMA_MIGRATION_METHODS
-                    or bool(re.search(r"\b(?:sqlEscapeString|escapeSql)\s*\(", code))
+                    or bool(re.search(r"\b(?:sqlEscapeString|escapeSql|quoteColumn|quoteIdentifier|quoteTableName|quoteName|escapeId|escapeIdentifier)\s*\(", code))
                 )
             ):
                 explicit_violations.append(name)
@@ -830,7 +862,16 @@ def evaluate_hoare_k3_logic(
 
     # v2.6.0 (5) WebView `shouldInterceptRequest` / `WebViewClient` Wildcard CORS (`Access-Control-Allow-Origin: *`) SOP Bypass
     if (_pm is None or (_pm & (1 << 15))) and re.search(r"""["']Access-Control-Allow-Origin["']\s*,\s*["']\*["']""", code):
-        explicit_violations.append("webview_cors_wildcard_response")
+        # Do not flag standard HTTP backend response headers or JS/TS file-level `<top-level>` utility modules as WebView SOP bypass
+        _is_backend_http_cors = (
+            method_name == "<top-level>"
+            or (
+                bool(re.search(r"""\b(?:res|response|ctx|reply)\.(?:setHeader|header|set)\s*\(\s*["']Access-Control-Allow-Origin["']""", code))
+                and not re.search(r"\b(?:WebResourceResponse|shouldInterceptRequest|WebView)\b", code)
+            )
+        )
+        if not _is_backend_http_cors:
+            explicit_violations.append("webview_cors_wildcard_response")
 
     # v2.6.0 (6) WebView `shouldInterceptRequest` Unvalidated Local `FileInputStream` Disclosure
     if "WebResourceResponse" in code and "FileInputStream" in code and re.search(r"\b(?:getPath|getUrl)\s*\(", code):
@@ -995,10 +1036,46 @@ def evaluate_hoare_k3_logic(
                 explicit_violations.append("js_code_eval")
     if any(s in signals for s in ("deserialization_reflect", "template_ssti", "command_exec", "sql_query", "dynamic_attr_pollution", "code_eval", "argument_injection")):
         # Only run Python K3 checks when code looks like Python
-        if re.search(r"\b(?:def\s+|async\s+def\s+|pickle\.|yaml\.|torch\.load|subprocess\.|os\.(?:system|execv|spawnv)|git\.|render_template_string|jinja2\.|from_string\s*\(|setattr\s*\(|__dict__)", code):
+        if re.search(r"\b(?:def\s+|async\s+def\s+|pickle\.|yaml\.|torch\.load|joblib\.load|jsonpickle\.|subprocess\.|os\.(?:system|execv|spawnv)|git\.|render_template_string|jinja2\.|from_string\s*\(|setattr\s*\(|__dict__)", code):
             for pv in detect_python_k3_violations(code, signals, verified_guards=ssa_verified_guards):
                 if pv not in explicit_violations:
                     explicit_violations.append(pv)
+
+    # Direction 2: Cross-language framework-specific K3 detectors (SSTI, Deser, SSRF/Redirect, ORM Raw SQL, Zip-Slip/Upload)
+    if any(
+        s in signals
+        for s in (
+            "template_ssti",
+            "go_ssti",
+            "deserialization_reflect",
+            "deserialization",
+            "prototype_deser",
+            "ssrf_network",
+            "ssrf_xxe_network",
+            "go_ssrf",
+            "xss_redirect",
+            "go_open_redirect",
+            "sql_nosql_query",
+            "sql_query",
+            "sql_provider",
+            "go_sql_injection",
+            "path_file_zip",
+            "path_fs_io",
+            "path_file_upload",
+            "go_path_traversal",
+            "go_zip_slip",
+        )
+    ):
+        from ..polyglot.framework_rules import detect_framework_k3_violations
+        for fv in detect_framework_k3_violations(
+            code,
+            signals,
+            method_name=method_name,
+            is_exposed_entry=is_exposed_entry,
+            verified_guards=ssa_verified_guards,
+        ):
+            if fv not in explicit_violations:
+                explicit_violations.append(fv)
 
 
     # v2.7.0 IR/SSA Constant-Overwrite Disproof vs Multi-Hop / JNI / IDA-C SSA Violations
@@ -1020,7 +1097,7 @@ def evaluate_hoare_k3_logic(
             causal.causal_path_linked = False
             causal.ace = -0.30
     for sv in ssa_viols:
-        if sv == "ir_ssa_ida_unbounded_memcpy" and "cold_path_loop_overflow" not in explicit_violations and _is_bounded_total_alloc_segmented_memcpy(code):
+        if sv == "ir_ssa_ida_unbounded_memcpy" and "cold_path_loop_overflow" not in explicit_violations and (_is_bounded_total_alloc_segmented_memcpy(code) or _is_matched_alloc_len_memcpy(code)):
             continue
         if sv not in explicit_violations:
             explicit_violations.append(sv)

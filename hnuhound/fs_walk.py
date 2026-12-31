@@ -89,7 +89,7 @@ TEST_SKIP_DIRS: frozenset[str] = frozenset(
 NON_PROD_REL_PREFIXES: tuple[str, ...] = (
     "public/libs",
     "static/libs",
-    "extra/release",
+    "extra",
     "src/main/resources/static",
     "console-ui/js",
     "scripts",
